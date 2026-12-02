@@ -7,6 +7,7 @@ import {
   checkConnection,
   listDocuments,
   listFolder,
+  readDocument,
   searchDocuments,
 } from "../../lib/remarkable";
 
@@ -100,6 +101,29 @@ const mcp = createMcpHandler(
           return toolResult(
             searchDocuments(await listDocuments(), query, { type, limit }),
           );
+        } catch (err) {
+          return toolError(err);
+        }
+      },
+    );
+
+    server.registerTool(
+      "read_document",
+      {
+        description:
+          "Read a document by id. Optional pages (a range like 1-3, max 20 per call). Returns page count plus per-page text and highlights. Notebooks use typed text from .rm pages. PDFs add extracted text. EPUB text extraction is unsupported; highlights still return.",
+        inputSchema: z.object({
+          id: z.string().min(1).max(80),
+          pages: z
+            .string()
+            .regex(/^[1-9]\d{0,5}(-[1-9]\d{0,5})?$/)
+            .optional(),
+        }),
+        annotations: { readOnlyHint: true },
+      },
+      async ({ id, pages }) => {
+        try {
+          return toolResult(await readDocument(id, pages));
         } catch (err) {
           return toolError(err);
         }

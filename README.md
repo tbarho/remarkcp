@@ -35,6 +35,7 @@ All tools are read only. Cloud errors return a short class (`unconfigured`, `una
 - `status`: server name, version, `readOnly: true`, whether `REMARKABLE_TOKEN` is set, and whether the cloud accepted a token exchange.
 - `list_documents`: direct children of a folder. Optional `folder` (a path like `/Work/Meetings` or a folder id; default is the root) and `includeTrash` (default false). Each item has id, name, type (`folder` or `document`), file type (`notebook`, `pdf`, or `epub`), path, and last modified. Folders first, then name.
 - `search_documents`: required `query`, matched as a case-insensitive substring of the name. Optional `type` (`folder` or `document`) and `limit` (default 25, max 100). Does not search document content.
+- `read_document`: required `id`. Optional `pages` (a range like `1-3`, max 20 pages per call). Returns page count plus per-page text and highlights. Notebooks use typed text from `.rm` pages. PDFs add extracted text. EPUB text extraction is unsupported; highlights still return.
 
 ## Example
 

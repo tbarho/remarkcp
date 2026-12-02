@@ -7,11 +7,13 @@ import {
   listDocumentFiles,
   listDocuments,
   listFolder,
+  readDocument,
   registerDevice,
   resetRemarkableClient,
   searchDocuments,
   type Document,
 } from "@/lib/remarkable";
+import { writeRm } from "./rm-write";
 
 const USER_TOKEN_URL =
   "https://webapp-prod.cloud.remarkable.engineering/token/json/2/user/new";
@@ -95,6 +97,7 @@ describe("reMarkable client", () => {
     await expect(listDocuments()).resolves.toEqual([
       {
         id: "11111111-1111-1111-1111-111111111111",
+        hash: DOC_HASH,
         name: "Weekly notes",
         type: "DocumentType",
         parent: "",
@@ -103,6 +106,7 @@ describe("reMarkable client", () => {
       },
       {
         id: "22222222-2222-2222-2222-222222222222",
+        hash: FOLDER_HASH,
         name: "Projects",
         type: "CollectionType",
         parent: "",
@@ -341,6 +345,7 @@ function item(partial: Partial<Document> & Pick<Document, "id" | "name">): Docum
     parent: "",
     lastModified: null,
     fileType: "notebook",
+    hash: "",
     ...partial,
   };
 }
@@ -523,5 +528,268 @@ describe("listFolder and searchDocuments", () => {
   it("throws not_found for an unknown folder", () => {
     expect(() => listFolder(nested, "/Work/Missing")).toThrow(RemarkableError);
     expect(() => listFolder(nested, "/Work/Missing")).toThrow("not_found");
+  });
+});
+
+function hex(n: number): string {
+  return n.toString(16).padStart(64, "0");
+}
+
+function indexLines(
+  entries: { hash: string; id: string }[],
+): string {
+  return `3\n${entries.map((e) => `${e.hash}:0:${e.id}:0:1`).join("\n")}\n`;
+}
+
+function metaJson(name: string): string {
+  return JSON.stringify({
+    visibleName: name,
+    type: "DocumentType",
+    parent: "",
+    lastModified: "1700000000000",
+    deleted: false,
+  });
+}
+
+function pdfWithPages(texts: string[]): Uint8Array {
+  const n = texts.length;
+  const fontId = 3 + n * 2;
+  const kids = texts.map((_, i) => `${3 + i * 2} 0 R`).join(" ");
+  const objs: string[] = [];
+  objs[1] = "<< /Type /Catalog /Pages 2 0 R >>";
+  objs[2] = `<< /Type /Pages /Kids [${kids}] /Count ${n} >>`;
+  texts.forEach((text, i) => {
+    const pageId = 3 + i * 2;
+    const contentId = pageId + 1;
+    const escaped = text.replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
+    const stream = `BT /F1 12 Tf 72 720 Td (${escaped}) Tj ET`;
+    objs[pageId] =
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents ${contentId} 0 R /Resources << /Font << /F1 ${fontId} 0 R >> >> >>`;
+    objs[contentId] =
+      `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`;
+  });
+  objs[fontId] = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+  let body = "%PDF-1.1\n";
+  const offsets = [0];
+  for (let i = 1; i < objs.length; i++) {
+    offsets[i] = Buffer.byteLength(body);
+    body += `${i} 0 obj\n${objs[i]}\nendobj\n`;
+  }
+  const xrefAt = Buffer.byteLength(body);
+  let xref = `xref\n0 ${objs.length}\n0000000000 65535 f \n`;
+  for (let i = 1; i < objs.length; i++) {
+    xref += `${String(offsets[i]).padStart(10, "0")} 00000 n \n`;
+  }
+  body += xref;
+  body += `trailer\n<< /Size ${objs.length} /Root 1 0 R >>\nstartxref\n${xrefAt}\n%%EOF\n`;
+  return Buffer.from(body);
+}
+
+const NB_ID = "33333333-3333-3333-3333-333333333333";
+const PDF_ID = "44444444-4444-4444-4444-444444444444";
+const EPUB_ID = "55555555-5555-5555-5555-555555555555";
+const NB_P1 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1";
+const NB_P2 = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2";
+const PDF_P1 = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1";
+const EPUB_P1 = "cccccccc-cccc-cccc-cccc-ccccccccccc1";
+const READ_ROOT = hex(0xa0);
+const NB_HASH = hex(0xb1);
+const PDF_HASH = hex(0xb2);
+const EPUB_HASH = hex(0xb3);
+const blobs: Record<string, string | Uint8Array> = {
+  [READ_ROOT]: indexLines([
+    { hash: NB_HASH, id: NB_ID },
+    { hash: PDF_HASH, id: PDF_ID },
+    { hash: EPUB_HASH, id: EPUB_ID },
+  ]),
+  [NB_HASH]: indexLines([
+    { hash: hex(0xc1), id: `${NB_ID}.metadata` },
+    { hash: hex(0xc2), id: `${NB_ID}.content` },
+    { hash: hex(0xc3), id: `${NB_P1}.rm` },
+    { hash: hex(0xc4), id: `${NB_P2}.rm` },
+  ]),
+  [PDF_HASH]: indexLines([
+    { hash: hex(0xd1), id: `${PDF_ID}.metadata` },
+    { hash: hex(0xd2), id: `${PDF_ID}.content` },
+    { hash: hex(0xd3), id: `${PDF_ID}.pdf` },
+    { hash: hex(0xd4), id: `${PDF_P1}.rm` },
+  ]),
+  [EPUB_HASH]: indexLines([
+    { hash: hex(0xe1), id: `${EPUB_ID}.metadata` },
+    { hash: hex(0xe2), id: `${EPUB_ID}.content` },
+    { hash: hex(0xe3), id: `${EPUB_ID}.epub` },
+    { hash: hex(0xe4), id: `${EPUB_P1}.rm` },
+  ]),
+  [hex(0xc1)]: metaJson("Notebook"),
+  [hex(0xc2)]: JSON.stringify({
+    fileType: "notebook",
+    pageCount: 2,
+    cPages: {
+      pages: [
+        { id: NB_P1, idx: { value: "ba" } },
+        { id: NB_P2, idx: { value: "bb" } },
+      ],
+    },
+  }),
+  [hex(0xc3)]: writeRm({
+    paragraphs: [
+      { text: "Heading", style: 2 },
+      { text: "Bullet", style: 4 },
+    ],
+  }),
+  [hex(0xc4)]: writeRm({ paragraphs: [{ text: "Page two" }] }),
+  [hex(0xd1)]: metaJson("Paper"),
+  [hex(0xd2)]: JSON.stringify({
+    fileType: "pdf",
+    pageCount: 2,
+    pages: [PDF_P1, "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb2"],
+  }),
+  [hex(0xd3)]: pdfWithPages(["PDF one", "PDF two"]),
+  [hex(0xd4)]: writeRm({ highlights: [{ text: "glow", color: 4 }] }),
+  [hex(0xe1)]: metaJson("Book"),
+  [hex(0xe2)]: JSON.stringify({
+    fileType: "epub",
+    pageCount: 1,
+    pages: [EPUB_P1],
+  }),
+  [hex(0xe3)]: "epub-bytes",
+  [hex(0xe4)]: writeRm({ highlights: [{ text: "epub hi", color: 3 }] }),
+};
+
+function mockReadLibrary() {
+  return mockFetch((url) => {
+    if (url === USER_TOKEN_URL) return json(USER_TOKEN);
+    if (url === ROOT_URL) return json(JSON.stringify({ hash: READ_ROOT }));
+    const hash = url.slice(`${FILES_URL}/`.length);
+    const body = blobs[hash];
+    if (body == null) throw new Error(`unexpected url ${url}`);
+    return new Response(typeof body === "string" ? body : Buffer.from(body));
+  });
+}
+
+describe("readDocument", () => {
+  it("reads notebook typed text and a page range", async () => {
+    const fetchMock = mockReadLibrary();
+    await expect(readDocument(NB_ID, "1-2")).resolves.toEqual({
+      id: NB_ID,
+      name: "Notebook",
+      fileType: "notebook",
+      pageCount: 2,
+      pages: [
+        {
+          page: 1,
+          text: "# Heading\n- Bullet",
+          highlights: [],
+        },
+        {
+          page: 2,
+          text: "Page two",
+          highlights: [],
+        },
+      ],
+    });
+    await expect(readDocument(NB_ID, "2")).resolves.toMatchObject({
+      pages: [{ page: 2, text: "Page two" }],
+    });
+    const storage = fetchMock.mock.calls.filter(([url]) =>
+      String(url).startsWith("https://internal.cloud.remarkable.com"),
+    );
+    expect(storage.length).toBeGreaterThan(0);
+    for (const [, init] of storage) {
+      expect((init?.method ?? "GET").toUpperCase()).toBe("GET");
+    }
+  });
+
+  it("reads PDF text and .rm highlights", async () => {
+    mockReadLibrary();
+    await expect(readDocument(PDF_ID, "1")).resolves.toEqual({
+      id: PDF_ID,
+      name: "Paper",
+      fileType: "pdf",
+      pageCount: 2,
+      pages: [
+        {
+          page: 1,
+          text: "PDF one",
+          highlights: [{ text: "glow", color: "green", page: 1 }],
+        },
+      ],
+    });
+  });
+
+  it("returns EPUB highlights without text extraction", async () => {
+    mockReadLibrary();
+    await expect(readDocument(EPUB_ID)).resolves.toEqual({
+      id: EPUB_ID,
+      name: "Book",
+      fileType: "epub",
+      pageCount: 1,
+      message: "EPUB text extraction is unsupported",
+      pages: [
+        {
+          page: 1,
+          text: "",
+          highlights: [{ text: "epub hi", color: "yellow", page: 1 }],
+        },
+      ],
+    });
+  });
+
+  it("returns not_found for an unknown id", async () => {
+    mockReadLibrary();
+    await expect(readDocument("missing")).rejects.toMatchObject({
+      code: "not_found",
+    });
+  });
+
+  it("caps a wide page range at 20", async () => {
+    const id = "66666666-6666-6666-6666-666666666666";
+    const docHash = hex(0xf1);
+    const pages = Array.from({ length: 21 }, (_, i) => ({
+      id: `page-${i + 1}`,
+      idx: { value: `b${String(i).padStart(2, "0")}` },
+    }));
+    const rmFiles = pages.map((page, i) => ({
+      hash: hex(0xf10 + i),
+      id: `${page.id}.rm`,
+    }));
+    mockFetch((url) => {
+      if (url === USER_TOKEN_URL) return json(USER_TOKEN);
+      if (url === ROOT_URL) return json(JSON.stringify({ hash: hex(0xf0) }));
+      if (url === `${FILES_URL}/${hex(0xf0)}`) {
+        return json(indexLines([{ hash: docHash, id }]));
+      }
+      if (url === `${FILES_URL}/${docHash}`) {
+        return json(
+          indexLines([
+            { hash: hex(0xf2), id: `${id}.metadata` },
+            { hash: hex(0xf3), id: `${id}.content` },
+            ...rmFiles,
+          ]),
+        );
+      }
+      if (url === `${FILES_URL}/${hex(0xf2)}`) return json(metaJson("Long"));
+      if (url === `${FILES_URL}/${hex(0xf3)}`) {
+        return json(JSON.stringify({ fileType: "notebook", pageCount: 21, cPages: { pages } }));
+      }
+      const hash = url.slice(`${FILES_URL}/`.length);
+      const rm = rmFiles.find((file) => file.hash === hash);
+      if (rm) {
+        const n = rmFiles.indexOf(rm) + 1;
+        return new Response(
+          Buffer.from(writeRm({ paragraphs: [{ text: `P${n}` }] })),
+        );
+      }
+      throw new Error(`unexpected url ${url}`);
+    });
+    const first = await readDocument(id, "1-100");
+    expect(first.pageCount).toBe(21);
+    expect(first.pages.map((p) => p.page)).toEqual(
+      Array.from({ length: 20 }, (_, i) => i + 1),
+    );
+    const last = await readDocument(id, "21");
+    expect(last.pages).toEqual([
+      { page: 21, text: "P21", highlights: [] },
+    ]);
   });
 });

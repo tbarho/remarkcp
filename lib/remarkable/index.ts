@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { RmError, parseRm } from "../rm";
 
 const AUTH_HOST = "https://webapp-prod.cloud.remarkable.engineering";
 const DEVICE_TOKEN_URL = `${AUTH_HOST}/token/json/2/device/new`;
@@ -29,6 +30,7 @@ export class RemarkableError extends Error {
 
 export type Document = {
   id: string;
+  hash: string;
   name: string;
   type: string;
   parent: string;
@@ -257,6 +259,7 @@ async function loadDocument(entry: FileEntry): Promise<Document | null> {
     typeof metadata.type === "string" ? metadata.type : "DocumentType";
   return {
     id: entry.id,
+    hash: entry.hash,
     name:
       typeof metadata.visibleName === "string"
         ? metadata.visibleName
@@ -443,4 +446,188 @@ export async function checkConnection(): Promise<{
       err instanceof RemarkableError ? err.code : "unavailable";
     return { connected: false, error };
   }
+}
+
+const PAGE_CAP = 20;
+
+export type ReadHighlight = {
+  text: string;
+  color: string;
+  page: number;
+};
+
+export type ReadPage = {
+  page: number;
+  text: string;
+  highlights: ReadHighlight[];
+};
+
+export type ReadDocument = {
+  id: string;
+  name: string;
+  fileType: string;
+  pageCount: number;
+  pages: ReadPage[];
+  message?: string;
+};
+
+async function getFile(hash: string, filename: string): Promise<Uint8Array> {
+  const res = await storageGet(blobUrl(hash), { "rm-filename": filename });
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+function pageRange(spec: string | undefined, pageCount: number): number[] {
+  let start = 1;
+  let end = pageCount;
+  if (spec) {
+    const dash = spec.indexOf("-");
+    if (dash === -1) {
+      start = Number(spec);
+      end = start;
+    } else {
+      start = Number(spec.slice(0, dash));
+      end = Number(spec.slice(dash + 1));
+    }
+  }
+  if (
+    !Number.isInteger(start) ||
+    !Number.isInteger(end) ||
+    start < 1 ||
+    end < start
+  ) {
+    throw new RemarkableError("unavailable", 0, "invalid pages");
+  }
+  if (start > pageCount) return [];
+  end = Math.min(end, pageCount, start + PAGE_CAP - 1);
+  const pages: number[] = [];
+  for (let n = start; n <= end; n++) pages.push(n);
+  return pages;
+}
+
+function pageIdsFromContent(
+  content: Record<string, unknown>,
+  files: FileEntry[],
+): string[] {
+  const cPages = content.cPages;
+  if (cPages && typeof cPages === "object") {
+    const rows = (cPages as { pages?: unknown }).pages;
+    if (Array.isArray(rows)) {
+      const pages = rows.filter(
+        (row): row is { id: string; idx?: { value?: unknown } } =>
+          !!row && typeof row === "object" && typeof (row as { id?: unknown }).id === "string",
+      );
+      pages.sort((a, b) =>
+        String(a.idx?.value ?? "").localeCompare(String(b.idx?.value ?? "")),
+      );
+      return pages.map((row) => row.id);
+    }
+  }
+  const pages = content.pages;
+  if (Array.isArray(pages) && pages.every((id) => typeof id === "string")) {
+    return pages;
+  }
+  return files
+    .filter((file) => file.id.endsWith(".rm"))
+    .map((file) => file.id.slice(0, -3))
+    .sort();
+}
+
+// shortcut: unpdf extracts every PDF page then we slice, upgrade if huge PDFs OOM
+async function pdfPageText(bytes: Uint8Array): Promise<string[]> {
+  try {
+    const { extractText, getDocumentProxy } = await import("unpdf");
+    const pdf = await getDocumentProxy(bytes);
+    const { text } = await extractText(pdf, { mergePages: false });
+    const pages = Array.isArray(text) ? text : [text];
+    return pages.map((page) => page.trimEnd());
+  } catch {
+    throw new RemarkableError("unavailable");
+  }
+}
+
+function combineText(
+  fileType: string,
+  pdfText: string,
+  rmText: string,
+): string {
+  if (fileType === "epub") return "";
+  if (fileType === "pdf") {
+    if (pdfText && rmText) return `${pdfText}\n${rmText}`;
+    return pdfText || rmText;
+  }
+  return rmText;
+}
+
+// shortcut: resolves id via listDocuments, upgrade if a single-doc API appears
+export async function readDocument(
+  id: string,
+  pages?: string,
+): Promise<ReadDocument> {
+  const docs = await listDocuments();
+  const doc = docs.find((entry) => entry.id === id);
+  if (!doc || isFolder(doc)) throw new RemarkableError("not_found");
+
+  const files = await listDocumentFiles(doc.hash);
+  const contentEntry = files.find((file) => file.id.endsWith(".content"));
+  let content: Record<string, unknown> = {};
+  if (contentEntry) {
+    try {
+      content = JSON.parse(
+        new TextDecoder().decode(await getFile(contentEntry.hash, contentEntry.id)),
+      ) as Record<string, unknown>;
+    } catch (err) {
+      if (err instanceof RemarkableError) throw err;
+      throw new RemarkableError("unavailable");
+    }
+  }
+
+  const ids = pageIdsFromContent(content, files);
+  let pdfText: string[] = [];
+  if (doc.fileType === "pdf") {
+    const pdf = files.find((file) => file.id.endsWith(".pdf"));
+    if (pdf) pdfText = await pdfPageText(await getFile(pdf.hash, pdf.id));
+  }
+
+  const pageCount = Math.max(
+    typeof content.pageCount === "number" ? content.pageCount : 0,
+    ids.length,
+    pdfText.length,
+  );
+  const selected = pageRange(pages, pageCount);
+
+  const out: ReadPage[] = [];
+  for (const n of selected) {
+    const pageId = ids[n - 1];
+    const rm = pageId
+      ? files.find((file) => file.id === `${pageId}.rm`)
+      : undefined;
+    let parsed = { text: "", highlights: [] as { text: string; color: string }[] };
+    if (rm) {
+      try {
+        parsed = parseRm(await getFile(rm.hash, rm.id));
+      } catch (err) {
+        if (err instanceof RmError) throw new RemarkableError("unavailable");
+        throw err;
+      }
+    }
+    out.push({
+      page: n,
+      text: combineText(doc.fileType, pdfText[n - 1] ?? "", parsed.text),
+      highlights: parsed.highlights.map((highlight) => ({
+        ...highlight,
+        page: n,
+      })),
+    });
+  }
+
+  return {
+    id: doc.id,
+    name: doc.name,
+    fileType: doc.fileType,
+    pageCount,
+    pages: out,
+    ...(doc.fileType === "epub"
+      ? { message: "EPUB text extraction is unsupported" }
+      : {}),
+  };
 }

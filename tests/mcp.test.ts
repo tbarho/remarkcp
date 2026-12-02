@@ -3,6 +3,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET, POST } from "@/app/mcp/route";
 import { resetRemarkableClient } from "@/lib/remarkable";
+import { writeRm } from "./rm-write";
 
 const SECRET = "test-secret";
 const URL = "http://localhost/mcp";
@@ -121,11 +122,13 @@ describe("/mcp", () => {
     ).tools;
     expect(tools.map((tool) => tool.name).sort()).toEqual([
       "list_documents",
+      "read_document",
       "search_documents",
       "status",
     ]);
     const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
     expect(byName.list_documents.annotations?.readOnlyHint).toBe(true);
+    expect(byName.read_document.annotations?.readOnlyHint).toBe(true);
     expect(byName.search_documents.annotations?.readOnlyHint).toBe(true);
   });
 
@@ -341,6 +344,79 @@ describe("/mcp list and search tools", () => {
       { folder: "/Missing" },
       12,
     );
+    expect(res.status).toBe(200);
+    const payload = await toolPayload(res);
+    expect(payload.isError).toBe(true);
+    expect(payload.data).toEqual({ error: "not_found" });
+    expect(JSON.stringify(payload.data)).not.toContain("must-not-appear");
+  });
+
+  it("reads a notebook through the authed route", async () => {
+    process.env.REMARKABLE_TOKEN = "must-not-appear";
+    const nbId = "33333333-3333-3333-3333-333333333333";
+    const pageId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1";
+    const rootHash = "a".repeat(64);
+    const nbHash = "b".repeat(64);
+    const metaHash = "c".repeat(64);
+    const contentHash = "d".repeat(64);
+    const rmHash = "e".repeat(64);
+    const rm = writeRm({ paragraphs: [{ text: "Hello" }] });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === USER_TOKEN_URL) return new Response("fixture-user-token");
+        if (url === ROOT_URL) return new Response(JSON.stringify({ hash: rootHash }));
+        if (url === `${FILES_URL}/${rootHash}`) {
+          return new Response(`3\n${nbHash}:0:${nbId}:0:1\n`);
+        }
+        if (url === `${FILES_URL}/${nbHash}`) {
+          return new Response(
+            `3\n${metaHash}:0:${nbId}.metadata:0:1\n${contentHash}:0:${nbId}.content:0:1\n${rmHash}:0:${pageId}.rm:0:1\n`,
+          );
+        }
+        if (url === `${FILES_URL}/${metaHash}`) {
+          return new Response(
+            JSON.stringify({
+              visibleName: "Hello notes",
+              type: "DocumentType",
+              parent: "",
+              lastModified: "1700000000000",
+              deleted: false,
+            }),
+          );
+        }
+        if (url === `${FILES_URL}/${contentHash}`) {
+          return new Response(
+            JSON.stringify({
+              fileType: "notebook",
+              pageCount: 1,
+              pages: [pageId],
+            }),
+          );
+        }
+        if (url === `${FILES_URL}/${rmHash}`) return new Response(Buffer.from(rm));
+        throw new Error(`unexpected url ${url}`);
+      }),
+    );
+    const res = await callTool("read_document", { id: nbId }, 14);
+    expect(res.status).toBe(200);
+    const payload = await toolPayload(res);
+    expect(payload.isError).toBe(false);
+    expect(payload.data).toEqual({
+      id: nbId,
+      name: "Hello notes",
+      fileType: "notebook",
+      pageCount: 1,
+      pages: [{ page: 1, text: "Hello", highlights: [] }],
+    });
+    expect(JSON.stringify(payload.data)).not.toContain("must-not-appear");
+  });
+
+  it("returns not_found for read_document without leaking tokens", async () => {
+    process.env.REMARKABLE_TOKEN = "must-not-appear";
+    mockLibraryFetch();
+    const res = await callTool("read_document", { id: "missing" }, 15);
     expect(res.status).toBe(200);
     const payload = await toolPayload(res);
     expect(payload.isError).toBe(true);

@@ -2,4 +2,7 @@ This project used sammorrowdrums/remarkable-mcp (MIT License, Copyright (c)
 Sam Morrow) as protocol reference material while designing the reMarkable MCP
 surface.
 
+This project used ricklupton/rmscene (MIT License, Copyright (c) Rick Lupton)
+as format reference for the reMarkable .rm v6 file format.
+
 No source code was copied from sammorrowdrums/remarkable-mcp or from rmscene.
