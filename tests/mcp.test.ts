@@ -1,5 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET, POST } from "@/app/mcp/route";
+import { resetRemarkableClient } from "@/lib/remarkable";
 
 const SECRET = "test-secret";
 const URL = "http://localhost/mcp";
@@ -12,6 +13,9 @@ beforeEach(() => {
 afterEach(() => {
   process.env.REMARKCP_AUTH_SECRET = SECRET;
   delete process.env.REMARKABLE_TOKEN;
+  resetRemarkableClient();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 function jsonHeaders(extra: HeadersInit = {}): HeadersInit {
@@ -114,6 +118,10 @@ describe("/mcp", () => {
 
   it("calls status without exposing the reMarkable token", async () => {
     process.env.REMARKABLE_TOKEN = "must-not-appear";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("fixture-user-token", { status: 200 })),
+    );
     const res = await post(
       {
         jsonrpc: "2.0",
@@ -132,8 +140,65 @@ describe("/mcp", () => {
       version: "0.1.0",
       readOnly: true,
       remarkableTokenConfigured: true,
+      remarkableConnected: true,
+      remarkableError: null,
     });
     expect(JSON.stringify(payload)).not.toContain("must-not-appear");
+    expect(JSON.stringify(payload)).not.toContain("fixture-user-token");
+  });
+
+  it("reports remarkableConnected false with a short error class", async () => {
+    process.env.REMARKABLE_TOKEN = "must-not-appear";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response("raw-forbidden-body", {
+            status: 401,
+            headers: { "www-authenticate": "Bearer realm=cloud" },
+          }),
+      ),
+    );
+    const res = await post(
+      {
+        jsonrpc: "2.0",
+        id: 4,
+        method: "tools/call",
+        params: { name: "status", arguments: {} },
+      },
+      { authorization: `Bearer ${SECRET}` },
+    );
+    expect(res.status).toBe(200);
+    const body = parseRpc(await res.text());
+    const content = (body.result as { content: { type: string; text: string }[] }).content;
+    const payload = JSON.parse(content[0].text) as Record<string, unknown>;
+    expect(payload.remarkableConnected).toBe(false);
+    expect(payload.remarkableError).toBe("unauthorized");
+    const serialized = JSON.stringify(payload);
+    expect(serialized).not.toContain("must-not-appear");
+    expect(serialized).not.toContain("raw-forbidden-body");
+    expect(serialized).not.toContain("www-authenticate");
+  });
+
+  it("reports unconfigured when REMARKABLE_TOKEN is unset", async () => {
+    const res = await post(
+      {
+        jsonrpc: "2.0",
+        id: 5,
+        method: "tools/call",
+        params: { name: "status", arguments: {} },
+      },
+      { authorization: `Bearer ${SECRET}` },
+    );
+    expect(res.status).toBe(200);
+    const body = parseRpc(await res.text());
+    const content = (body.result as { content: { type: string; text: string }[] }).content;
+    const payload = JSON.parse(content[0].text) as Record<string, unknown>;
+    expect(payload).toMatchObject({
+      remarkableTokenConfigured: false,
+      remarkableConnected: false,
+      remarkableError: "unconfigured",
+    });
   });
 
   it("returns 405 for GET", async () => {
