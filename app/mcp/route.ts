@@ -1,7 +1,29 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createMcpHandler } from "mcp-handler";
+import { z } from "zod";
 import { version } from "../../package.json";
-import { checkConnection } from "../../lib/remarkable";
+import {
+  RemarkableError,
+  checkConnection,
+  listDocuments,
+  listFolder,
+  searchDocuments,
+} from "../../lib/remarkable";
+
+function toolError(err: unknown) {
+  const error =
+    err instanceof RemarkableError ? err.code : "unavailable";
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify({ error }) }],
+    isError: true,
+  };
+}
+
+function toolResult(data: unknown) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(data) }],
+  };
+}
 
 const mcp = createMcpHandler(
   (server) => {
@@ -28,6 +50,51 @@ const mcp = createMcpHandler(
             },
           ],
         };
+      },
+    );
+
+    server.registerTool(
+      "list_documents",
+      {
+        description:
+          "List a folder's direct children. folder is a path like /Work/Meetings or a folder id; default is the root. Trash is omitted unless includeTrash is true.",
+        inputSchema: z.object({
+          folder: z.string().optional(),
+          includeTrash: z.boolean().optional(),
+        }),
+        annotations: { readOnlyHint: true },
+      },
+      async ({ folder, includeTrash }) => {
+        try {
+          return toolResult(
+            listFolder(await listDocuments(), folder, includeTrash ?? false),
+          );
+        } catch (err) {
+          return toolError(err);
+        }
+      },
+    );
+
+    server.registerTool(
+      "search_documents",
+      {
+        description:
+          "Case-insensitive substring search on document and folder names. query is required. Optional type (folder or document) and limit (default 25, max 100). Does not search content.",
+        inputSchema: z.object({
+          query: z.string().min(1),
+          type: z.enum(["folder", "document"]).optional(),
+          limit: z.number().int().min(1).max(100).optional(),
+        }),
+        annotations: { readOnlyHint: true },
+      },
+      async ({ query, type, limit }) => {
+        try {
+          return toolResult(
+            searchDocuments(await listDocuments(), query, { type, limit }),
+          );
+        } catch (err) {
+          return toolError(err);
+        }
       },
     );
   },

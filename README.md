@@ -28,6 +28,14 @@ The MCP endpoint is `http://localhost:3000/mcp`.
 | `REMARKCP_AUTH_SECRET` | Yes | Shared secret for bearer auth. If unset or empty, `/mcp` returns 503. |
 | `REMARKABLE_TOKEN` | No | Device token from `pnpm register`. `status` probes the cloud and returns `remarkableConnected` plus a short error class (`unconfigured`, `unauthorized`, or `unavailable`). Never a token or raw response. |
 
+## Tools
+
+All tools are read only. Cloud errors return a short class (`unconfigured`, `unauthorized`, `unavailable`, or `not_found`), never a token or raw response.
+
+- `status`: server name, version, `readOnly: true`, whether `REMARKABLE_TOKEN` is set, and whether the cloud accepted a token exchange.
+- `list_documents`: direct children of a folder. Optional `folder` (a path like `/Work/Meetings` or a folder id; default is the root) and `includeTrash` (default false). Each item has id, name, type (`folder` or `document`), file type (`notebook`, `pdf`, or `epub`), path, and last modified. Folders first, then name.
+- `search_documents`: required `query`, matched as a case-insensitive substring of the name. Optional `type` (`folder` or `document`) and `limit` (default 25, max 100). Does not search document content.
+
 ## Example
 
 ```bash

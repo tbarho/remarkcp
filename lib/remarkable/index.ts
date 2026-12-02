@@ -12,7 +12,8 @@ const LIST_CONCURRENCY = 8;
 export type RemarkableErrorClass =
   | "unconfigured"
   | "unauthorized"
-  | "unavailable";
+  | "unavailable"
+  | "not_found";
 
 export class RemarkableError extends Error {
   constructor(
@@ -31,6 +32,15 @@ export type Document = {
   parent: string;
   lastModified: string | null;
   fileType: string;
+};
+
+export type ListedItem = {
+  id: string;
+  name: string;
+  type: "folder" | "document";
+  fileType: string;
+  path: string;
+  lastModified: string | null;
 };
 
 export type FileEntry = {
@@ -269,6 +279,124 @@ function inferFileType(type: string, files: FileEntry[]): string {
   if (files.some((file) => file.id.endsWith(".pdf"))) return "pdf";
   if (files.some((file) => file.id.endsWith(".epub"))) return "epub";
   return "notebook";
+}
+
+function isFolder(doc: Document): boolean {
+  return doc.type === "CollectionType";
+}
+
+function indexById(docs: Document[]): Map<string, Document> {
+  return new Map(docs.map((doc) => [doc.id, doc]));
+}
+
+// shortcut: deleted items never leave listDocuments; includeTrash only covers parent=trash
+function isTrashed(doc: Document, byId: Map<string, Document>): boolean {
+  const seen = new Set<string>();
+  let current: Document | undefined = doc;
+  while (current) {
+    if (current.parent === "trash") return true;
+    if (seen.has(current.id)) return false;
+    seen.add(current.id);
+    current = byId.get(current.parent);
+  }
+  return false;
+}
+
+function documentPath(doc: Document, byId: Map<string, Document>): string {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  let current: Document | undefined = doc;
+  while (current) {
+    if (seen.has(current.id)) break;
+    seen.add(current.id);
+    names.unshift(current.name);
+    if (!current.parent || current.parent === "trash") {
+      if (current.parent === "trash") names.unshift("trash");
+      break;
+    }
+    current = byId.get(current.parent);
+  }
+  return `/${names.join("/")}`;
+}
+
+function toListed(doc: Document, byId: Map<string, Document>): ListedItem {
+  return {
+    id: doc.id,
+    name: doc.name,
+    type: isFolder(doc) ? "folder" : "document",
+    fileType: doc.fileType,
+    path: documentPath(doc, byId),
+    lastModified: doc.lastModified,
+  };
+}
+
+function sortListed(items: ListedItem[]): ListedItem[] {
+  return items.sort((a, b) => {
+    if (a.type !== b.type) return a.type === "folder" ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+function folderId(docs: Document[], folder?: string): string {
+  if (!folder || folder === "/") return "";
+  const trimmed = folder.replace(/\/+$/, "") || "/";
+  if (trimmed === "trash" || trimmed === "/trash") return "trash";
+
+  const byId = indexById(docs);
+  const asId = byId.get(folder);
+  if (asId) {
+    if (!isFolder(asId)) throw new RemarkableError("not_found");
+    return asId.id;
+  }
+
+  let parent = "";
+  for (const segment of trimmed.split("/").filter(Boolean)) {
+    const child = docs.find(
+      (doc) =>
+        isFolder(doc) &&
+        doc.parent === parent &&
+        doc.name.toLowerCase() === segment.toLowerCase(),
+    );
+    if (!child) throw new RemarkableError("not_found");
+    parent = child.id;
+  }
+  return parent;
+}
+
+export function listFolder(
+  docs: Document[],
+  folder?: string,
+  includeTrash = false,
+): ListedItem[] {
+  const byId = indexById(docs);
+  const parent = folderId(docs, folder);
+  return sortListed(
+    docs
+      .filter((doc) => doc.parent === parent)
+      .filter((doc) => includeTrash || !isTrashed(doc, byId))
+      .map((doc) => toListed(doc, byId)),
+  );
+}
+
+export function searchDocuments(
+  docs: Document[],
+  query: string,
+  options: { type?: "folder" | "document"; limit?: number } = {},
+): ListedItem[] {
+  const byId = indexById(docs);
+  const needle = query.toLowerCase();
+  const limit = Math.min(options.limit ?? 25, 100);
+  const matches = sortListed(
+    docs
+      .filter((doc) => !isTrashed(doc, byId))
+      .filter((doc) => doc.name.toLowerCase().includes(needle))
+      .filter((doc) => {
+        if (!options.type) return true;
+        return (isFolder(doc) ? "folder" : "document") === options.type;
+      })
+      .map((doc) => toListed(doc, byId)),
+  );
+  return matches.slice(0, limit);
 }
 
 export async function checkConnection(): Promise<{

@@ -6,8 +6,11 @@ import {
   exchangeUserToken,
   listDocumentFiles,
   listDocuments,
+  listFolder,
   registerDevice,
   resetRemarkableClient,
+  searchDocuments,
+  type Document,
 } from "@/lib/remarkable";
 
 const USER_TOKEN_URL =
@@ -297,5 +300,156 @@ describe("reMarkable client", () => {
       code: "unavailable",
       status: 503,
     });
+  });
+
+  it("lists root children with paths, folders first", async () => {
+    mockFetch((url) => {
+      if (url === USER_TOKEN_URL) return json(USER_TOKEN);
+      if (url === ROOT_URL) return json(ROOT_JSON);
+      if (url === `${FILES_URL}/${ROOT_HASH}`) return json(ROOT_INDEX);
+      if (url === `${FILES_URL}/${DOC_HASH}`) return json(DOC_INDEX);
+      if (url === `${FILES_URL}/${FOLDER_HASH}`) return json(FOLDER_INDEX);
+      if (url === `${FILES_URL}/${DOC_META_HASH}`) return json(DOC_METADATA);
+      if (url === `${FILES_URL}/${FOLDER_META_HASH}`) return json(FOLDER_METADATA);
+      throw new Error(`unexpected url ${url}`);
+    });
+
+    expect(listFolder(await listDocuments())).toEqual([
+      {
+        id: "22222222-2222-2222-2222-222222222222",
+        name: "Projects",
+        type: "folder",
+        fileType: "",
+        path: "/Projects",
+        lastModified: "2023-11-14T22:13:21.000Z",
+      },
+      {
+        id: "11111111-1111-1111-1111-111111111111",
+        name: "Weekly notes",
+        type: "document",
+        fileType: "pdf",
+        path: "/Weekly notes",
+        lastModified: "2023-11-14T22:13:20.000Z",
+      },
+    ]);
+  });
+});
+
+function item(partial: Partial<Document> & Pick<Document, "id" | "name">): Document {
+  return {
+    type: "DocumentType",
+    parent: "",
+    lastModified: null,
+    fileType: "notebook",
+    ...partial,
+  };
+}
+
+describe("listFolder and searchDocuments", () => {
+  const work = item({
+    id: "work",
+    name: "Work",
+    type: "CollectionType",
+    fileType: "",
+  });
+  const meetings = item({
+    id: "meet",
+    name: "Meetings",
+    type: "CollectionType",
+    parent: "work",
+    fileType: "",
+  });
+  const standup = item({
+    id: "standup",
+    name: "Standup notes",
+    parent: "meet",
+  });
+  const dumped = item({
+    id: "dumped",
+    name: "Old notes",
+    parent: "trash",
+  });
+  const nested = [work, meetings, standup, dumped];
+
+  it("lists a nested folder by path and by id", () => {
+    const byPath = listFolder(nested, "/Work/Meetings");
+    const byId = listFolder(nested, "meet");
+    expect(byPath).toEqual(byId);
+    expect(byPath).toEqual([
+      {
+        id: "standup",
+        name: "Standup notes",
+        type: "document",
+        fileType: "notebook",
+        path: "/Work/Meetings/Standup notes",
+        lastModified: null,
+      },
+    ]);
+  });
+
+  it("excludes trash unless includeTrash is true", () => {
+    expect(listFolder(nested).map((entry) => entry.id)).toEqual(["work"]);
+    expect(listFolder(nested, "trash")).toEqual([]);
+    expect(listFolder(nested, "trash", true)).toEqual([
+      {
+        id: "dumped",
+        name: "Old notes",
+        type: "document",
+        fileType: "notebook",
+        path: "/trash/Old notes",
+        lastModified: null,
+      },
+    ]);
+  });
+
+  it("stops path walks on a parent cycle", () => {
+    const a = item({
+      id: "a",
+      name: "A",
+      type: "CollectionType",
+      parent: "b",
+      fileType: "",
+    });
+    const b = item({
+      id: "b",
+      name: "B",
+      type: "CollectionType",
+      parent: "a",
+      fileType: "",
+    });
+    expect(listFolder([a, b], "a")).toEqual([
+      {
+        id: "b",
+        name: "B",
+        type: "folder",
+        fileType: "",
+        path: "/A/B",
+        lastModified: null,
+      },
+    ]);
+  });
+
+  it("searches names case-insensitively and respects limit", () => {
+    const docs = [
+      item({ id: "1", name: "Weekly notes" }),
+      item({ id: "2", name: "Other" }),
+      item({ id: "3", name: "NOTEBOOK ideas" }),
+      item({ id: "4", name: "Meeting notes" }),
+      dumped,
+    ];
+    expect(searchDocuments(docs, "note").map((entry) => entry.id)).toEqual([
+      "4",
+      "3",
+      "1",
+    ]);
+    expect(searchDocuments(docs, "note", { limit: 1 })).toHaveLength(1);
+    expect(searchDocuments(docs, "note", { limit: 1 })[0].path).toBe(
+      "/Meeting notes",
+    );
+  });
+
+  it("throws not_found for an unknown folder", () => {
+    expect(() => listFolder(nested, "/Work/Missing")).toThrow(RemarkableError);
+    expect(() => listFolder(nested, "/Work/Missing")).toThrow("not_found");
   });
 });
