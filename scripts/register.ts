@@ -8,7 +8,7 @@ async function main(): Promise<void> {
   if (!code) {
     console.error(
       [
-        "Usage: npm run register -- <one-time-code>",
+        "Usage: pnpm register <one-time-code>",
         "Get a code from https://my.remarkable.com/device/browser/connect",
       ].join("\n"),
     );

@@ -6,6 +6,8 @@ const USER_TOKEN_URL = `${AUTH_HOST}/token/json/2/user/new`;
 const STORAGE_ORIGIN = "https://internal.cloud.remarkable.com";
 const ROOT_URL = `${STORAGE_ORIGIN}/sync/v4/root`;
 const FILES_URL = `${STORAGE_ORIGIN}/sync/v3/files`;
+const BLOB_HASH = /^[0-9a-f]{64}$/;
+const LIST_CONCURRENCY = 8;
 
 export type RemarkableErrorClass =
   | "unconfigured"
@@ -13,7 +15,10 @@ export type RemarkableErrorClass =
   | "unavailable";
 
 export class RemarkableError extends Error {
-  constructor(readonly code: RemarkableErrorClass) {
+  constructor(
+    readonly code: RemarkableErrorClass,
+    readonly status = 0,
+  ) {
     super(code);
     this.name = "RemarkableError";
   }
@@ -34,6 +39,7 @@ export type FileEntry = {
   size: number;
 };
 
+// User token is cached in memory per warm instance only.
 let cachedUserToken: string | undefined;
 let pendingUserToken: Promise<string> | undefined;
 
@@ -48,6 +54,11 @@ function deviceToken(): string {
   return token;
 }
 
+function blobUrl(hash: string): string {
+  if (!BLOB_HASH.test(hash)) throw new RemarkableError("unavailable");
+  return `${FILES_URL}/${hash}`;
+}
+
 async function send(url: string, init: RequestInit): Promise<Response> {
   try {
     return await fetch(url, init);
@@ -56,12 +67,15 @@ async function send(url: string, init: RequestInit): Promise<Response> {
   }
 }
 
-function classify(status: number): RemarkableErrorClass {
-  return status === 401 ? "unauthorized" : "unavailable";
+function httpError(res: Response): never {
+  throw new RemarkableError(
+    res.status === 401 ? "unauthorized" : "unavailable",
+    res.status,
+  );
 }
 
 async function readOk(res: Response): Promise<string> {
-  if (!res.ok) throw new RemarkableError(classify(res.status));
+  if (!res.ok) httpError(res);
   return (await res.text()).trim();
 }
 
@@ -120,13 +134,18 @@ async function storageGet(
     cachedUserToken = undefined;
     res = await get(await exchangeUserToken());
   }
-  if (!res.ok) throw new RemarkableError(classify(res.status));
+  if (!res.ok) httpError(res);
   return res;
 }
 
 function parseIndex(text: string): FileEntry[] {
+  const lines = text.trim().split("\n");
+  const schema = lines[0];
+  if (schema !== "3" && schema !== "4") {
+    throw new RemarkableError("unavailable");
+  }
   const entries: FileEntry[] = [];
-  for (const line of text.trim().split("\n").slice(1)) {
+  for (const line of lines.slice(1)) {
     const parts = line.split(":");
     if (parts.length < 5) continue;
     entries.push({
@@ -139,10 +158,28 @@ function parseIndex(text: string): FileEntry[] {
 }
 
 export async function listDocumentFiles(hash: string): Promise<FileEntry[]> {
-  const res = await storageGet(`${FILES_URL}/${hash}`, {
+  const res = await storageGet(blobUrl(hash), {
     "rm-filename": "index",
   });
   return parseIndex(await res.text());
+}
+
+async function mapLimit<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out: R[] = new Array(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (next < items.length) {
+        const i = next++;
+        out[i] = await fn(items[i]);
+      }
+    }),
+  );
+  return out;
 }
 
 export async function listDocuments(): Promise<Document[]> {
@@ -155,35 +192,52 @@ export async function listDocuments(): Promise<Document[]> {
   }
   if (!root.hash) throw new RemarkableError("unavailable");
 
-  const indexRes = await storageGet(`${FILES_URL}/${root.hash}`, {
+  const indexRes = await storageGet(blobUrl(root.hash), {
     "rm-filename": "root.docSchema",
   });
-  const docs: Document[] = [];
-  for (const entry of parseIndex(await indexRes.text())) {
-    const doc = await loadDocument(entry);
-    if (doc) docs.push(doc);
-  }
-  return docs;
+  const loaded = await mapLimit(
+    parseIndex(await indexRes.text()),
+    LIST_CONCURRENCY,
+    loadDocument,
+  );
+  return loaded.filter((doc): doc is Document => doc !== null);
+}
+
+function isNotFound(err: unknown): boolean {
+  return err instanceof RemarkableError && err.status === 404;
 }
 
 async function loadDocument(entry: FileEntry): Promise<Document | null> {
   let files: FileEntry[];
   try {
-    files = await listDocumentFiles(entry.hash);
-  } catch {
-    return null;
+    const res = await storageGet(blobUrl(entry.hash), {
+      "rm-filename": "index",
+    });
+    try {
+      files = parseIndex(await res.text());
+    } catch {
+      return null;
+    }
+  } catch (err) {
+    if (isNotFound(err)) return null;
+    throw err;
   }
   const metaEntry = files.find((file) => file.id.endsWith(".metadata"));
   if (!metaEntry) return null;
 
   let metadata: Record<string, unknown>;
   try {
-    const metaRes = await storageGet(`${FILES_URL}/${metaEntry.hash}`, {
+    const metaRes = await storageGet(blobUrl(metaEntry.hash), {
       "rm-filename": metaEntry.id,
     });
-    metadata = JSON.parse(await metaRes.text()) as Record<string, unknown>;
-  } catch {
-    return null;
+    try {
+      metadata = JSON.parse(await metaRes.text()) as Record<string, unknown>;
+    } catch {
+      return null;
+    }
+  } catch (err) {
+    if (isNotFound(err)) return null;
+    throw err;
   }
   if (metadata.deleted === true) return null;
 
@@ -204,6 +258,7 @@ async function loadDocument(entry: FileEntry): Promise<Document | null> {
 }
 
 function parseLastModified(value: unknown): string | null {
+  if (value == null || value === "") return null;
   const ms = Number(value);
   if (!Number.isFinite(ms)) return null;
   return new Date(ms).toISOString();

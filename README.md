@@ -15,10 +15,10 @@ pnpm dev
 
 The MCP endpoint is `http://localhost:3000/mcp`.
 
-## Register (`npm run register`)
+## Register
 
 1. Open https://my.remarkable.com/device/browser/connect and copy the one-time code.
-2. Run `npm run register -- <code>` (or `pnpm register <code>`).
+2. Run `pnpm register <code>`.
 3. Store the printed value as the `REMARKABLE_TOKEN` secret. The script prints the token once and never writes it to disk.
 
 ## Environment variables
@@ -26,7 +26,7 @@ The MCP endpoint is `http://localhost:3000/mcp`.
 | Name | Required | Description |
 | --- | --- | --- |
 | `REMARKCP_AUTH_SECRET` | Yes | Shared secret for bearer auth. If unset or empty, `/mcp` returns 503. |
-| `REMARKABLE_TOKEN` | No | Device token from `npm run register`. `status` probes the cloud and returns `remarkableConnected` plus a short error class (`unconfigured`, `unauthorized`, or `unavailable`). Never a token or raw response. |
+| `REMARKABLE_TOKEN` | No | Device token from `pnpm register`. `status` probes the cloud and returns `remarkableConnected` plus a short error class (`unconfigured`, `unauthorized`, or `unavailable`). Never a token or raw response. |
 
 ## Example
 

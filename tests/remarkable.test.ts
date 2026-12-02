@@ -6,6 +6,7 @@ import {
   exchangeUserToken,
   listDocumentFiles,
   listDocuments,
+  registerDevice,
   resetRemarkableClient,
 } from "@/lib/remarkable";
 
@@ -175,5 +176,126 @@ describe("reMarkable client", () => {
           ),
       ),
     ).toBe(false);
+  });
+
+  it("refreshes the user token and retries storage GET on 401", async () => {
+    let tokens = 0;
+    let roots = 0;
+    mockFetch((url, init) => {
+      if (url === USER_TOKEN_URL) {
+        tokens += 1;
+        return json(tokens === 1 ? "user-token-a" : "user-token-b");
+      }
+      const auth = new Headers(init?.headers).get("authorization");
+      if (url === ROOT_URL) {
+        roots += 1;
+        if (roots === 1) {
+          expect(auth).toBe("Bearer user-token-a");
+          return json("expired", 401);
+        }
+        expect(auth).toBe("Bearer user-token-b");
+        return json(ROOT_JSON);
+      }
+      expect(auth).toBe("Bearer user-token-b");
+      if (url === `${FILES_URL}/${ROOT_HASH}`) return json(ROOT_INDEX);
+      if (url === `${FILES_URL}/${DOC_HASH}`) return json(DOC_INDEX);
+      if (url === `${FILES_URL}/${FOLDER_HASH}`) return json(FOLDER_INDEX);
+      if (url === `${FILES_URL}/${DOC_META_HASH}`) return json(DOC_METADATA);
+      if (url === `${FILES_URL}/${FOLDER_META_HASH}`) return json(FOLDER_METADATA);
+      throw new Error(`unexpected url ${url}`);
+    });
+
+    await listDocuments();
+    expect(tokens).toBe(2);
+    expect(roots).toBe(2);
+  });
+
+  it("maps 429 and 5xx to unavailable", async () => {
+    mockFetch(() => json("slow", 429));
+    await expect(exchangeUserToken()).rejects.toMatchObject({
+      code: "unavailable",
+      status: 429,
+    });
+
+    resetRemarkableClient();
+    mockFetch(() => json("down", 503));
+    await expect(exchangeUserToken()).rejects.toMatchObject({
+      code: "unavailable",
+      status: 503,
+    });
+  });
+
+  it("dedupes an in-flight token exchange", async () => {
+    let release: (value: Response) => void = () => {};
+    const gate = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    const fetchMock = mockFetch(() => gate);
+
+    const first = exchangeUserToken();
+    const second = exchangeUserToken();
+    release(json(USER_TOKEN));
+    await expect(Promise.all([first, second])).resolves.toEqual([
+      USER_TOKEN,
+      USER_TOKEN,
+    ]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("registers a device with mocked fetch", async () => {
+    const fetchMock = mockFetch((url, init) => {
+      expect(url).toBe(
+        "https://webapp-prod.cloud.remarkable.engineering/token/json/2/device/new",
+      );
+      expect(init?.method).toBe("POST");
+      const body = JSON.parse(String(init?.body)) as {
+        code: string;
+        deviceDesc: string;
+        deviceID: string;
+      };
+      expect(body.code).toBe("fixture-one-time-code");
+      expect(body.deviceDesc).toBe("desktop-linux");
+      expect(body.deviceID).toMatch(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+      );
+      return json(DEVICE_TOKEN);
+    });
+
+    await expect(registerDevice("fixture-one-time-code")).resolves.toBe(
+      DEVICE_TOKEN,
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects an unsupported index schema", async () => {
+    mockFetch((url) => {
+      if (url === USER_TOKEN_URL) return json(USER_TOKEN);
+      if (url === ROOT_URL) return json(ROOT_JSON);
+      if (url === `${FILES_URL}/${ROOT_HASH}`) {
+        return json(
+          "2\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:0:11111111-1111-1111-1111-111111111111:0:1\n",
+        );
+      }
+      throw new Error(`unexpected url ${url}`);
+    });
+
+    await expect(listDocuments()).rejects.toMatchObject({ code: "unavailable" });
+  });
+
+  it("propagates a 5xx mid-list instead of a partial result", async () => {
+    mockFetch((url) => {
+      if (url === USER_TOKEN_URL) return json(USER_TOKEN);
+      if (url === ROOT_URL) return json(ROOT_JSON);
+      if (url === `${FILES_URL}/${ROOT_HASH}`) return json(ROOT_INDEX);
+      if (url === `${FILES_URL}/${DOC_HASH}`) return json(DOC_INDEX);
+      if (url === `${FILES_URL}/${DOC_META_HASH}`) return json(DOC_METADATA);
+      if (url === `${FILES_URL}/${FOLDER_HASH}`) return json("down", 503);
+      throw new Error(`unexpected url ${url}`);
+    });
+
+    await expect(listDocuments()).rejects.toMatchObject({
+      code: "unavailable",
+      status: 503,
+    });
   });
 });
