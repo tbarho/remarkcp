@@ -1,0 +1,439 @@
+export class RmError extends Error {
+  readonly code = "unavailable" as const;
+  constructor() {
+    super("unavailable");
+    this.name = "RmError";
+  }
+}
+
+export type RmHighlight = { text: string; color: string };
+
+export type RmPage = { text: string; highlights: RmHighlight[] };
+
+const HEADER = "reMarkable .lines file, version=6";
+const HEADER_LEN = 43;
+const END = "0:0";
+const COLORS = [
+  "black",
+  "grey",
+  "white",
+  "yellow",
+  "green",
+  "pink",
+  "blue",
+  "red",
+  "grey",
+  "yellow",
+  "green",
+  "cyan",
+  "magenta",
+  "yellow",
+];
+
+function fail(): never {
+  throw new RmError();
+}
+
+class Cur {
+  constructor(
+    private readonly b: Uint8Array,
+    private i = 0,
+    private readonly end = b.length,
+  ) {}
+
+  get left(): number {
+    return this.end - this.i;
+  }
+
+  private need(n: number): void {
+    if (n < 0 || this.i + n > this.end) fail();
+  }
+
+  u8(): number {
+    this.need(1);
+    return this.b[this.i++];
+  }
+
+  u32(): number {
+    this.need(4);
+    const v = new DataView(
+      this.b.buffer,
+      this.b.byteOffset + this.i,
+      4,
+    ).getUint32(0, true);
+    this.i += 4;
+    return v;
+  }
+
+  bytes(n: number): Uint8Array {
+    this.need(n);
+    const slice = this.b.subarray(this.i, this.i + n);
+    this.i += n;
+    return slice;
+  }
+
+  varuint(): number {
+    let n = 0;
+    let mul = 1;
+    for (let k = 0; k < 8; k++) {
+      const x = this.u8();
+      n += (x & 0x7f) * mul;
+      if (!(x & 0x80)) return n;
+      mul *= 128;
+    }
+    fail();
+  }
+
+  crdt(): [number, number] {
+    return [this.u8(), this.varuint()];
+  }
+
+  tag(): { index: number; type: number } {
+    const x = this.varuint();
+    return { index: Math.floor(x / 16), type: x & 0xf };
+  }
+
+  peekTag(): { index: number; type: number } | null {
+    const saved = this.i;
+    try {
+      return this.tag();
+    } catch {
+      return null;
+    } finally {
+      this.i = saved;
+    }
+  }
+
+  expect(index: number, type: number): void {
+    const tag = this.tag();
+    if (tag.index !== index || tag.type !== type) fail();
+  }
+
+  has(index: number, type: number): boolean {
+    const tag = this.peekTag();
+    return tag !== null && tag.index === index && tag.type === type;
+  }
+
+  id(index: number): [number, number] {
+    this.expect(index, 0xf);
+    return this.crdt();
+  }
+
+  taggedU32(index: number): number {
+    this.expect(index, 0x4);
+    return this.u32();
+  }
+
+  optU32(index: number): number | null {
+    return this.has(index, 0x4) ? this.taggedU32(index) : null;
+  }
+
+  sub(index: number): Cur {
+    this.expect(index, 0xc);
+    return new Cur(this.bytes(this.u32()));
+  }
+
+  optSub(index: number): Cur | null {
+    return this.has(index, 0xc) ? this.sub(index) : null;
+  }
+
+  str(index: number): { text: string; fmt: number | null } {
+    const inner = this.sub(index);
+    const n = inner.varuint();
+    inner.u8();
+    const text = new TextDecoder().decode(inner.bytes(n));
+    const fmt = inner.has(2, 0x4) ? inner.taggedU32(2) : null;
+    return { text, fmt };
+  }
+}
+
+type Item = {
+  id: [number, number];
+  left: [number, number];
+  right: [number, number];
+  deleted: number;
+  text: string;
+};
+
+function key(id: [number, number]): string {
+  return `${id[0]}:${id[1]}`;
+}
+
+function readItem(cur: Cur): Item {
+  const item = cur.sub(0);
+  const id = item.id(2);
+  const left = item.id(3);
+  const right = item.id(4);
+  const deleted = item.taggedU32(5);
+  let text = "";
+  if (item.has(6, 0xc)) {
+    const got = item.str(6);
+    if (got.fmt == null) text = got.text;
+  }
+  return { id, left, right, deleted, text };
+}
+
+function readRootText(cur: Cur): { items: Item[]; styles: Map<string, number> } {
+  cur.id(1);
+  const body = cur.sub(2);
+  const items: Item[] = [];
+  const itemWrap = body.optSub(1);
+  if (itemWrap) {
+    const inner = itemWrap.sub(1);
+    const n = inner.varuint();
+    for (let i = 0; i < n; i++) items.push(readItem(inner));
+  }
+  const styles = new Map<string, number>();
+  const fmtWrap = body.optSub(2);
+  if (fmtWrap) {
+    const inner = fmtWrap.sub(1);
+    const n = inner.varuint();
+    for (let i = 0; i < n; i++) {
+      const char = inner.crdt();
+      inner.id(1);
+      const style = inner.sub(2);
+      style.u8();
+      styles.set(key(char), style.u8());
+    }
+  }
+  return { items, styles };
+}
+
+function hex6(packed: number): string {
+  const r = (packed >>> 16) & 0xff;
+  const g = (packed >>> 8) & 0xff;
+  const b = packed & 0xff;
+  return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, "0")}`;
+}
+
+function readGlyph(cur: Cur): RmHighlight | null {
+  cur.id(1);
+  cur.id(2);
+  cur.id(3);
+  cur.id(4);
+  const deleted = cur.taggedU32(5);
+  const value = cur.optSub(6);
+  if (deleted || !value) return null;
+  if (value.u8() !== 1) return null;
+  value.optU32(2);
+  value.optU32(3);
+  if (!value.has(4, 0x4)) return null;
+  const colorId = value.taggedU32(4);
+  if (!value.has(5, 0xc)) return null;
+  const { text } = value.str(5);
+  if (!text) return null;
+  value.optSub(6);
+  let color = COLORS[colorId] ?? "unknown";
+  if (colorId === 9 && value.has(10, 0x4)) color = hex6(value.taggedU32(10));
+  return { text, color };
+}
+
+const MAX_EXPAND = 1_000_000;
+
+function expand(items: Item[]): Item[] {
+  const out: Item[] = [];
+  let total = 0;
+  for (const item of items) {
+    if (item.deleted > 0) {
+      total += item.deleted;
+      if (total > MAX_EXPAND) fail();
+      let id = item.id;
+      let left = item.left;
+      for (let i = 0; i < item.deleted; i++) {
+        const last = i === item.deleted - 1;
+        const next: [number, number] = [id[0], id[1] + 1];
+        out.push({
+          id,
+          left,
+          right: last ? item.right : next,
+          deleted: 1,
+          text: "",
+        });
+        left = id;
+        id = next;
+      }
+      continue;
+    }
+    const chars = [...item.text];
+    if (!chars.length) {
+      out.push(item);
+      continue;
+    }
+    total += chars.length;
+    if (total > MAX_EXPAND) fail();
+    let id = item.id;
+    let left = item.left;
+    for (let i = 0; i < chars.length; i++) {
+      const last = i === chars.length - 1;
+      const next: [number, number] = [id[0], id[1] + 1];
+      out.push({
+        id,
+        left,
+        right: last ? item.right : next,
+        deleted: 0,
+        text: chars[i],
+      });
+      left = id;
+      id = next;
+    }
+  }
+  return out;
+}
+
+function isEnd(id: [number, number]): boolean {
+  return id[0] === 0 && id[1] === 0;
+}
+
+function side(
+  id: [number, number],
+  which: "left" | "right",
+  known: Set<string>,
+): string {
+  const k = key(id);
+  if (isEnd(id) || !known.has(k)) return which === "left" ? "__start" : "__end";
+  return k;
+}
+
+function rank(node: string): [number, number, number] {
+  if (node === "__start") return [0, 0, 0];
+  if (node === "__end") return [2, 0, 0];
+  const colon = node.indexOf(":");
+  return [1, -Number(node.slice(0, colon)), Number(node.slice(colon + 1))];
+}
+
+function before(a: string, b: string): boolean {
+  const ra = rank(a);
+  const rb = rank(b);
+  if (ra[0] !== rb[0]) return ra[0] < rb[0];
+  if (ra[1] !== rb[1]) return ra[1] < rb[1];
+  return ra[2] < rb[2];
+}
+
+function insertReady(ready: string[], q: number, node: string): void {
+  let i = q;
+  while (i < ready.length && before(ready[i], node)) i++;
+  ready.splice(i, 0, node);
+}
+
+function order(items: Item[]): Item[] {
+  const chars = expand(items);
+  const byId = new Map<string, Item>();
+  const known = new Set<string>();
+  for (const item of chars) {
+    const k = key(item.id);
+    byId.set(k, item);
+    known.add(k);
+  }
+  const graph = new Map<string, string[]>();
+  const inDegree = new Map<string, number>();
+  const nodes = new Set<string>(["__start", "__end"]);
+  for (const k of known) nodes.add(k);
+  for (const node of nodes) inDegree.set(node, 0);
+
+  const edge = (from: string, to: string): void => {
+    const list = graph.get(from);
+    if (list) list.push(to);
+    else graph.set(from, [to]);
+    inDegree.set(to, (inDegree.get(to) ?? 0) + 1);
+  };
+  for (const item of chars) {
+    const k = key(item.id);
+    edge(side(item.left, "left", known), k);
+    edge(k, side(item.right, "right", known));
+  }
+
+  const ready: string[] = [];
+  for (const node of nodes) {
+    if (inDegree.get(node) === 0) insertReady(ready, 0, node);
+  }
+  const out: Item[] = [];
+  let q = 0;
+  let sawEnd = false;
+  while (q < ready.length) {
+    const node = ready[q++];
+    if (node === "__end") {
+      sawEnd = true;
+      break;
+    }
+    const item = byId.get(node);
+    if (item) out.push(item);
+    const deps = graph.get(node);
+    if (!deps) continue;
+    for (let i = 0; i < deps.length; i++) {
+      const dep = deps[i];
+      const n = (inDegree.get(dep) ?? 0) - 1;
+      inDegree.set(dep, n);
+      if (n === 0) insertReady(ready, q, dep);
+    }
+  }
+  if (!sawEnd) fail();
+  return out;
+}
+
+function wrap(style: number, text: string): string {
+  switch (style) {
+    case 2:
+      return `# ${text}`;
+    case 3:
+      return `**${text}**`;
+    case 4:
+    case 5:
+      return `- ${text}`;
+    case 6:
+      return `- [ ] ${text}`;
+    case 7:
+      return `- [x] ${text}`;
+    case 10:
+      return `1. ${text}`;
+    default:
+      return text;
+  }
+}
+
+function renderText(items: Item[], styles: Map<string, number>): string {
+  const paras: string[] = [];
+  let start = END;
+  let buf = "";
+  for (const item of order(items)) {
+    if (item.deleted || !item.text) continue;
+    if (item.text === "\n") {
+      paras.push(buf ? wrap(styles.get(start) ?? 0, buf) : "");
+      buf = "";
+      start = key(item.id);
+    } else {
+      buf += item.text;
+    }
+  }
+  if (buf) paras.push(wrap(styles.get(start) ?? 0, buf));
+  return paras.join("\n");
+}
+
+export function parseRm(buf: Uint8Array): RmPage {
+  if (buf.length < HEADER_LEN) fail();
+  const head = new TextDecoder().decode(buf.subarray(0, HEADER_LEN));
+  if (!head.startsWith(HEADER) || /[^\u0020]/.test(head.slice(HEADER.length))) {
+    fail();
+  }
+  const cur = new Cur(buf, HEADER_LEN);
+  let text = "";
+  const highlights: RmHighlight[] = [];
+  while (cur.left > 0) {
+    if (cur.left < 8) fail();
+    const size = cur.u32();
+    const unknown = cur.u8();
+    const min = cur.u8();
+    const current = cur.u8();
+    const type = cur.u8();
+    if (unknown !== 0 || min > current) fail();
+    const body = new Cur(cur.bytes(size));
+    if (type === 0x07) {
+      const { items, styles } = readRootText(body);
+      const piece = renderText(items, styles);
+      text = text ? `${text}\n${piece}` : piece;
+    } else if (type === 0x03) {
+      const highlight = readGlyph(body);
+      if (highlight) highlights.push(highlight);
+    }
+  }
+  return { text, highlights };
+}

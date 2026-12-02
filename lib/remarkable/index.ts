@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { RmError, parseRm } from "../rm";
 
 const AUTH_HOST = "https://webapp-prod.cloud.remarkable.engineering";
 const DEVICE_TOKEN_URL = `${AUTH_HOST}/token/json/2/device/new`;
@@ -14,7 +15,8 @@ export type RemarkableErrorClass =
   | "unauthorized"
   | "unavailable"
   | "not_found"
-  | "ambiguous";
+  | "ambiguous"
+  | "invalid_input";
 
 export class RemarkableError extends Error {
   constructor(
@@ -29,6 +31,7 @@ export class RemarkableError extends Error {
 
 export type Document = {
   id: string;
+  hash: string;
   name: string;
   type: string;
   parent: string;
@@ -194,7 +197,7 @@ async function mapLimit<T, R>(
   return out;
 }
 
-export async function listDocuments(): Promise<Document[]> {
+async function loadRootIndex(): Promise<FileEntry[]> {
   const rootRes = await storageGet(ROOT_URL);
   let root: { hash?: string };
   try {
@@ -203,12 +206,15 @@ export async function listDocuments(): Promise<Document[]> {
     throw new RemarkableError("unavailable");
   }
   if (!root.hash) throw new RemarkableError("unavailable");
-
   const indexRes = await storageGet(blobUrl(root.hash), {
     "rm-filename": "root.docSchema",
   });
+  return parseIndex(await indexRes.text());
+}
+
+export async function listDocuments(): Promise<Document[]> {
   const loaded = await mapLimit(
-    parseIndex(await indexRes.text()),
+    await loadRootIndex(),
     LIST_CONCURRENCY,
     loadDocument,
   );
@@ -257,6 +263,7 @@ async function loadDocument(entry: FileEntry): Promise<Document | null> {
     typeof metadata.type === "string" ? metadata.type : "DocumentType";
   return {
     id: entry.id,
+    hash: entry.hash,
     name:
       typeof metadata.visibleName === "string"
         ? metadata.visibleName
@@ -442,5 +449,284 @@ export async function checkConnection(): Promise<{
     const error =
       err instanceof RemarkableError ? err.code : "unavailable";
     return { connected: false, error };
+  }
+}
+
+const PAGE_CAP = 20;
+const MAX_BLOB = 50 * 1024 * 1024;
+
+export type ReadHighlight = {
+  text: string;
+  color: string;
+  page: number;
+};
+
+export type ReadPage = {
+  page: number;
+  text: string;
+  highlights: ReadHighlight[];
+};
+
+export type ReadDocument = {
+  id: string;
+  name: string;
+  fileType: string;
+  pageCount: number;
+  pages: ReadPage[];
+  truncated?: true;
+  nextPage?: number;
+  message?: string;
+};
+
+async function getFile(file: FileEntry): Promise<Uint8Array> {
+  if (Number.isFinite(file.size) && file.size > MAX_BLOB) {
+    throw new RemarkableError("unavailable");
+  }
+  const res = await storageGet(blobUrl(file.hash), { "rm-filename": file.id });
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+function pageRange(
+  spec: string | undefined,
+  pageCount: number,
+): { pages: number[]; truncated?: true; nextPage?: number } {
+  let start = 1;
+  let end = pageCount;
+  if (spec) {
+    const dash = spec.indexOf("-");
+    if (dash === -1) {
+      start = Number(spec);
+      end = start;
+    } else {
+      start = Number(spec.slice(0, dash));
+      end = Number(spec.slice(dash + 1));
+    }
+  }
+  if (
+    !Number.isInteger(start) ||
+    !Number.isInteger(end) ||
+    start < 1 ||
+    end < start
+  ) {
+    throw new RemarkableError("invalid_input", 0, "invalid pages");
+  }
+  if (start > pageCount) return { pages: [] };
+  const wanted = Math.min(end, pageCount);
+  const capped = Math.min(wanted, start + PAGE_CAP - 1);
+  const pages: number[] = [];
+  for (let n = start; n <= capped; n++) pages.push(n);
+  if (capped < wanted) return { pages, truncated: true, nextPage: capped + 1 };
+  return { pages };
+}
+
+type PageRef = { id: string; pdfPage: number | null };
+
+function pageDeleted(row: object): boolean {
+  if (!("deleted" in row)) return false;
+  const d = (row as { deleted?: unknown }).deleted;
+  if (d == null) return false;
+  if (d === true || d === 1) return true;
+  if (typeof d === "object" && "value" in d) {
+    return Boolean((d as { value: unknown }).value);
+  }
+  return Boolean(d);
+}
+
+function pageIdsFromContent(
+  content: Record<string, unknown>,
+  files: FileEntry[],
+): PageRef[] {
+  const cPages = content.cPages;
+  if (cPages && typeof cPages === "object") {
+    const rows = (cPages as { pages?: unknown }).pages;
+    if (Array.isArray(rows)) {
+      const pages = rows.filter(
+        (row): row is {
+          id: string;
+          idx?: { value?: unknown };
+          redir?: { value?: unknown };
+        } =>
+          !!row &&
+          typeof row === "object" &&
+          typeof (row as { id?: unknown }).id === "string" &&
+          !pageDeleted(row),
+      );
+      pages.sort((a, b) => {
+        const av = a.idx?.value;
+        const bv = b.idx?.value;
+        if (typeof av === "number" && typeof bv === "number") {
+          return av < bv ? -1 : av > bv ? 1 : 0;
+        }
+        const as = String(av ?? "");
+        const bs = String(bv ?? "");
+        return as < bs ? -1 : as > bs ? 1 : 0;
+      });
+      return pages.map((row) => ({
+        id: row.id,
+        pdfPage: typeof row.redir?.value === "number" ? row.redir.value + 1 : null,
+      }));
+    }
+  }
+  const pages = content.pages;
+  if (Array.isArray(pages) && pages.every((id) => typeof id === "string")) {
+    return pages.map((id, i) => ({ id, pdfPage: i + 1 }));
+  }
+  return files
+    .filter((file) => file.id.endsWith(".rm"))
+    .map((file) => ({ id: file.id.slice(0, -3), pdfPage: null as number | null }))
+    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+async function pdfPageText(
+  pdf: {
+    getPage: (n: number) => Promise<{
+      getTextContent: () => Promise<{ items: unknown[] }>;
+    }>;
+  },
+  n: number,
+): Promise<string> {
+  const content = await (await pdf.getPage(n)).getTextContent();
+  return content.items
+    .map((item) => {
+      if (!item || typeof item !== "object" || !("str" in item)) return "";
+      const row = item as { str?: unknown; hasEOL?: boolean };
+      if (typeof row.str !== "string") return "";
+      return row.hasEOL ? `${row.str}\n` : row.str;
+    })
+    .join("")
+    .trimEnd();
+}
+
+function combineText(
+  fileType: string,
+  pdfText: string,
+  rmText: string,
+): string {
+  if (fileType === "epub") return "";
+  if (fileType === "pdf") {
+    if (pdfText && rmText) return `${pdfText}\n${rmText}`;
+    return pdfText || rmText;
+  }
+  return rmText;
+}
+
+export async function readDocument(
+  id: string,
+  pages?: string,
+): Promise<ReadDocument> {
+  const entry = (await loadRootIndex()).find((row) => row.id === id);
+  if (!entry) throw new RemarkableError("not_found");
+  const files = await listDocumentFiles(entry.hash);
+  const metaEntry = files.find((file) => file.id.endsWith(".metadata"));
+  if (!metaEntry) throw new RemarkableError("not_found");
+  let metadata: Record<string, unknown>;
+  try {
+    metadata = JSON.parse(
+      new TextDecoder().decode(await getFile(metaEntry)),
+    ) as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof RemarkableError) throw err;
+    throw new RemarkableError("unavailable");
+  }
+  if (metadata.deleted === true) throw new RemarkableError("not_found");
+  const type =
+    typeof metadata.type === "string" ? metadata.type : "DocumentType";
+  if (type === "CollectionType") throw new RemarkableError("not_found");
+  const name =
+    typeof metadata.visibleName === "string" ? metadata.visibleName : id;
+  const fileType = inferFileType(type, files);
+
+  const contentEntry = files.find((file) => file.id.endsWith(".content"));
+  let content: Record<string, unknown> = {};
+  if (contentEntry) {
+    try {
+      content = JSON.parse(
+        new TextDecoder().decode(await getFile(contentEntry)),
+      ) as Record<string, unknown>;
+    } catch (err) {
+      if (err instanceof RemarkableError) throw err;
+      throw new RemarkableError("unavailable");
+    }
+  }
+
+  const ids = pageIdsFromContent(content, files);
+  let pdf: Awaited<ReturnType<typeof import("unpdf")["getDocumentProxy"]>> | null =
+    null;
+  try {
+    if (fileType === "pdf") {
+      const pdfFile = files.find((file) => file.id.endsWith(".pdf"));
+      if (pdfFile) {
+        try {
+          const { getDocumentProxy } = await import("unpdf");
+          pdf = await getDocumentProxy(await getFile(pdfFile));
+        } catch (err) {
+          if (err instanceof RemarkableError) throw err;
+          throw new RemarkableError("unavailable");
+        }
+      }
+    }
+
+    const pageCount =
+      ids.length ||
+      pdf?.numPages ||
+      (typeof content.pageCount === "number" ? content.pageCount : 0);
+    const { pages: selected, truncated, nextPage } = pageRange(pages, pageCount);
+
+    const parsedPages = await mapLimit(selected, LIST_CONCURRENCY, async (n) => {
+      const pageId = ids[n - 1]?.id;
+      const rm = pageId
+        ? files.find((file) => file.id === `${pageId}.rm`)
+        : undefined;
+      if (!rm) return { text: "", highlights: [] as { text: string; color: string }[] };
+      try {
+        return parseRm(await getFile(rm));
+      } catch (err) {
+        if (err instanceof RmError) throw new RemarkableError("unavailable");
+        throw err;
+      }
+    });
+
+    const pdfByPage = new Map<number, string>();
+    if (pdf) {
+      const want = new Set<number>();
+      for (const n of selected) {
+        const p = ids[n - 1]?.pdfPage;
+        if (p && p >= 1 && p <= pdf.numPages) want.add(p);
+      }
+      for (const p of want) {
+        try {
+          pdfByPage.set(p, await pdfPageText(pdf, p));
+        } catch {
+          throw new RemarkableError("unavailable");
+        }
+      }
+    }
+
+    const out: ReadPage[] = selected.map((n, i) => {
+      const parsed = parsedPages[i];
+      const pdfN = ids[n - 1]?.pdfPage;
+      return {
+        page: n,
+        text: combineText(fileType, (pdfN && pdfByPage.get(pdfN)) || "", parsed.text),
+        highlights: parsed.highlights.map((highlight) => ({
+          ...highlight,
+          page: n,
+        })),
+      };
+    });
+
+    return {
+      id,
+      name,
+      fileType,
+      pageCount,
+      pages: out,
+      ...(truncated ? { truncated, nextPage } : {}),
+      ...(fileType === "epub"
+        ? { message: "EPUB text extraction is unsupported" }
+        : {}),
+    };
+  } finally {
+    await pdf?.loadingTask.destroy();
   }
 }
