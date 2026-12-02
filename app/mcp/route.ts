@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { createMcpHandler } from "mcp-handler";
 import { version } from "../../package.json";
+import { checkConnection } from "../../lib/remarkable";
 
 const mcp = createMcpHandler(
   (server) => {
@@ -8,21 +9,26 @@ const mcp = createMcpHandler(
       "status",
       {
         description:
-          "Server name, version, read-only flag, and whether a reMarkable token is configured. No reMarkable API calls.",
+          "Server name, version, read-only flag, whether a reMarkable token is configured, and whether the cloud accepted a token exchange. Connection errors are a short class only.",
       },
-      async () => ({
-        content: [
-          {
-            type: "text" as const,
-            text: JSON.stringify({
-              name: "remarkcp",
-              version,
-              readOnly: true,
-              remarkableTokenConfigured: Boolean(process.env.REMARKABLE_TOKEN),
-            }),
-          },
-        ],
-      }),
+      async () => {
+        const remarkable = await checkConnection();
+        return {
+          content: [
+            {
+              type: "text" as const,
+              text: JSON.stringify({
+                name: "remarkcp",
+                version,
+                readOnly: true,
+                remarkableTokenConfigured: Boolean(process.env.REMARKABLE_TOKEN),
+                remarkableConnected: remarkable.connected,
+                remarkableError: remarkable.error,
+              }),
+            },
+          ],
+        };
+      },
     );
   },
   { serverInfo: { name: "remarkcp", version } },

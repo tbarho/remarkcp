@@ -6,7 +6,7 @@ Hostable, authenticated MCP server for reMarkable tablets. Read only. Deploy it 
 
 1. Copy `.env.example` to `.env.local`.
 2. Set `REMARKCP_AUTH_SECRET` to a long random string. Clients send it as `Authorization: Bearer <secret>`.
-3. Optionally set `REMARKABLE_TOKEN`. The `status` tool reports only whether it is set.
+3. Register a reMarkable device (below) and set `REMARKABLE_TOKEN` to the printed device token.
 
 ```bash
 pnpm install
@@ -15,12 +15,18 @@ pnpm dev
 
 The MCP endpoint is `http://localhost:3000/mcp`.
 
+## Register
+
+1. Open https://my.remarkable.com/device/browser/connect and copy the one-time code.
+2. Run `pnpm register <code>`.
+3. Store the printed value as the `REMARKABLE_TOKEN` secret. The script prints the token once and never writes it to disk.
+
 ## Environment variables
 
 | Name | Required | Description |
 | --- | --- | --- |
 | `REMARKCP_AUTH_SECRET` | Yes | Shared secret for bearer auth. If unset or empty, `/mcp` returns 503. |
-| `REMARKABLE_TOKEN` | No | reMarkable cloud token. Not called yet. `status` returns a boolean only. |
+| `REMARKABLE_TOKEN` | No | Device token from `pnpm register`. `status` probes the cloud and returns `remarkableConnected` plus a short error class (`unconfigured`, `unauthorized`, or `unavailable`). Never a token or raw response. |
 
 ## Example
 
