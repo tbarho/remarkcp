@@ -54,6 +54,18 @@ describe("parseRm", () => {
     ).toBe("ABC");
   });
 
+  it("rejects a max u32 deleted_length without expanding it", () => {
+    expect(() =>
+      parseRm(
+        writeRm({
+          items: [
+            { id: [1, 1], left: [0, 0], right: [0, 0], deleted: 0xffffffff },
+          ],
+        }),
+      ),
+    ).toThrow(RmError);
+  }, 1000);
+
   it("anchors inserts next to deleted characters", () => {
     const end: [number, number] = [0, 0];
     const a: [number, number] = [1, 1];

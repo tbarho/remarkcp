@@ -228,10 +228,15 @@ function readGlyph(cur: Cur): RmHighlight | null {
   return { text, color };
 }
 
+const MAX_EXPAND = 1_000_000;
+
 function expand(items: Item[]): Item[] {
   const out: Item[] = [];
+  let total = 0;
   for (const item of items) {
     if (item.deleted > 0) {
+      total += item.deleted;
+      if (total > MAX_EXPAND) fail();
       let id = item.id;
       let left = item.left;
       for (let i = 0; i < item.deleted; i++) {
@@ -254,6 +259,8 @@ function expand(items: Item[]): Item[] {
       out.push(item);
       continue;
     }
+    total += chars.length;
+    if (total > MAX_EXPAND) fail();
     let id = item.id;
     let left = item.left;
     for (let i = 0; i < chars.length; i++) {

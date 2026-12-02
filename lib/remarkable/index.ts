@@ -652,77 +652,81 @@ export async function readDocument(
   const ids = pageIdsFromContent(content, files);
   let pdf: Awaited<ReturnType<typeof import("unpdf")["getDocumentProxy"]>> | null =
     null;
-  if (fileType === "pdf") {
-    const pdfFile = files.find((file) => file.id.endsWith(".pdf"));
-    if (pdfFile) {
+  try {
+    if (fileType === "pdf") {
+      const pdfFile = files.find((file) => file.id.endsWith(".pdf"));
+      if (pdfFile) {
+        try {
+          const { getDocumentProxy } = await import("unpdf");
+          pdf = await getDocumentProxy(await getFile(pdfFile));
+        } catch (err) {
+          if (err instanceof RemarkableError) throw err;
+          throw new RemarkableError("unavailable");
+        }
+      }
+    }
+
+    const pageCount =
+      ids.length ||
+      pdf?.numPages ||
+      (typeof content.pageCount === "number" ? content.pageCount : 0);
+    const { pages: selected, truncated, nextPage } = pageRange(pages, pageCount);
+
+    const parsedPages = await mapLimit(selected, LIST_CONCURRENCY, async (n) => {
+      const pageId = ids[n - 1]?.id;
+      const rm = pageId
+        ? files.find((file) => file.id === `${pageId}.rm`)
+        : undefined;
+      if (!rm) return { text: "", highlights: [] as { text: string; color: string }[] };
       try {
-        const { getDocumentProxy } = await import("unpdf");
-        pdf = await getDocumentProxy(await getFile(pdfFile));
+        return parseRm(await getFile(rm));
       } catch (err) {
-        if (err instanceof RemarkableError) throw err;
-        throw new RemarkableError("unavailable");
+        if (err instanceof RmError) throw new RemarkableError("unavailable");
+        throw err;
+      }
+    });
+
+    const pdfByPage = new Map<number, string>();
+    if (pdf) {
+      const want = new Set<number>();
+      for (const n of selected) {
+        const p = ids[n - 1]?.pdfPage;
+        if (p && p >= 1 && p <= pdf.numPages) want.add(p);
+      }
+      for (const p of want) {
+        try {
+          pdfByPage.set(p, await pdfPageText(pdf, p));
+        } catch {
+          throw new RemarkableError("unavailable");
+        }
       }
     }
-  }
 
-  const pageCount =
-    ids.length ||
-    pdf?.numPages ||
-    (typeof content.pageCount === "number" ? content.pageCount : 0);
-  const { pages: selected, truncated, nextPage } = pageRange(pages, pageCount);
-
-  const parsedPages = await mapLimit(selected, LIST_CONCURRENCY, async (n) => {
-    const pageId = ids[n - 1]?.id;
-    const rm = pageId
-      ? files.find((file) => file.id === `${pageId}.rm`)
-      : undefined;
-    if (!rm) return { text: "", highlights: [] as { text: string; color: string }[] };
-    try {
-      return parseRm(await getFile(rm));
-    } catch (err) {
-      if (err instanceof RmError) throw new RemarkableError("unavailable");
-      throw err;
-    }
-  });
-
-  const pdfByPage = new Map<number, string>();
-  if (pdf) {
-    const want = new Set<number>();
-    for (const n of selected) {
-      const p = ids[n - 1]?.pdfPage;
-      if (p && p >= 1 && p <= pdf.numPages) want.add(p);
-    }
-    for (const p of want) {
-      try {
-        pdfByPage.set(p, await pdfPageText(pdf, p));
-      } catch {
-        throw new RemarkableError("unavailable");
-      }
-    }
-  }
-
-  const out: ReadPage[] = selected.map((n, i) => {
-    const parsed = parsedPages[i];
-    const pdfN = ids[n - 1]?.pdfPage;
-    return {
-      page: n,
-      text: combineText(fileType, (pdfN && pdfByPage.get(pdfN)) || "", parsed.text),
-      highlights: parsed.highlights.map((highlight) => ({
-        ...highlight,
+    const out: ReadPage[] = selected.map((n, i) => {
+      const parsed = parsedPages[i];
+      const pdfN = ids[n - 1]?.pdfPage;
+      return {
         page: n,
-      })),
-    };
-  });
+        text: combineText(fileType, (pdfN && pdfByPage.get(pdfN)) || "", parsed.text),
+        highlights: parsed.highlights.map((highlight) => ({
+          ...highlight,
+          page: n,
+        })),
+      };
+    });
 
-  return {
-    id,
-    name,
-    fileType,
-    pageCount,
-    pages: out,
-    ...(truncated ? { truncated, nextPage } : {}),
-    ...(fileType === "epub"
-      ? { message: "EPUB text extraction is unsupported" }
-      : {}),
-  };
+    return {
+      id,
+      name,
+      fileType,
+      pageCount,
+      pages: out,
+      ...(truncated ? { truncated, nextPage } : {}),
+      ...(fileType === "epub"
+        ? { message: "EPUB text extraction is unsupported" }
+        : {}),
+    };
+  } finally {
+    await pdf?.loadingTask.destroy();
+  }
 }
