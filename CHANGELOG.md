@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- CRDT text order expands runs to per-character ids and sorts with left and right ids.
+
 ### Added
 
 - `read_document` tool and a built-in `.rm` v6 parser for typed text and highlights. PDF text via unpdf; EPUB text extraction is unsupported.

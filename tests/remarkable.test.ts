@@ -536,9 +536,9 @@ function hex(n: number): string {
 }
 
 function indexLines(
-  entries: { hash: string; id: string }[],
+  entries: { hash: string; id: string; size?: number }[],
 ): string {
-  return `3\n${entries.map((e) => `${e.hash}:0:${e.id}:0:1`).join("\n")}\n`;
+  return `3\n${entries.map((e) => `${e.hash}:0:${e.id}:0:${e.size ?? 1}`).join("\n")}\n`;
 }
 
 function metaJson(name: string): string {
@@ -698,6 +698,9 @@ describe("readDocument", () => {
     for (const [, init] of storage) {
       expect((init?.method ?? "GET").toUpperCase()).toBe("GET");
     }
+    const fetched = new Set(storage.map(([url]) => String(url)));
+    expect(fetched.has(`${FILES_URL}/${PDF_HASH}`)).toBe(false);
+    expect(fetched.has(`${FILES_URL}/${EPUB_HASH}`)).toBe(false);
   });
 
   it("reads PDF text and .rm highlights", async () => {
@@ -784,12 +787,127 @@ describe("readDocument", () => {
     });
     const first = await readDocument(id, "1-100");
     expect(first.pageCount).toBe(21);
+    expect(first.truncated).toBe(true);
+    expect(first.nextPage).toBe(21);
     expect(first.pages.map((p) => p.page)).toEqual(
       Array.from({ length: 20 }, (_, i) => i + 1),
     );
     const last = await readDocument(id, "21");
+    expect(last.truncated).toBeUndefined();
     expect(last.pages).toEqual([
       { page: 21, text: "P21", highlights: [] },
     ]);
+  });
+
+  it("rejects a reversed page range as invalid_input", async () => {
+    mockReadLibrary();
+    await expect(readDocument(NB_ID, "3-1")).rejects.toMatchObject({
+      code: "invalid_input",
+    });
+  });
+
+  it("maps notebook pages through cPages redir and skips deleted entries", async () => {
+    const id = "77777777-7777-7777-7777-777777777777";
+    const docHash = hex(0xe10);
+    const pEarly = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeee02";
+    const pDel = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeee05";
+    const pLate = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeee10";
+    mockFetch((url) => {
+      if (url === USER_TOKEN_URL) return json(USER_TOKEN);
+      if (url === ROOT_URL) return json(JSON.stringify({ hash: hex(0xe00) }));
+      if (url === `${FILES_URL}/${hex(0xe00)}`) {
+        return json(indexLines([{ hash: docHash, id }]));
+      }
+      if (url === `${FILES_URL}/${docHash}`) {
+        return json(
+          indexLines([
+            { hash: hex(0xe11), id: `${id}.metadata` },
+            { hash: hex(0xe12), id: `${id}.content` },
+            { hash: hex(0xe13), id: `${id}.pdf` },
+            { hash: hex(0xe14), id: `${pEarly}.rm` },
+            { hash: hex(0xe15), id: `${pLate}.rm` },
+          ]),
+        );
+      }
+      if (url === `${FILES_URL}/${hex(0xe11)}`) return json(metaJson("Mapped"));
+      if (url === `${FILES_URL}/${hex(0xe12)}`) {
+        return json(
+          JSON.stringify({
+            fileType: "pdf",
+            pageCount: 3,
+            cPages: {
+              pages: [
+                { id: pLate, idx: { value: 10 }, redir: { value: 0 } },
+                {
+                  id: pDel,
+                  idx: { value: 5 },
+                  deleted: { timestamp: "1:1", value: true },
+                },
+                { id: pEarly, idx: { value: 2 }, redir: { value: 1 } },
+              ],
+            },
+          }),
+        );
+      }
+      if (url === `${FILES_URL}/${hex(0xe13)}`) {
+        return new Response(Buffer.from(pdfWithPages(["PDF one", "PDF two"])));
+      }
+      if (url === `${FILES_URL}/${hex(0xe14)}`) {
+        return new Response(Buffer.from(writeRm({ paragraphs: [{ text: "early" }] })));
+      }
+      if (url === `${FILES_URL}/${hex(0xe15)}`) {
+        return new Response(Buffer.from(writeRm({ paragraphs: [{ text: "late" }] })));
+      }
+      throw new Error(`unexpected url ${url}`);
+    });
+    await expect(readDocument(id)).resolves.toEqual({
+      id,
+      name: "Mapped",
+      fileType: "pdf",
+      pageCount: 2,
+      pages: [
+        {
+          page: 1,
+          text: "PDF two\nearly",
+          highlights: [],
+        },
+        {
+          page: 2,
+          text: "PDF one\nlate",
+          highlights: [],
+        },
+      ],
+    });
+  });
+
+  it("rejects blobs over 50MB without downloading them", async () => {
+    const id = "88888888-8888-8888-8888-888888888888";
+    const docHash = hex(0x990);
+    const bigHash = hex(0x993);
+    mockFetch((url) => {
+      if (url === USER_TOKEN_URL) return json(USER_TOKEN);
+      if (url === ROOT_URL) return json(JSON.stringify({ hash: hex(0x980) }));
+      if (url === `${FILES_URL}/${hex(0x980)}`) {
+        return json(indexLines([{ hash: docHash, id }]));
+      }
+      if (url === `${FILES_URL}/${docHash}`) {
+        return json(
+          indexLines([
+            { hash: hex(0x991), id: `${id}.metadata` },
+            { hash: hex(0x992), id: `${id}.content` },
+            { hash: bigHash, id: `${id}.pdf`, size: 50 * 1024 * 1024 + 1 },
+          ]),
+        );
+      }
+      if (url === `${FILES_URL}/${hex(0x991)}`) return json(metaJson("Huge"));
+      if (url === `${FILES_URL}/${hex(0x992)}`) {
+        return json(JSON.stringify({ fileType: "pdf", pageCount: 1, pages: [] }));
+      }
+      if (url === `${FILES_URL}/${bigHash}`) {
+        throw new Error("downloaded oversized blob");
+      }
+      throw new Error(`unexpected url ${url}`);
+    });
+    await expect(readDocument(id)).rejects.toMatchObject({ code: "unavailable" });
   });
 });

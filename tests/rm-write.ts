@@ -54,16 +54,54 @@ export function skipBlock(type = 0x05, payload = Buffer.from("xxxx")): Buffer {
   return block(type, payload);
 }
 
+export type WriteItem = {
+  id: [number, number];
+  left: [number, number];
+  right: [number, number];
+  text?: string;
+  deleted?: number;
+};
+
 export function writeRm(
   opts: {
     paragraphs?: { text: string; style?: number }[];
-    highlights?: { text: string; color: number }[];
+    items?: WriteItem[];
+    highlights?: {
+      text: string;
+      color: number;
+      rgba?: [number, number, number, number];
+    }[];
     extra?: Buffer[];
   } = {},
 ): Uint8Array {
   const parts: Buffer[] = [HEADER];
+  const rawItems = opts.items;
+  if (rawItems?.length) {
+    const encoded = rawItems.map((it) => {
+      const fields = [
+        taggedId(2, it.id),
+        taggedId(3, it.left),
+        taggedId(4, it.right),
+        taggedU32(5, it.deleted ?? 0),
+      ];
+      if (it.text) fields.push(str(6, it.text));
+      return sub(0, Buffer.concat(fields));
+    });
+    parts.push(
+      block(
+        0x07,
+        Buffer.concat([
+          taggedId(1, [0, 0]),
+          sub(
+            2,
+            sub(1, sub(1, Buffer.concat([varuint(rawItems.length), ...encoded]))),
+          ),
+        ]),
+      ),
+    );
+  }
   const paras = opts.paragraphs ?? [];
-  if (paras.length) {
+  if (!rawItems?.length && paras.length) {
     const joined = paras.map((p) => p.text).join("\n");
     const items = sub(
       0,
@@ -116,6 +154,17 @@ export function writeRm(
       taggedU32(4, highlight.color),
       str(5, highlight.text),
       sub(6, varuint(0)),
+      ...(highlight.rgba
+        ? [
+            taggedU32(
+              10,
+              (highlight.rgba[2] & 0xff) |
+                ((highlight.rgba[1] & 0xff) << 8) |
+                ((highlight.rgba[0] & 0xff) << 16) |
+                ((highlight.rgba[3] & 0xff) << 24),
+            ),
+          ]
+        : []),
     ]);
     parts.push(
       block(

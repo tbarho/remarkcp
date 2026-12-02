@@ -111,7 +111,7 @@ const mcp = createMcpHandler(
       "read_document",
       {
         description:
-          "Read a document by id. Optional pages (a range like 1-3, max 20 per call). Returns page count plus per-page text and highlights. Notebooks use typed text from .rm pages. PDFs add extracted text. EPUB text extraction is unsupported; highlights still return.",
+          "Read a document by id. Optional pages (a range like 1-3, max 20 per call). A cut range sets truncated and nextPage. Returns page count plus per-page text and highlights. Notebooks use typed text from .rm pages. PDFs add extracted text. EPUB text extraction is unsupported; highlights still return.",
         inputSchema: z.object({
           id: z.string().min(1).max(80),
           pages: z

@@ -150,6 +150,7 @@ class Cur {
 type Item = {
   id: [number, number];
   left: [number, number];
+  right: [number, number];
   deleted: number;
   text: string;
 };
@@ -162,18 +163,14 @@ function readItem(cur: Cur): Item {
   const item = cur.sub(0);
   const id = item.id(2);
   const left = item.id(3);
-  item.id(4);
+  const right = item.id(4);
   const deleted = item.taggedU32(5);
-  const value = item.optSub(6);
   let text = "";
-  if (value) {
-    const n = value.varuint();
-    value.u8();
-    const raw = new TextDecoder().decode(value.bytes(n));
-    const fmt = value.has(2, 0x4) ? value.taggedU32(2) : null;
-    if (fmt == null) text = raw;
+  if (item.has(6, 0xc)) {
+    const got = item.str(6);
+    if (got.fmt == null) text = got.text;
   }
-  return { id, left, deleted, text };
+  return { id, left, right, deleted, text };
 }
 
 function readRootText(cur: Cur): { items: Item[]; styles: Map<string, number> } {
@@ -202,6 +199,13 @@ function readRootText(cur: Cur): { items: Item[]; styles: Map<string, number> } 
   return { items, styles };
 }
 
+function hex6(packed: number): string {
+  const r = (packed >>> 16) & 0xff;
+  const g = (packed >>> 8) & 0xff;
+  const b = packed & 0xff;
+  return `#${((r << 16) | (g << 8) | b).toString(16).padStart(6, "0")}`;
+}
+
 function readGlyph(cur: Cur): RmHighlight | null {
   cur.id(1);
   cur.id(2);
@@ -218,80 +222,182 @@ function readGlyph(cur: Cur): RmHighlight | null {
   if (!value.has(5, 0xc)) return null;
   const { text } = value.str(5);
   if (!text) return null;
-  return { text, color: COLORS[colorId] ?? "unknown" };
+  value.optSub(6);
+  let color = COLORS[colorId] ?? "unknown";
+  if (colorId === 9 && value.has(10, 0x4)) color = hex6(value.taggedU32(10));
+  return { text, color };
 }
 
-// shortcut: BFS from left-id END, upgrade if concurrent inserts mis-order
-function order(items: Item[]): Item[] {
-  const byLeft = new Map<string, Item[]>();
-  for (const item of items) {
-    const k = key(item.left);
-    const list = byLeft.get(k);
-    if (list) list.push(item);
-    else byLeft.set(k, [item]);
-  }
-  for (const list of byLeft.values()) {
-    list.sort((a, b) => b.id[0] - a.id[0] || a.id[1] - b.id[1]);
-  }
+function expand(items: Item[]): Item[] {
   const out: Item[] = [];
-  const seen = new Set<string>();
-  const queue = [...(byLeft.get(END) ?? [])];
-  while (queue.length) {
-    const item = queue.shift()!;
-    const id = key(item.id);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    out.push(item);
-    queue.push(...(byLeft.get(id) ?? []));
-  }
   for (const item of items) {
-    if (!seen.has(key(item.id))) out.push(item);
+    if (item.deleted > 0) {
+      let id = item.id;
+      let left = item.left;
+      for (let i = 0; i < item.deleted; i++) {
+        const last = i === item.deleted - 1;
+        const next: [number, number] = [id[0], id[1] + 1];
+        out.push({
+          id,
+          left,
+          right: last ? item.right : next,
+          deleted: 1,
+          text: "",
+        });
+        left = id;
+        id = next;
+      }
+      continue;
+    }
+    const chars = [...item.text];
+    if (!chars.length) {
+      out.push(item);
+      continue;
+    }
+    let id = item.id;
+    let left = item.left;
+    for (let i = 0; i < chars.length; i++) {
+      const last = i === chars.length - 1;
+      const next: [number, number] = [id[0], id[1] + 1];
+      out.push({
+        id,
+        left,
+        right: last ? item.right : next,
+        deleted: 0,
+        text: chars[i],
+      });
+      left = id;
+      id = next;
+    }
   }
   return out;
 }
 
-function md(style: number): string {
+function isEnd(id: [number, number]): boolean {
+  return id[0] === 0 && id[1] === 0;
+}
+
+function side(
+  id: [number, number],
+  which: "left" | "right",
+  known: Set<string>,
+): string {
+  const k = key(id);
+  if (isEnd(id) || !known.has(k)) return which === "left" ? "__start" : "__end";
+  return k;
+}
+
+function rank(node: string): [number, number, number] {
+  if (node === "__start") return [0, 0, 0];
+  if (node === "__end") return [2, 0, 0];
+  const colon = node.indexOf(":");
+  return [1, -Number(node.slice(0, colon)), Number(node.slice(colon + 1))];
+}
+
+function before(a: string, b: string): boolean {
+  const ra = rank(a);
+  const rb = rank(b);
+  if (ra[0] !== rb[0]) return ra[0] < rb[0];
+  if (ra[1] !== rb[1]) return ra[1] < rb[1];
+  return ra[2] < rb[2];
+}
+
+function insertReady(ready: string[], q: number, node: string): void {
+  let i = q;
+  while (i < ready.length && before(ready[i], node)) i++;
+  ready.splice(i, 0, node);
+}
+
+function order(items: Item[]): Item[] {
+  const chars = expand(items);
+  const byId = new Map<string, Item>();
+  const known = new Set<string>();
+  for (const item of chars) {
+    const k = key(item.id);
+    byId.set(k, item);
+    known.add(k);
+  }
+  const graph = new Map<string, string[]>();
+  const inDegree = new Map<string, number>();
+  const nodes = new Set<string>(["__start", "__end"]);
+  for (const k of known) nodes.add(k);
+  for (const node of nodes) inDegree.set(node, 0);
+
+  const edge = (from: string, to: string): void => {
+    const list = graph.get(from);
+    if (list) list.push(to);
+    else graph.set(from, [to]);
+    inDegree.set(to, (inDegree.get(to) ?? 0) + 1);
+  };
+  for (const item of chars) {
+    const k = key(item.id);
+    edge(side(item.left, "left", known), k);
+    edge(k, side(item.right, "right", known));
+  }
+
+  const ready: string[] = [];
+  for (const node of nodes) {
+    if (inDegree.get(node) === 0) insertReady(ready, 0, node);
+  }
+  const out: Item[] = [];
+  let q = 0;
+  let sawEnd = false;
+  while (q < ready.length) {
+    const node = ready[q++];
+    if (node === "__end") {
+      sawEnd = true;
+      break;
+    }
+    const item = byId.get(node);
+    if (item) out.push(item);
+    const deps = graph.get(node);
+    if (!deps) continue;
+    for (let i = 0; i < deps.length; i++) {
+      const dep = deps[i];
+      const n = (inDegree.get(dep) ?? 0) - 1;
+      inDegree.set(dep, n);
+      if (n === 0) insertReady(ready, q, dep);
+    }
+  }
+  if (!sawEnd) fail();
+  return out;
+}
+
+function wrap(style: number, text: string): string {
   switch (style) {
     case 2:
-      return "# ";
+      return `# ${text}`;
     case 3:
-      return "## ";
+      return `**${text}**`;
     case 4:
     case 5:
-      return "- ";
+      return `- ${text}`;
     case 6:
-      return "- [ ] ";
+      return `- [ ] ${text}`;
     case 7:
-      return "- [x] ";
+      return `- [x] ${text}`;
     case 10:
-      return "1. ";
+      return `1. ${text}`;
     default:
-      return "";
+      return text;
   }
 }
 
 function renderText(items: Item[], styles: Map<string, number>): string {
-  const chars: { id: string; ch: string }[] = [];
-  for (const item of order(items)) {
-    if (item.deleted || !item.text) continue;
-    const codes = [...item.text];
-    for (let i = 0; i < codes.length; i++) {
-      chars.push({ id: `${item.id[0]}:${item.id[1] + i}`, ch: codes[i] });
-    }
-  }
   const paras: string[] = [];
   let start = END;
   let buf = "";
-  for (const { id, ch } of chars) {
-    if (ch === "\n") {
-      if (buf) paras.push(`${md(styles.get(start) ?? 0)}${buf}`);
+  for (const item of order(items)) {
+    if (item.deleted || !item.text) continue;
+    if (item.text === "\n") {
+      paras.push(buf ? wrap(styles.get(start) ?? 0, buf) : "");
       buf = "";
-      start = id;
+      start = key(item.id);
     } else {
-      buf += ch;
+      buf += item.text;
     }
   }
-  if (buf) paras.push(`${md(styles.get(start) ?? 0)}${buf}`);
+  if (buf) paras.push(wrap(styles.get(start) ?? 0, buf));
   return paras.join("\n");
 }
 
@@ -307,10 +413,11 @@ export function parseRm(buf: Uint8Array): RmPage {
   while (cur.left > 0) {
     if (cur.left < 8) fail();
     const size = cur.u32();
-    cur.u8();
-    cur.u8();
-    cur.u8();
+    const unknown = cur.u8();
+    const min = cur.u8();
+    const current = cur.u8();
     const type = cur.u8();
+    if (unknown !== 0 || min > current) fail();
     const body = new Cur(cur.bytes(size));
     if (type === 0x07) {
       const { items, styles } = readRootText(body);
