@@ -8,6 +8,7 @@ import {
   listDocuments,
   listFolder,
   readDocument,
+  renderPage,
   searchDocuments,
 } from "../../lib/remarkable";
 
@@ -124,6 +125,36 @@ const mcp = createMcpHandler(
       async ({ id, pages }) => {
         try {
           return toolResult(await readDocument(id, pages));
+        } catch (err) {
+          return toolError(err);
+        }
+      },
+    );
+
+    server.registerTool(
+      "render_page",
+      {
+        description:
+          "Render one page as PNG. id and page (1-based) are required. Notebooks draw ink. PDF and EPUB pages show annotation strokes on white; the PDF background is not included.",
+        inputSchema: z.object({
+          id: z.string().min(1).max(80),
+          page: z.number().int().min(1),
+        }),
+        annotations: { readOnlyHint: true },
+      },
+      async ({ id, page }) => {
+        try {
+          const result = await renderPage(id, page);
+          return {
+            content: [
+              { type: "text" as const, text: result.text },
+              {
+                type: "image" as const,
+                data: Buffer.from(result.png).toString("base64"),
+                mimeType: "image/png",
+              },
+            ],
+          };
         } catch (err) {
           return toolError(err);
         }
