@@ -402,6 +402,77 @@ describe("listFolder and searchDocuments", () => {
     ]);
   });
 
+  it("resolves a returned /trash/ path", () => {
+    const old = item({
+      id: "old",
+      name: "Old",
+      type: "CollectionType",
+      parent: "trash",
+      fileType: "",
+    });
+    const child = item({ id: "child", name: "Kept", parent: "old" });
+    const docs = [old, child];
+    const [listed] = listFolder(docs, "trash", true);
+    expect(listed.path).toBe("/trash/Old");
+    expect(listFolder(docs, listed.path, true)).toEqual([
+      {
+        id: "child",
+        name: "Kept",
+        type: "document",
+        fileType: "notebook",
+        path: "/trash/Old/Kept",
+        lastModified: null,
+      },
+    ]);
+  });
+
+  it("prefers an exact folder name and throws ambiguous on collisions", () => {
+    const work = item({
+      id: "exact",
+      name: "Work",
+      type: "CollectionType",
+      fileType: "",
+    });
+    const folded = item({
+      id: "folded",
+      name: "work",
+      type: "CollectionType",
+      fileType: "",
+    });
+    const child = item({ id: "child", name: "Doc", parent: "exact" });
+    expect(listFolder([work, folded, child], "/Work").map((entry) => entry.id)).toEqual([
+      "child",
+    ]);
+
+    const dupA = item({
+      id: "dup-a",
+      name: "Meetings",
+      type: "CollectionType",
+      parent: "exact",
+      fileType: "",
+    });
+    const dupB = item({
+      id: "dup-b",
+      name: "Meetings",
+      type: "CollectionType",
+      parent: "exact",
+      fileType: "",
+    });
+    const collide = [work, dupA, dupB];
+    expect(() => listFolder(collide, "/Work/Meetings")).toThrow(RemarkableError);
+    expect(() => listFolder(collide, "/Work/Meetings")).toThrow("ambiguous");
+    expect(() => listFolder(collide, "/Work/Meetings")).toThrow("dup-a");
+    expect(() => listFolder(collide, "/Work/Meetings")).toThrow("dup-b");
+
+    const upper = item({
+      id: "upper",
+      name: "WORK",
+      type: "CollectionType",
+      fileType: "",
+    });
+    expect(() => listFolder([work, upper], "/work")).toThrow("upper");
+  });
+
   it("stops path walks on a parent cycle", () => {
     const a = item({
       id: "a",
@@ -435,16 +506,17 @@ describe("listFolder and searchDocuments", () => {
       item({ id: "2", name: "Other" }),
       item({ id: "3", name: "NOTEBOOK ideas" }),
       item({ id: "4", name: "Meeting notes" }),
+      item({ id: "5", name: "note" }),
       dumped,
     ];
     expect(searchDocuments(docs, "note").map((entry) => entry.id)).toEqual([
-      "4",
+      "5",
       "3",
+      "4",
       "1",
     ]);
-    expect(searchDocuments(docs, "note", { limit: 1 })).toHaveLength(1);
-    expect(searchDocuments(docs, "note", { limit: 1 })[0].path).toBe(
-      "/Meeting notes",
+    expect(searchDocuments(docs, "note", { limit: 2 }).map((entry) => entry.id)).toEqual(
+      ["5", "3"],
     );
   });
 

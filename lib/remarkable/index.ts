@@ -13,14 +13,16 @@ export type RemarkableErrorClass =
   | "unconfigured"
   | "unauthorized"
   | "unavailable"
-  | "not_found";
+  | "not_found"
+  | "ambiguous";
 
 export class RemarkableError extends Error {
   constructor(
     readonly code: RemarkableErrorClass,
     readonly status = 0,
+    message: string = code,
   ) {
-    super(code);
+    super(message);
     this.name = "RemarkableError";
   }
 }
@@ -337,6 +339,27 @@ function sortListed(items: ListedItem[]): ListedItem[] {
   });
 }
 
+function folderChild(
+  docs: Document[],
+  parent: string,
+  segment: string,
+): Document {
+  const siblings = docs.filter((doc) => isFolder(doc) && doc.parent === parent);
+  const exact = siblings.filter((doc) => doc.name === segment);
+  const candidates =
+    exact.length > 0
+      ? exact
+      : siblings.filter(
+          (doc) => doc.name.toLowerCase() === segment.toLowerCase(),
+        );
+  if (candidates.length === 0) throw new RemarkableError("not_found");
+  if (candidates.length > 1) {
+    const ids = candidates.map((doc) => doc.id).sort();
+    throw new RemarkableError("ambiguous", 0, `ambiguous ${ids.join(" ")}`);
+  }
+  return candidates[0];
+}
+
 function folderId(docs: Document[], folder?: string): string {
   if (!folder || folder === "/") return "";
   const trimmed = folder.replace(/\/+$/, "") || "/";
@@ -349,16 +372,14 @@ function folderId(docs: Document[], folder?: string): string {
     return asId.id;
   }
 
+  const segments = trimmed.split("/").filter(Boolean);
   let parent = "";
-  for (const segment of trimmed.split("/").filter(Boolean)) {
-    const child = docs.find(
-      (doc) =>
-        isFolder(doc) &&
-        doc.parent === parent &&
-        doc.name.toLowerCase() === segment.toLowerCase(),
-    );
-    if (!child) throw new RemarkableError("not_found");
-    parent = child.id;
+  if (segments[0] === "trash") {
+    parent = "trash";
+    segments.shift();
+  }
+  for (const segment of segments) {
+    parent = folderChild(docs, parent, segment).id;
   }
   return parent;
 }
@@ -378,6 +399,13 @@ export function listFolder(
   );
 }
 
+function nameRank(name: string, needle: string): number {
+  const lower = name.toLowerCase();
+  if (lower === needle) return 0;
+  if (lower.startsWith(needle)) return 1;
+  return 2;
+}
+
 export function searchDocuments(
   docs: Document[],
   query: string,
@@ -386,17 +414,21 @@ export function searchDocuments(
   const byId = indexById(docs);
   const needle = query.toLowerCase();
   const limit = Math.min(options.limit ?? 25, 100);
-  const matches = sortListed(
-    docs
-      .filter((doc) => !isTrashed(doc, byId))
-      .filter((doc) => doc.name.toLowerCase().includes(needle))
-      .filter((doc) => {
-        if (!options.type) return true;
-        return (isFolder(doc) ? "folder" : "document") === options.type;
-      })
-      .map((doc) => toListed(doc, byId)),
-  );
-  return matches.slice(0, limit);
+  return docs
+    .filter((doc) => !isTrashed(doc, byId))
+    .filter((doc) => doc.name.toLowerCase().includes(needle))
+    .filter((doc) => {
+      if (!options.type) return true;
+      return (isFolder(doc) ? "folder" : "document") === options.type;
+    })
+    .map((doc) => toListed(doc, byId))
+    .sort((a, b) => {
+      const rank = nameRank(a.name, needle) - nameRank(b.name, needle);
+      if (rank !== 0) return rank;
+      if (a.type !== b.type) return a.type === "folder" ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    })
+    .slice(0, limit);
 }
 
 export async function checkConnection(): Promise<{

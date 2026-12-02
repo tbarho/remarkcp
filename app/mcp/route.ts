@@ -11,10 +11,18 @@ import {
 } from "../../lib/remarkable";
 
 function toolError(err: unknown) {
-  const error =
-    err instanceof RemarkableError ? err.code : "unavailable";
+  if (!(err instanceof RemarkableError)) {
+    return {
+      content: [{ type: "text" as const, text: JSON.stringify({ error: "unavailable" }) }],
+      isError: true,
+    };
+  }
+  const body =
+    err.message === err.code
+      ? { error: err.code }
+      : { error: err.code, message: err.message };
   return {
-    content: [{ type: "text" as const, text: JSON.stringify({ error }) }],
+    content: [{ type: "text" as const, text: JSON.stringify(body) }],
     isError: true,
   };
 }
@@ -59,7 +67,7 @@ const mcp = createMcpHandler(
         description:
           "List a folder's direct children. folder is a path like /Work/Meetings or a folder id; default is the root. Trash is omitted unless includeTrash is true.",
         inputSchema: z.object({
-          folder: z.string().optional(),
+          folder: z.string().max(500).optional(),
           includeTrash: z.boolean().optional(),
         }),
         annotations: { readOnlyHint: true },
@@ -81,7 +89,7 @@ const mcp = createMcpHandler(
         description:
           "Case-insensitive substring search on document and folder names. query is required. Optional type (folder or document) and limit (default 25, max 100). Does not search content.",
         inputSchema: z.object({
-          query: z.string().min(1),
+          query: z.string().min(1).max(500),
           type: z.enum(["folder", "document"]).optional(),
           limit: z.number().int().min(1).max(100).optional(),
         }),
