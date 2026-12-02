@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET, POST } from "@/app/mcp/route";
 import { resetRemarkableClient } from "@/lib/remarkable";
@@ -112,8 +114,19 @@ describe("/mcp", () => {
     );
     expect(list.status).toBe(200);
     const listBody = parseRpc(await list.text());
-    const tools = (listBody.result as { tools: { name: string }[] }).tools;
-    expect(tools.map((tool) => tool.name)).toContain("status");
+    const tools = (
+      listBody.result as {
+        tools: { name: string; annotations?: { readOnlyHint?: boolean } }[];
+      }
+    ).tools;
+    expect(tools.map((tool) => tool.name).sort()).toEqual([
+      "list_documents",
+      "search_documents",
+      "status",
+    ]);
+    const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
+    expect(byName.list_documents.annotations?.readOnlyHint).toBe(true);
+    expect(byName.search_documents.annotations?.readOnlyHint).toBe(true);
   });
 
   it("calls status without exposing the reMarkable token", async () => {
@@ -209,5 +222,152 @@ describe("/mcp", () => {
       }),
     );
     expect(res.status).toBe(405);
+  });
+});
+
+const USER_TOKEN_URL =
+  "https://webapp-prod.cloud.remarkable.engineering/token/json/2/user/new";
+const ROOT_URL = "https://internal.cloud.remarkable.com/sync/v4/root";
+const FILES_URL = "https://internal.cloud.remarkable.com/sync/v3/files";
+const ROOT_HASH = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const DOC_HASH = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const FOLDER_HASH = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+const DOC_META_HASH = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+const FOLDER_META_HASH =
+  "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+const fixtures = path.join(__dirname, "fixtures/remarkable");
+const fixture = (name: string) =>
+  readFileSync(path.join(fixtures, name), "utf8");
+
+function mockLibraryFetch() {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url === USER_TOKEN_URL) return new Response("fixture-user-token");
+    if (url === ROOT_URL) return new Response(fixture("root.json"));
+    if (url === `${FILES_URL}/${ROOT_HASH}`) return new Response(fixture("root.index"));
+    if (url === `${FILES_URL}/${DOC_HASH}`) return new Response(fixture("doc.index"));
+    if (url === `${FILES_URL}/${FOLDER_HASH}`) {
+      return new Response(fixture("folder.index"));
+    }
+    if (url === `${FILES_URL}/${DOC_META_HASH}`) {
+      return new Response(fixture("doc.metadata.json"));
+    }
+    if (url === `${FILES_URL}/${FOLDER_META_HASH}`) {
+      return new Response(fixture("folder.metadata.json"));
+    }
+    throw new Error(`unexpected url ${url}`);
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  return fetchMock;
+}
+
+function callTool(name: string, args: Record<string, unknown>, id: number) {
+  return post(
+    {
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name, arguments: args },
+    },
+    { authorization: `Bearer ${SECRET}` },
+  );
+}
+
+async function toolPayload(res: Response) {
+  const body = parseRpc(await res.text());
+  const result = body.result as {
+    content: { type: string; text: string }[];
+    isError?: boolean;
+  };
+  return {
+    isError: result.isError === true,
+    data: JSON.parse(result.content[0].text) as unknown,
+  };
+}
+
+describe("/mcp list and search tools", () => {
+  it("lists root documents through the authed route", async () => {
+    process.env.REMARKABLE_TOKEN = "must-not-appear";
+    mockLibraryFetch();
+    const res = await callTool("list_documents", {}, 10);
+    expect(res.status).toBe(200);
+    const payload = await toolPayload(res);
+    expect(payload.isError).toBe(false);
+    expect(payload.data).toEqual([
+      {
+        id: "22222222-2222-2222-2222-222222222222",
+        name: "Projects",
+        type: "folder",
+        fileType: "",
+        path: "/Projects",
+        lastModified: "2023-11-14T22:13:21.000Z",
+      },
+      {
+        id: "11111111-1111-1111-1111-111111111111",
+        name: "Weekly notes",
+        type: "document",
+        fileType: "pdf",
+        path: "/Weekly notes",
+        lastModified: "2023-11-14T22:13:20.000Z",
+      },
+    ]);
+    expect(JSON.stringify(payload.data)).not.toContain("must-not-appear");
+  });
+
+  it("searches by name through the authed route", async () => {
+    process.env.REMARKABLE_TOKEN = "must-not-appear";
+    mockLibraryFetch();
+    const res = await callTool("search_documents", { query: "weekly" }, 11);
+    expect(res.status).toBe(200);
+    const payload = await toolPayload(res);
+    expect(payload.isError).toBe(false);
+    expect(payload.data).toEqual([
+      {
+        id: "11111111-1111-1111-1111-111111111111",
+        name: "Weekly notes",
+        type: "document",
+        fileType: "pdf",
+        path: "/Weekly notes",
+        lastModified: "2023-11-14T22:13:20.000Z",
+      },
+    ]);
+  });
+
+  it("returns not_found for an unknown folder without leaking tokens", async () => {
+    process.env.REMARKABLE_TOKEN = "must-not-appear";
+    mockLibraryFetch();
+    const res = await callTool(
+      "list_documents",
+      { folder: "/Missing" },
+      12,
+    );
+    expect(res.status).toBe(200);
+    const payload = await toolPayload(res);
+    expect(payload.isError).toBe(true);
+    expect(payload.data).toEqual({ error: "not_found" });
+    expect(JSON.stringify(payload.data)).not.toContain("must-not-appear");
+  });
+
+  it("returns a clean unauthorized class, never the raw cloud body", async () => {
+    process.env.REMARKABLE_TOKEN = "must-not-appear";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response("raw-forbidden-body", {
+            status: 401,
+            headers: { "www-authenticate": "Bearer realm=cloud" },
+          }),
+      ),
+    );
+    const res = await callTool("list_documents", {}, 13);
+    expect(res.status).toBe(200);
+    const payload = await toolPayload(res);
+    expect(payload.isError).toBe(true);
+    expect(payload.data).toEqual({ error: "unauthorized" });
+    const serialized = JSON.stringify(payload.data);
+    expect(serialized).not.toContain("must-not-appear");
+    expect(serialized).not.toContain("raw-forbidden-body");
+    expect(serialized).not.toContain("www-authenticate");
   });
 });

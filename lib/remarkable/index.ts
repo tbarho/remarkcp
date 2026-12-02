@@ -12,14 +12,17 @@ const LIST_CONCURRENCY = 8;
 export type RemarkableErrorClass =
   | "unconfigured"
   | "unauthorized"
-  | "unavailable";
+  | "unavailable"
+  | "not_found"
+  | "ambiguous";
 
 export class RemarkableError extends Error {
   constructor(
     readonly code: RemarkableErrorClass,
     readonly status = 0,
+    message: string = code,
   ) {
-    super(code);
+    super(message);
     this.name = "RemarkableError";
   }
 }
@@ -31,6 +34,15 @@ export type Document = {
   parent: string;
   lastModified: string | null;
   fileType: string;
+};
+
+export type ListedItem = {
+  id: string;
+  name: string;
+  type: "folder" | "document";
+  fileType: string;
+  path: string;
+  lastModified: string | null;
 };
 
 export type FileEntry = {
@@ -269,6 +281,154 @@ function inferFileType(type: string, files: FileEntry[]): string {
   if (files.some((file) => file.id.endsWith(".pdf"))) return "pdf";
   if (files.some((file) => file.id.endsWith(".epub"))) return "epub";
   return "notebook";
+}
+
+function isFolder(doc: Document): boolean {
+  return doc.type === "CollectionType";
+}
+
+function indexById(docs: Document[]): Map<string, Document> {
+  return new Map(docs.map((doc) => [doc.id, doc]));
+}
+
+// shortcut: deleted items never leave listDocuments; includeTrash only covers parent=trash
+function isTrashed(doc: Document, byId: Map<string, Document>): boolean {
+  const seen = new Set<string>();
+  let current: Document | undefined = doc;
+  while (current) {
+    if (current.parent === "trash") return true;
+    if (seen.has(current.id)) return false;
+    seen.add(current.id);
+    current = byId.get(current.parent);
+  }
+  return false;
+}
+
+function documentPath(doc: Document, byId: Map<string, Document>): string {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  let current: Document | undefined = doc;
+  while (current) {
+    if (seen.has(current.id)) break;
+    seen.add(current.id);
+    names.unshift(current.name);
+    if (!current.parent || current.parent === "trash") {
+      if (current.parent === "trash") names.unshift("trash");
+      break;
+    }
+    current = byId.get(current.parent);
+  }
+  return `/${names.join("/")}`;
+}
+
+function toListed(doc: Document, byId: Map<string, Document>): ListedItem {
+  return {
+    id: doc.id,
+    name: doc.name,
+    type: isFolder(doc) ? "folder" : "document",
+    fileType: doc.fileType,
+    path: documentPath(doc, byId),
+    lastModified: doc.lastModified,
+  };
+}
+
+function sortListed(items: ListedItem[]): ListedItem[] {
+  return items.sort((a, b) => {
+    if (a.type !== b.type) return a.type === "folder" ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+function folderChild(
+  docs: Document[],
+  parent: string,
+  segment: string,
+): Document {
+  const siblings = docs.filter((doc) => isFolder(doc) && doc.parent === parent);
+  const exact = siblings.filter((doc) => doc.name === segment);
+  const candidates =
+    exact.length > 0
+      ? exact
+      : siblings.filter(
+          (doc) => doc.name.toLowerCase() === segment.toLowerCase(),
+        );
+  if (candidates.length === 0) throw new RemarkableError("not_found");
+  if (candidates.length > 1) {
+    const ids = candidates.map((doc) => doc.id).sort();
+    throw new RemarkableError("ambiguous", 0, `ambiguous ${ids.join(" ")}`);
+  }
+  return candidates[0];
+}
+
+function folderId(docs: Document[], folder?: string): string {
+  if (!folder || folder === "/") return "";
+  const trimmed = folder.replace(/\/+$/, "") || "/";
+  if (trimmed === "trash" || trimmed === "/trash") return "trash";
+
+  const byId = indexById(docs);
+  const asId = byId.get(folder);
+  if (asId) {
+    if (!isFolder(asId)) throw new RemarkableError("not_found");
+    return asId.id;
+  }
+
+  const segments = trimmed.split("/").filter(Boolean);
+  let parent = "";
+  if (segments[0] === "trash") {
+    parent = "trash";
+    segments.shift();
+  }
+  for (const segment of segments) {
+    parent = folderChild(docs, parent, segment).id;
+  }
+  return parent;
+}
+
+export function listFolder(
+  docs: Document[],
+  folder?: string,
+  includeTrash = false,
+): ListedItem[] {
+  const byId = indexById(docs);
+  const parent = folderId(docs, folder);
+  return sortListed(
+    docs
+      .filter((doc) => doc.parent === parent)
+      .filter((doc) => includeTrash || !isTrashed(doc, byId))
+      .map((doc) => toListed(doc, byId)),
+  );
+}
+
+function nameRank(name: string, needle: string): number {
+  const lower = name.toLowerCase();
+  if (lower === needle) return 0;
+  if (lower.startsWith(needle)) return 1;
+  return 2;
+}
+
+export function searchDocuments(
+  docs: Document[],
+  query: string,
+  options: { type?: "folder" | "document"; limit?: number } = {},
+): ListedItem[] {
+  const byId = indexById(docs);
+  const needle = query.toLowerCase();
+  const limit = Math.min(options.limit ?? 25, 100);
+  return docs
+    .filter((doc) => !isTrashed(doc, byId))
+    .filter((doc) => doc.name.toLowerCase().includes(needle))
+    .filter((doc) => {
+      if (!options.type) return true;
+      return (isFolder(doc) ? "folder" : "document") === options.type;
+    })
+    .map((doc) => toListed(doc, byId))
+    .sort((a, b) => {
+      const rank = nameRank(a.name, needle) - nameRank(b.name, needle);
+      if (rank !== 0) return rank;
+      if (a.type !== b.type) return a.type === "folder" ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    })
+    .slice(0, limit);
 }
 
 export async function checkConnection(): Promise<{
