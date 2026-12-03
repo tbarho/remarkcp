@@ -41,8 +41,15 @@ function sub(index: number, body: Buffer): Buffer {
   return Buffer.concat([tag(index, 0xc), u32(body.length), body]);
 }
 
-function block(type: number, body: Buffer): Buffer {
-  return Buffer.concat([u32(body.length), u8(0), u8(0), u8(1), u8(type), body]);
+function block(type: number, body: Buffer, current = 1): Buffer {
+  return Buffer.concat([
+    u32(body.length),
+    u8(0),
+    u8(0),
+    u8(current),
+    u8(type),
+    body,
+  ]);
 }
 
 function str(index: number, text: string): Buffer {
@@ -50,8 +57,122 @@ function str(index: number, text: string): Buffer {
   return sub(index, Buffer.concat([varuint(bytes.length), u8(1), bytes]));
 }
 
-export function skipBlock(type = 0x05, payload = Buffer.from("xxxx")): Buffer {
+export function skipBlock(type = 0x04, payload = Buffer.from("xxxx")): Buffer {
   return block(type, payload);
+}
+
+function f32(n: number): Buffer {
+  const buf = Buffer.alloc(4);
+  buf.writeFloatLE(n);
+  return buf;
+}
+
+function f64(n: number): Buffer {
+  const buf = Buffer.alloc(8);
+  buf.writeDoubleLE(n);
+  return buf;
+}
+
+function u16(n: number): Buffer {
+  const buf = Buffer.alloc(2);
+  buf.writeUInt16LE(n);
+  return buf;
+}
+
+function taggedF32(index: number, n: number): Buffer {
+  return Buffer.concat([tag(index, 0x4), f32(n)]);
+}
+
+function taggedF64(index: number, n: number): Buffer {
+  return Buffer.concat([tag(index, 0x8), f64(n)]);
+}
+
+export type WritePoint = {
+  x: number;
+  y: number;
+  speed?: number;
+  direction?: number;
+  width?: number;
+  pressure?: number;
+};
+
+function pointV2(p: WritePoint): Buffer {
+  return Buffer.concat([
+    f32(p.x),
+    f32(p.y),
+    u16(p.speed ?? 0),
+    u16(p.width ?? 8),
+    u8(p.direction ?? 0),
+    u8(p.pressure ?? 0),
+  ]);
+}
+
+function pointV1(p: WritePoint): Buffer {
+  return Buffer.concat([
+    f32(p.x),
+    f32(p.y),
+    f32((p.speed ?? 0) / 4),
+    f32(((p.direction ?? 0) * Math.PI * 2) / 255),
+    f32((p.width ?? 8) / 4),
+    f32((p.pressure ?? 0) / 255),
+  ]);
+}
+
+export function writeLine(opts: {
+  tool: number;
+  color: number;
+  thickness?: number;
+  points: WritePoint[];
+  deleted?: number;
+  version?: 1 | 2;
+}): Buffer {
+  const version = opts.version ?? 2;
+  const encode = version === 1 ? pointV1 : pointV2;
+  const value = Buffer.concat([
+    u8(3),
+    taggedU32(1, opts.tool),
+    taggedU32(2, opts.color),
+    taggedF64(3, opts.thickness ?? 1),
+    taggedF32(4, 0),
+    sub(5, Buffer.concat(opts.points.map(encode))),
+    taggedId(6, [0, 1]),
+  ]);
+  return block(
+    0x05,
+    Buffer.concat([
+      taggedId(1, [0, 1]),
+      taggedId(2, [1, 1]),
+      taggedId(3, [0, 0]),
+      taggedId(4, [0, 0]),
+      taggedU32(5, opts.deleted ?? 0),
+      ...(opts.deleted ? [] : [sub(6, value)]),
+    ]),
+    version,
+  );
+}
+
+export function writeLineClaimedPoints(n: number): Buffer {
+  const value = Buffer.concat([
+    u8(3),
+    taggedU32(1, 4),
+    taggedU32(2, 0),
+    taggedF64(3, 1),
+    taggedF32(4, 0),
+    Buffer.concat([tag(5, 0xc), u32(n * 14)]),
+    taggedId(6, [0, 1]),
+  ]);
+  return block(
+    0x05,
+    Buffer.concat([
+      taggedId(1, [0, 1]),
+      taggedId(2, [1, 1]),
+      taggedId(3, [0, 0]),
+      taggedId(4, [0, 0]),
+      taggedU32(5, 0),
+      sub(6, value),
+    ]),
+    2,
+  );
 }
 
 export type WriteItem = {

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { RmError, parseRm } from "@/lib/rm";
-import { skipBlock, writeRm } from "./rm-write";
+import { RmError, parseRm, strokesToSvg } from "@/lib/rm";
+import { skipBlock, writeLine, writeLineClaimedPoints, writeRm } from "./rm-write";
 
 describe("parseRm", () => {
   it("extracts typed text with heading, bold, empty, and bullet styles", () => {
@@ -17,6 +17,7 @@ describe("parseRm", () => {
     expect(parseRm(buf)).toEqual({
       text: "# Title\n**Bold**\n\n- Item\nPlain",
       highlights: [],
+      strokes: [],
     });
   });
 
@@ -85,7 +86,7 @@ describe("parseRm", () => {
     ).toBe("ABC");
   });
 
-  it("extracts highlight text and color and skips stroke blocks", () => {
+  it("extracts highlight text and color and skips unknown blocks", () => {
     const buf = writeRm({
       paragraphs: [{ text: "Note" }],
       highlights: [{ text: "marked", color: 3 }],
@@ -94,7 +95,120 @@ describe("parseRm", () => {
     expect(parseRm(buf)).toEqual({
       text: "Note",
       highlights: [{ text: "marked", color: "yellow" }],
+      strokes: [],
     });
+  });
+
+  it("decodes v2 stroke points and maps eraser and deleted items", () => {
+    const buf = writeRm({
+      extra: [
+        writeLine({
+          tool: 4,
+          color: 0,
+          thickness: 2,
+          points: [
+            { x: 10, y: 20, speed: 1, width: 8, direction: 3, pressure: 4 },
+            { x: 30, y: 40, speed: 5, width: 8, direction: 6, pressure: 7 },
+          ],
+        }),
+        writeLine({
+          tool: 6,
+          color: 0,
+          points: [{ x: 1, y: 2, width: 16 }],
+        }),
+        writeLine({
+          tool: 8,
+          color: 0,
+          points: [{ x: 1, y: 2, width: 16 }],
+        }),
+        writeLine({
+          tool: 4,
+          color: 0,
+          points: [{ x: 9, y: 9 }],
+          deleted: 1,
+        }),
+      ],
+    });
+    expect(parseRm(buf).strokes).toEqual([
+      {
+        tool: 4,
+        color: "black",
+        thickness: 2,
+        points: [
+          { x: 10, y: 20, speed: 1, direction: 3, width: 8, pressure: 4 },
+          { x: 30, y: 40, speed: 5, direction: 6, width: 8, pressure: 7 },
+        ],
+      },
+      {
+        tool: 6,
+        color: "white",
+        thickness: 1,
+        points: [
+          { x: 1, y: 2, speed: 0, direction: 0, width: 16, pressure: 0 },
+        ],
+      },
+    ]);
+  });
+
+  it("rejects a stroke whose point count exceeds the cap", () => {
+    expect(() =>
+      parseRm(writeRm({ extra: [writeLineClaimedPoints(2_000_001)] })),
+    ).toThrow("too-many-points");
+  }, 1000);
+
+  it("decodes v1 24-byte stroke points", () => {
+    expect(
+      parseRm(
+        writeRm({
+          extra: [
+            writeLine({
+              tool: 2,
+              color: 0,
+              version: 1,
+              points: [
+                { x: 10, y: 20, speed: 4, width: 8, direction: 0, pressure: 255 },
+              ],
+            }),
+          ],
+        }),
+      ).strokes,
+    ).toEqual([
+      {
+        tool: 2,
+        color: "black",
+        thickness: 1,
+        points: [
+          { x: 10, y: 20, speed: 4, direction: 0, width: 8, pressure: 255 },
+        ],
+      },
+    ]);
+  });
+
+  it("rejects a page whose stroke count exceeds the render budget", () => {
+    const p = { x: 0, y: 0, speed: 0, direction: 0, width: 8, pressure: 0 };
+    expect(() =>
+      strokesToSvg([
+        { tool: 2, color: "black", thickness: 1, points: new Array(200_001).fill(p) },
+      ]),
+    ).toThrow("too-large");
+  });
+
+  it("snapshots svg for a tiny page", () => {
+    const buf = writeRm({
+      extra: [
+        writeLine({
+          tool: 2,
+          color: 0,
+          points: [
+            { x: 0, y: 100, width: 8 },
+            { x: 50, y: 150, width: 8 },
+          ],
+        }),
+      ],
+    });
+    expect(strokesToSvg(parseRm(buf).strokes)).toMatchInlineSnapshot(
+      `"<svg xmlns="http://www.w3.org/2000/svg" width="1404" height="1872" viewBox="-702 0 1404 1872"><rect x="-702" y="0" width="1404" height="1872" fill="white"/><polyline points="0.0,100.0 50.0,150.0" fill="none" stroke="black" stroke-width="2" stroke-opacity="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"`,
+    );
   });
 
   it("reports highlight color 9 as hex from the RGBA tag", () => {
@@ -116,7 +230,7 @@ describe("parseRm", () => {
   });
 
   it("parses a header-only file as empty", () => {
-    expect(parseRm(writeRm())).toEqual({ text: "", highlights: [] });
+    expect(parseRm(writeRm())).toEqual({ text: "", highlights: [], strokes: [] });
   });
 
   it("throws on truncated buffers and random bytes", () => {

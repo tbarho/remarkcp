@@ -10,10 +10,12 @@
     "typecheck": "next typegen && tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
+    "smoke:render": "node scripts/smoke-render-page.mjs",
     "register": "tsx scripts/register.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.0.0",
+    "@resvg/resvg-wasm": "^2.6.2",
     "mcp-handler": "^2.0.0",
     "next": "16.5.0",
     "unpdf": "^2.2.3",

@@ -1,14 +1,34 @@
 export class RmError extends Error {
   readonly code = "unavailable" as const;
-  constructor() {
-    super("unavailable");
+  constructor(message = "unavailable") {
+    super(message);
     this.name = "RmError";
   }
 }
 
 export type RmHighlight = { text: string; color: string };
 
-export type RmPage = { text: string; highlights: RmHighlight[] };
+export type RmPoint = {
+  x: number;
+  y: number;
+  speed: number;
+  direction: number;
+  width: number;
+  pressure: number;
+};
+
+export type RmStroke = {
+  tool: number;
+  color: string;
+  thickness: number;
+  points: RmPoint[];
+};
+
+export type RmPage = {
+  text: string;
+  highlights: RmHighlight[];
+  strokes: RmStroke[];
+};
 
 const HEADER = "reMarkable .lines file, version=6";
 const HEADER_LEN = 43;
@@ -54,6 +74,17 @@ class Cur {
     return this.b[this.i++];
   }
 
+  u16(): number {
+    this.need(2);
+    const v = new DataView(
+      this.b.buffer,
+      this.b.byteOffset + this.i,
+      2,
+    ).getUint16(0, true);
+    this.i += 2;
+    return v;
+  }
+
   u32(): number {
     this.need(4);
     const v = new DataView(
@@ -62,6 +93,28 @@ class Cur {
       4,
     ).getUint32(0, true);
     this.i += 4;
+    return v;
+  }
+
+  f32(): number {
+    this.need(4);
+    const v = new DataView(
+      this.b.buffer,
+      this.b.byteOffset + this.i,
+      4,
+    ).getFloat32(0, true);
+    this.i += 4;
+    return v;
+  }
+
+  f64(): number {
+    this.need(8);
+    const v = new DataView(
+      this.b.buffer,
+      this.b.byteOffset + this.i,
+      8,
+    ).getFloat64(0, true);
+    this.i += 8;
     return v;
   }
 
@@ -122,6 +175,16 @@ class Cur {
   taggedU32(index: number): number {
     this.expect(index, 0x4);
     return this.u32();
+  }
+
+  taggedF32(index: number): number {
+    this.expect(index, 0x4);
+    return this.f32();
+  }
+
+  taggedF64(index: number): number {
+    this.expect(index, 0x8);
+    return this.f64();
   }
 
   optU32(index: number): number | null {
@@ -228,7 +291,124 @@ function readGlyph(cur: Cur): RmHighlight | null {
   return { text, color };
 }
 
+function pointSize(version: number): number {
+  if (version === 1) return 24;
+  if (version === 2) return 14;
+  fail();
+}
+
+function readPoint(cur: Cur, version: number): RmPoint {
+  const x = cur.f32();
+  const y = cur.f32();
+  if (version === 1) {
+    return {
+      x,
+      y,
+      speed: cur.f32() * 4,
+      direction: (255 * cur.f32()) / (Math.PI * 2),
+      width: Math.round(cur.f32() * 4),
+      pressure: cur.f32() * 255,
+    };
+  }
+  const speed = cur.u16();
+  const width = cur.u16();
+  const direction = cur.u8();
+  const pressure = cur.u8();
+  return { x, y, speed, direction, width, pressure };
+}
+
+function readLine(
+  cur: Cur,
+  version: number,
+  tally: { n: number },
+): RmStroke | null {
+  cur.id(1);
+  cur.id(2);
+  cur.id(3);
+  cur.id(4);
+  const deleted = cur.taggedU32(5);
+  const value = cur.optSub(6);
+  if (deleted || !value) return null;
+  if (value.u8() !== 3) return null;
+  const tool = value.taggedU32(1);
+  const colorId = value.taggedU32(2);
+  const thickness = value.taggedF64(3);
+  value.taggedF32(4);
+  value.expect(5, 0xc);
+  const size = value.u32();
+  const psz = pointSize(version);
+  if (size % psz !== 0) fail();
+  const n = size / psz;
+  tally.n += n;
+  if (tally.n > MAX_POINTS) throw new RmError("too-many-points");
+  const raw = new Cur(value.bytes(size));
+  const points: RmPoint[] = [];
+  for (let i = 0; i < n; i++) points.push(readPoint(raw, version));
+  if (value.has(6, 0xf)) value.id(6);
+  if (value.has(7, 0xf)) value.id(7);
+  if (tool === 8) return null;
+  let color = COLORS[colorId] ?? "unknown";
+  if (colorId === 9 && value.has(8, 0x4)) color = hex6(value.taggedU32(8));
+  if (tool === 6) color = "white";
+  return { tool, color, thickness, points };
+}
+
+function penStyle(stroke: RmStroke): {
+  color: string;
+  width: number;
+  opacity: number;
+} | null {
+  const tool = stroke.tool;
+  if (tool === 8) return null;
+  let width = ((stroke.points[0]?.width ?? 8) / 4) * stroke.thickness;
+  let opacity = 1;
+  let color = stroke.color;
+  if (tool === 4 || tool === 17) width *= 1.8;
+  else if (tool === 5 || tool === 18) {
+    width = Math.max(width, 15);
+    opacity = 0.3;
+  } else if (tool === 1 || tool === 14 || tool === 7 || tool === 13) {
+    opacity = 0.7;
+  } else if (tool === 3 || tool === 16) opacity = 0.9;
+  else if (tool === 6) {
+    width *= 2;
+    color = "white";
+  } else if (tool === 23) opacity = 0.1;
+  if (width <= 0) width = 1;
+  return { color, width, opacity };
+}
+
+export function strokesToSvg(strokes: RmStroke[]): string {
+  // shortcut: ignore scene group anchors, apply if strokes look shifted off the page
+  let n = 0;
+  for (const stroke of strokes) n += stroke.points.length;
+  if (n > MAX_RENDER_POINTS) throw new RmError("too-large");
+  const x0 = RM_WIDTH / 2;
+  const lines: string[] = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${RM_WIDTH}" height="${RM_HEIGHT}" viewBox="${-x0} 0 ${RM_WIDTH} ${RM_HEIGHT}">`,
+    `<rect x="${-x0}" y="0" width="${RM_WIDTH}" height="${RM_HEIGHT}" fill="white"/>`,
+  ];
+  for (const stroke of strokes) {
+    const pts = stroke.points.filter(
+      (p) => Number.isFinite(p.x) && Number.isFinite(p.y),
+    );
+    if (!pts.length) continue;
+    const style = penStyle({ ...stroke, points: pts });
+    if (!style || !Number.isFinite(style.width)) continue;
+    const d = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+    lines.push(
+      `<polyline points="${d}" fill="none" stroke="${style.color}" stroke-width="${style.width}" stroke-opacity="${style.opacity}" stroke-linecap="round" stroke-linejoin="round"/>`,
+    );
+  }
+  lines.push("</svg>");
+  return lines.join("");
+}
+
 const MAX_EXPAND = 1_000_000;
+const MAX_POINTS = 2_000_000;
+const MAX_RENDER_POINTS = 200_000;
+const RM_WIDTH = 1404;
+const RM_HEIGHT = 1872;
 
 function expand(items: Item[]): Item[] {
   const out: Item[] = [];
@@ -417,6 +597,8 @@ export function parseRm(buf: Uint8Array): RmPage {
   const cur = new Cur(buf, HEADER_LEN);
   let text = "";
   const highlights: RmHighlight[] = [];
+  const strokes: RmStroke[] = [];
+  const tally = { n: 0 };
   while (cur.left > 0) {
     if (cur.left < 8) fail();
     const size = cur.u32();
@@ -433,7 +615,10 @@ export function parseRm(buf: Uint8Array): RmPage {
     } else if (type === 0x03) {
       const highlight = readGlyph(body);
       if (highlight) highlights.push(highlight);
+    } else if (type === 0x05) {
+      const stroke = readLine(body, current, tally);
+      if (stroke) strokes.push(stroke);
     }
   }
-  return { text, highlights };
+  return { text, highlights, strokes };
 }

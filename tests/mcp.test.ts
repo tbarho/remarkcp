@@ -3,7 +3,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET, POST } from "@/app/mcp/route";
 import { resetRemarkableClient } from "@/lib/remarkable";
-import { writeRm } from "./rm-write";
+import { writeLine, writeRm } from "./rm-write";
 
 const SECRET = "test-secret";
 const URL = "http://localhost/mcp";
@@ -123,12 +123,14 @@ describe("/mcp", () => {
     expect(tools.map((tool) => tool.name).sort()).toEqual([
       "list_documents",
       "read_document",
+      "render_page",
       "search_documents",
       "status",
     ]);
     const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
     expect(byName.list_documents.annotations?.readOnlyHint).toBe(true);
     expect(byName.read_document.annotations?.readOnlyHint).toBe(true);
+    expect(byName.render_page.annotations?.readOnlyHint).toBe(true);
     expect(byName.search_documents.annotations?.readOnlyHint).toBe(true);
   });
 
@@ -411,6 +413,100 @@ describe("/mcp list and search tools", () => {
       pages: [{ page: 1, text: "Hello", highlights: [] }],
     });
     expect(JSON.stringify(payload.data)).not.toContain("must-not-appear");
+  });
+
+  function mockNotebookWithInk() {
+    const nbId = "33333333-3333-3333-3333-333333333333";
+    const pageId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1";
+    const rootHash = "a".repeat(64);
+    const nbHash = "b".repeat(64);
+    const metaHash = "c".repeat(64);
+    const contentHash = "d".repeat(64);
+    const rmHash = "e".repeat(64);
+    const rm = writeRm({
+      extra: [
+        writeLine({
+          tool: 2,
+          color: 0,
+          points: [
+            { x: 0, y: 100, width: 8 },
+            { x: 50, y: 150, width: 8 },
+          ],
+        }),
+      ],
+    });
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url === USER_TOKEN_URL) return new Response("fixture-user-token");
+      if (url === ROOT_URL) return new Response(JSON.stringify({ hash: rootHash }));
+      if (url === `${FILES_URL}/${rootHash}`) {
+        return new Response(`3\n${nbHash}:0:${nbId}:0:1\n`);
+      }
+      if (url === `${FILES_URL}/${nbHash}`) {
+        return new Response(
+          `3\n${metaHash}:0:${nbId}.metadata:0:1\n${contentHash}:0:${nbId}.content:0:1\n${rmHash}:0:${pageId}.rm:0:1\n`,
+        );
+      }
+      if (url === `${FILES_URL}/${metaHash}`) {
+        return new Response(
+          JSON.stringify({
+            visibleName: "Hello notes",
+            type: "DocumentType",
+            parent: "",
+            lastModified: "1700000000000",
+            deleted: false,
+          }),
+        );
+      }
+      if (url === `${FILES_URL}/${contentHash}`) {
+        return new Response(
+          JSON.stringify({
+            fileType: "notebook",
+            pageCount: 1,
+            pages: [pageId],
+          }),
+        );
+      }
+      if (url === `${FILES_URL}/${rmHash}`) return new Response(Buffer.from(rm));
+      throw new Error(`unexpected url ${url}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    return { nbId, fetchMock };
+  }
+
+  it("renders a page PNG through the authed route", async () => {
+    process.env.REMARKABLE_TOKEN = "must-not-appear";
+    const { nbId, fetchMock } = mockNotebookWithInk();
+    const res = await callTool("render_page", { id: nbId, page: 1 }, 16);
+    expect(res.status).toBe(200);
+    const body = parseRpc(await res.text());
+    const result = body.result as {
+      content: { type: string; text?: string; data?: string; mimeType?: string }[];
+      isError?: boolean;
+    };
+    expect(result.isError).toBeFalsy();
+    expect(result.content[0]).toEqual({
+      type: "text",
+      text: "Hello notes page 1",
+    });
+    expect(result.content[1]?.type).toBe("image");
+    expect(result.content[1]?.mimeType).toBe("image/png");
+    const png = Buffer.from(result.content[1]?.data ?? "", "base64");
+    expect(png.subarray(0, 8)).toEqual(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    );
+    expect(JSON.stringify(result.content)).not.toContain("must-not-appear");
+    expect(fetchMock).toHaveBeenCalled();
+  }, 20000);
+
+  it("returns invalid_input for an out of range render_page", async () => {
+    process.env.REMARKABLE_TOKEN = "must-not-appear";
+    const { nbId } = mockNotebookWithInk();
+    const res = await callTool("render_page", { id: nbId, page: 9 }, 17);
+    expect(res.status).toBe(200);
+    const payload = await toolPayload(res);
+    expect(payload.isError).toBe(true);
+    expect(payload.data).toEqual({ error: "invalid_input", message: "invalid page" });
   });
 
   it("returns not_found for read_document without leaking tokens", async () => {

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { RmError, parseRm } from "../rm";
+import { RmError, parseRm, strokesToSvg, type RmStroke } from "../rm";
 
 const AUTH_HOST = "https://webapp-prod.cloud.remarkable.engineering";
 const DEVICE_TOKEN_URL = `${AUTH_HOST}/token/json/2/device/new`;
@@ -610,10 +610,13 @@ function combineText(
   return rmText;
 }
 
-export async function readDocument(
-  id: string,
-  pages?: string,
-): Promise<ReadDocument> {
+async function resolveDocument(id: string): Promise<{
+  name: string;
+  fileType: string;
+  files: FileEntry[];
+  ids: PageRef[];
+  content: Record<string, unknown>;
+}> {
   const entry = (await loadRootIndex()).find((row) => row.id === id);
   if (!entry) throw new RemarkableError("not_found");
   const files = await listDocumentFiles(entry.hash);
@@ -649,7 +652,20 @@ export async function readDocument(
     }
   }
 
-  const ids = pageIdsFromContent(content, files);
+  return {
+    name,
+    fileType,
+    files,
+    ids: pageIdsFromContent(content, files),
+    content,
+  };
+}
+
+export async function readDocument(
+  id: string,
+  pages?: string,
+): Promise<ReadDocument> {
+  const { name, fileType, files, ids, content } = await resolveDocument(id);
   let pdf: Awaited<ReturnType<typeof import("unpdf")["getDocumentProxy"]>> | null =
     null;
   try {
@@ -728,5 +744,43 @@ export async function readDocument(
     };
   } finally {
     await pdf?.loadingTask.destroy();
+  }
+}
+
+export async function renderPage(
+  id: string,
+  page: number,
+): Promise<{ png: Uint8Array; text: string }> {
+  if (!Number.isInteger(page) || page < 1) {
+    throw new RemarkableError("invalid_input", 0, "invalid page");
+  }
+  const { name, fileType, files, ids, content } = await resolveDocument(id);
+  const pageCount =
+    ids.length ||
+    (typeof content.pageCount === "number" ? content.pageCount : 0);
+  if (page > pageCount) {
+    throw new RemarkableError("invalid_input", 0, "invalid page");
+  }
+  const pageId = ids[page - 1]?.id;
+  const rm = pageId
+    ? files.find((file) => file.id === `${pageId}.rm`)
+    : undefined;
+  let strokes: RmStroke[] = [];
+  try {
+    if (rm) strokes = parseRm(await getFile(rm)).strokes;
+    const { svgToPng } = await import("../rm/png");
+    return {
+      png: await svgToPng(strokesToSvg(strokes)),
+      // shortcut: PDF/EPUB pages omit the source page image, composite it when we add a page rasterizer
+      text:
+        fileType === "pdf" || fileType === "epub"
+          ? `${name} page ${page}. PDF background is not included.`
+          : `${name} page ${page}`,
+    };
+  } catch (err) {
+    if (err instanceof RmError) {
+      throw new RemarkableError(err.code, 0, err.message);
+    }
+    throw err;
   }
 }
