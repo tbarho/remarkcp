@@ -172,9 +172,12 @@ function parseIndex(text: string): FileEntry[] {
   return entries;
 }
 
-export async function listDocumentFiles(hash: string): Promise<FileEntry[]> {
+export async function listDocumentFiles(
+  hash: string,
+  id: string,
+): Promise<FileEntry[]> {
   const res = await storageGet(blobUrl(hash), {
-    "rm-filename": "index",
+    "rm-filename": `${id}.docSchema`,
   });
   return parseIndex(await res.text());
 }
@@ -229,7 +232,7 @@ async function loadDocument(entry: FileEntry): Promise<Document | null> {
   let files: FileEntry[];
   try {
     const res = await storageGet(blobUrl(entry.hash), {
-      "rm-filename": "index",
+      "rm-filename": `${entry.id}.docSchema`,
     });
     try {
       files = parseIndex(await res.text());
@@ -619,7 +622,7 @@ async function resolveDocument(id: string): Promise<{
 }> {
   const entry = (await loadRootIndex()).find((row) => row.id === id);
   if (!entry) throw new RemarkableError("not_found");
-  const files = await listDocumentFiles(entry.hash);
+  const files = await listDocumentFiles(entry.hash, entry.id);
   const metaEntry = files.find((file) => file.id.endsWith(".metadata"));
   if (!metaEntry) throw new RemarkableError("not_found");
   let metadata: Record<string, unknown>;
