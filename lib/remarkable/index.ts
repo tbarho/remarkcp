@@ -613,6 +613,13 @@ function combineText(
   return rmText;
 }
 
+function findRmFile(files: FileEntry[], pageId: string): FileEntry | undefined {
+  return (
+    files.find((file) => file.id === `${pageId}.rm`) ??
+    files.find((file) => file.id.endsWith(`/${pageId}.rm`))
+  );
+}
+
 async function resolveDocument(id: string): Promise<{
   name: string;
   fileType: string;
@@ -693,9 +700,7 @@ export async function readDocument(
 
     const parsedPages = await mapLimit(selected, LIST_CONCURRENCY, async (n) => {
       const pageId = ids[n - 1]?.id;
-      const rm = pageId
-        ? files.find((file) => file.id === `${pageId}.rm`)
-        : undefined;
+      const rm = pageId ? findRmFile(files, pageId) : undefined;
       if (!rm) return { text: "", highlights: [] as { text: string; color: string }[] };
       try {
         return parseRm(await getFile(rm));
@@ -765,9 +770,7 @@ export async function renderPage(
     throw new RemarkableError("invalid_input", 0, "invalid page");
   }
   const pageId = ids[page - 1]?.id;
-  const rm = pageId
-    ? files.find((file) => file.id === `${pageId}.rm`)
-    : undefined;
+  const rm = pageId ? findRmFile(files, pageId) : undefined;
   let strokes: RmStroke[] = [];
   try {
     if (rm) strokes = parseRm(await getFile(rm)).strokes;

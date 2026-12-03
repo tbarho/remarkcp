@@ -9,11 +9,12 @@ import {
   listFolder,
   readDocument,
   registerDevice,
+  renderPage,
   resetRemarkableClient,
   searchDocuments,
   type Document,
 } from "@/lib/remarkable";
-import { writeRm } from "./rm-write";
+import { writeLine, writeRm } from "./rm-write";
 
 const USER_TOKEN_URL =
   "https://webapp-prod.cloud.remarkable.engineering/token/json/2/user/new";
@@ -922,5 +923,129 @@ describe("readDocument", () => {
       throw new Error(`unexpected url ${url}`);
     });
     await expect(readDocument(id)).rejects.toMatchObject({ code: "unavailable" });
+  });
+});
+
+describe("nested .rm paths", () => {
+  it("reads and renders documentUuid/pageUuid.rm from a schema 3 index", async () => {
+    const id = "99999999-9999-9999-9999-999999999999";
+    const pageId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa1";
+    const emptyId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa2";
+    const otherId = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa3";
+    const docHash = hex(0x310);
+    const rm = writeRm({
+      paragraphs: [{ text: "Nested ink" }],
+      extra: [
+        writeLine({
+          tool: 2,
+          color: 0,
+          points: [
+            { x: 0, y: 100, width: 8 },
+            { x: 50, y: 150, width: 8 },
+          ],
+        }),
+      ],
+    });
+    mockFetch((url) => {
+      if (url === USER_TOKEN_URL) return json(USER_TOKEN);
+      if (url === ROOT_URL) return json(JSON.stringify({ hash: hex(0x300) }));
+      if (url === `${FILES_URL}/${hex(0x300)}`) {
+        return json(indexLines([{ hash: docHash, id }]));
+      }
+      if (url === `${FILES_URL}/${docHash}`) {
+        return json(
+          indexLines([
+            { hash: hex(0x311), id: `${id}.metadata` },
+            { hash: hex(0x312), id: `${id}.content` },
+            { hash: hex(0x313), id: `${id}/${pageId}.rm` },
+            { hash: hex(0x314), id: `${id}/${otherId}.rm` },
+          ]),
+        );
+      }
+      if (url === `${FILES_URL}/${hex(0x311)}`) return json(metaJson("Nested"));
+      if (url === `${FILES_URL}/${hex(0x312)}`) {
+        return json(
+          JSON.stringify({
+            fileType: "notebook",
+            pageCount: 2,
+            cPages: {
+              pages: [
+                { id: pageId, idx: { value: "ba" } },
+                { id: emptyId, idx: { value: "bb" } },
+              ],
+            },
+          }),
+        );
+      }
+      if (url === `${FILES_URL}/${hex(0x313)}`) {
+        return new Response(Buffer.from(rm));
+      }
+      if (url === `${FILES_URL}/${hex(0x314)}`) {
+        return new Response(
+          Buffer.from(writeRm({ paragraphs: [{ text: "wrong page" }] })),
+        );
+      }
+      throw new Error(`unexpected url ${url}`);
+    });
+    await expect(readDocument(id)).resolves.toEqual({
+      id,
+      name: "Nested",
+      fileType: "notebook",
+      pageCount: 2,
+      pages: [
+        { page: 1, text: "Nested ink", highlights: [] },
+        { page: 2, text: "", highlights: [] },
+      ],
+    });
+    const inked = await renderPage(id, 1);
+    const blank = await renderPage(id, 2);
+    expect(inked.png).not.toEqual(blank.png);
+  }, 20000);
+
+  it("prefers a bare pageUuid.rm over a nested path", async () => {
+    const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaa9";
+    const pageId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb9";
+    const docHash = hex(0x320);
+    mockFetch((url) => {
+      if (url === USER_TOKEN_URL) return json(USER_TOKEN);
+      if (url === ROOT_URL) return json(JSON.stringify({ hash: hex(0x301) }));
+      if (url === `${FILES_URL}/${hex(0x301)}`) {
+        return json(indexLines([{ hash: docHash, id }]));
+      }
+      if (url === `${FILES_URL}/${docHash}`) {
+        return json(
+          indexLines([
+            { hash: hex(0x321), id: `${id}.metadata` },
+            { hash: hex(0x322), id: `${id}.content` },
+            { hash: hex(0x323), id: `${id}/${pageId}.rm` },
+            { hash: hex(0x324), id: `${pageId}.rm` },
+          ]),
+        );
+      }
+      if (url === `${FILES_URL}/${hex(0x321)}`) return json(metaJson("Both"));
+      if (url === `${FILES_URL}/${hex(0x322)}`) {
+        return json(
+          JSON.stringify({
+            fileType: "notebook",
+            pageCount: 1,
+            cPages: { pages: [{ id: pageId, idx: { value: "ba" } }] },
+          }),
+        );
+      }
+      if (url === `${FILES_URL}/${hex(0x323)}`) {
+        return new Response(
+          Buffer.from(writeRm({ paragraphs: [{ text: "nested" }] })),
+        );
+      }
+      if (url === `${FILES_URL}/${hex(0x324)}`) {
+        return new Response(
+          Buffer.from(writeRm({ paragraphs: [{ text: "exact" }] })),
+        );
+      }
+      throw new Error(`unexpected url ${url}`);
+    });
+    await expect(readDocument(id)).resolves.toMatchObject({
+      pages: [{ page: 1, text: "exact" }],
+    });
   });
 });
