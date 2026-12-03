@@ -22,7 +22,9 @@ const FILES_URL = "https://internal.cloud.remarkable.com/sync/v3/files";
 const DEVICE_TOKEN = "fixture-device-token";
 const USER_TOKEN = "fixture-user-token";
 const ROOT_HASH = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const DOC_ID = "11111111-1111-1111-1111-111111111111";
 const DOC_HASH = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const FOLDER_ID = "22222222-2222-2222-2222-222222222222";
 const FOLDER_HASH = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const DOC_META_HASH = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 const FOLDER_META_HASH =
@@ -85,10 +87,18 @@ describe("reMarkable client", () => {
     const fetchMock = mockFetch((url, init) => {
       if (url === USER_TOKEN_URL) return json(USER_TOKEN);
       expect((init?.method ?? "GET").toUpperCase()).toBe("GET");
+      const filename = new Headers(init?.headers).get("rm-filename");
+      if (filename === "index") return json("", 400);
       if (url === ROOT_URL) return json(ROOT_JSON);
       if (url === `${FILES_URL}/${ROOT_HASH}`) return json(ROOT_INDEX);
-      if (url === `${FILES_URL}/${DOC_HASH}`) return json(DOC_INDEX);
-      if (url === `${FILES_URL}/${FOLDER_HASH}`) return json(FOLDER_INDEX);
+      if (url === `${FILES_URL}/${DOC_HASH}`) {
+        if (filename === `${DOC_ID}.docSchema`) return json(DOC_INDEX);
+        return json("", 400);
+      }
+      if (url === `${FILES_URL}/${FOLDER_HASH}`) {
+        if (filename === `${FOLDER_ID}.docSchema`) return json(FOLDER_INDEX);
+        return json("", 400);
+      }
       if (url === `${FILES_URL}/${DOC_META_HASH}`) return json(DOC_METADATA);
       if (url === `${FILES_URL}/${FOLDER_META_HASH}`) return json(FOLDER_METADATA);
       throw new Error(`unexpected url ${url}`);
@@ -96,7 +106,7 @@ describe("reMarkable client", () => {
 
     await expect(listDocuments()).resolves.toEqual([
       {
-        id: "11111111-1111-1111-1111-111111111111",
+        id: DOC_ID,
         hash: DOC_HASH,
         name: "Weekly notes",
         type: "DocumentType",
@@ -105,7 +115,7 @@ describe("reMarkable client", () => {
         fileType: "pdf",
       },
       {
-        id: "22222222-2222-2222-2222-222222222222",
+        id: FOLDER_ID,
         hash: FOLDER_HASH,
         name: "Projects",
         type: "CollectionType",
@@ -115,7 +125,7 @@ describe("reMarkable client", () => {
       },
     ]);
 
-    await expect(listDocumentFiles(DOC_HASH)).resolves.toEqual([
+    await expect(listDocumentFiles(DOC_HASH, DOC_ID)).resolves.toEqual([
       {
         hash: DOC_META_HASH,
         id: "11111111-1111-1111-1111-111111111111.metadata",
@@ -657,7 +667,10 @@ const blobs: Record<string, string | Uint8Array> = {
 };
 
 function mockReadLibrary() {
-  return mockFetch((url) => {
+  return mockFetch((url, init) => {
+    if (new Headers(init?.headers).get("rm-filename") === "index") {
+      return json("", 400);
+    }
     if (url === USER_TOKEN_URL) return json(USER_TOKEN);
     if (url === ROOT_URL) return json(JSON.stringify({ hash: READ_ROOT }));
     const hash = url.slice(`${FILES_URL}/`.length);

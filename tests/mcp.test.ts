@@ -245,8 +245,11 @@ const fixture = (name: string) =>
   readFileSync(path.join(fixtures, name), "utf8");
 
 function mockLibraryFetch() {
-  const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
+    if (new Headers(init?.headers).get("rm-filename") === "index") {
+      return new Response("", { status: 400 });
+    }
     if (url === USER_TOKEN_URL) return new Response("fixture-user-token");
     if (url === ROOT_URL) return new Response(fixture("root.json"));
     if (url === `${FILES_URL}/${ROOT_HASH}`) return new Response(fixture("root.index"));
@@ -365,8 +368,11 @@ describe("/mcp list and search tools", () => {
     const rm = writeRm({ paragraphs: [{ text: "Hello" }] });
     vi.stubGlobal(
       "fetch",
-      vi.fn(async (input: RequestInfo | URL) => {
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
+        if (new Headers(init?.headers).get("rm-filename") === "index") {
+          return new Response("", { status: 400 });
+        }
         if (url === USER_TOKEN_URL) return new Response("fixture-user-token");
         if (url === ROOT_URL) return new Response(JSON.stringify({ hash: rootHash }));
         if (url === `${FILES_URL}/${rootHash}`) {
@@ -435,8 +441,11 @@ describe("/mcp list and search tools", () => {
         }),
       ],
     });
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
+      if (new Headers(init?.headers).get("rm-filename") === "index") {
+        return new Response("", { status: 400 });
+      }
       if (url === USER_TOKEN_URL) return new Response("fixture-user-token");
       if (url === ROOT_URL) return new Response(JSON.stringify({ hash: rootHash }));
       if (url === `${FILES_URL}/${rootHash}`) {

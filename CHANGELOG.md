@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Per-document file indexes use `rm-filename: <id>.docSchema`; the live API returns 400 for `index`.
 - CRDT text order expands runs to per-character ids and sorts with left and right ids.
 - `.rm` expand refuses more than 1,000,000 characters so a huge `deleted_length` cannot allocate unbounded objects.
 
