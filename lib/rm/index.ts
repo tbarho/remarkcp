@@ -1,7 +1,7 @@
 export class RmError extends Error {
   readonly code = "unavailable" as const;
-  constructor() {
-    super("unavailable");
+  constructor(message = "unavailable") {
+    super(message);
     this.name = "RmError";
   }
 }
@@ -340,7 +340,7 @@ function readLine(
   if (size % psz !== 0) fail();
   const n = size / psz;
   tally.n += n;
-  if (tally.n > MAX_POINTS) fail();
+  if (tally.n > MAX_POINTS) throw new RmError("too-many-points");
   const raw = new Cur(value.bytes(size));
   const points: RmPoint[] = [];
   for (let i = 0; i < n; i++) points.push(readPoint(raw, version));
@@ -380,18 +380,24 @@ function penStyle(stroke: RmStroke): {
 
 export function strokesToSvg(strokes: RmStroke[]): string {
   // shortcut: ignore scene group anchors, apply if strokes look shifted off the page
+  let n = 0;
+  for (const stroke of strokes) n += stroke.points.length;
+  if (n > MAX_RENDER_POINTS) throw new RmError("too-large");
   const x0 = RM_WIDTH / 2;
   const lines: string[] = [
     `<svg xmlns="http://www.w3.org/2000/svg" width="${RM_WIDTH}" height="${RM_HEIGHT}" viewBox="${-x0} 0 ${RM_WIDTH} ${RM_HEIGHT}">`,
     `<rect x="${-x0}" y="0" width="${RM_WIDTH}" height="${RM_HEIGHT}" fill="white"/>`,
   ];
   for (const stroke of strokes) {
-    if (!stroke.points.length) continue;
-    const style = penStyle(stroke);
-    if (!style) continue;
-    const pts = stroke.points.map((p) => `${p.x},${p.y}`).join(" ");
+    const pts = stroke.points.filter(
+      (p) => Number.isFinite(p.x) && Number.isFinite(p.y),
+    );
+    if (!pts.length) continue;
+    const style = penStyle({ ...stroke, points: pts });
+    if (!style || !Number.isFinite(style.width)) continue;
+    const d = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
     lines.push(
-      `<polyline points="${pts}" fill="none" stroke="${style.color}" stroke-width="${style.width}" stroke-opacity="${style.opacity}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      `<polyline points="${d}" fill="none" stroke="${style.color}" stroke-width="${style.width}" stroke-opacity="${style.opacity}" stroke-linecap="round" stroke-linejoin="round"/>`,
     );
   }
   lines.push("</svg>");
@@ -400,6 +406,7 @@ export function strokesToSvg(strokes: RmStroke[]): string {
 
 const MAX_EXPAND = 1_000_000;
 const MAX_POINTS = 2_000_000;
+const MAX_RENDER_POINTS = 200_000;
 const RM_WIDTH = 1404;
 const RM_HEIGHT = 1872;
 

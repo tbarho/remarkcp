@@ -107,20 +107,34 @@ function pointV2(p: WritePoint): Buffer {
   ]);
 }
 
+function pointV1(p: WritePoint): Buffer {
+  return Buffer.concat([
+    f32(p.x),
+    f32(p.y),
+    f32((p.speed ?? 0) / 4),
+    f32(((p.direction ?? 0) * Math.PI * 2) / 255),
+    f32((p.width ?? 8) / 4),
+    f32((p.pressure ?? 0) / 255),
+  ]);
+}
+
 export function writeLine(opts: {
   tool: number;
   color: number;
   thickness?: number;
   points: WritePoint[];
   deleted?: number;
+  version?: 1 | 2;
 }): Buffer {
+  const version = opts.version ?? 2;
+  const encode = version === 1 ? pointV1 : pointV2;
   const value = Buffer.concat([
     u8(3),
     taggedU32(1, opts.tool),
     taggedU32(2, opts.color),
     taggedF64(3, opts.thickness ?? 1),
     taggedF32(4, 0),
-    sub(5, Buffer.concat(opts.points.map(pointV2))),
+    sub(5, Buffer.concat(opts.points.map(encode))),
     taggedId(6, [0, 1]),
   ]);
   return block(
@@ -133,7 +147,7 @@ export function writeLine(opts: {
       taggedU32(5, opts.deleted ?? 0),
       ...(opts.deleted ? [] : [sub(6, value)]),
     ]),
-    2,
+    version,
   );
 }
 

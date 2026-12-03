@@ -153,8 +153,45 @@ describe("parseRm", () => {
   it("rejects a stroke whose point count exceeds the cap", () => {
     expect(() =>
       parseRm(writeRm({ extra: [writeLineClaimedPoints(2_000_001)] })),
-    ).toThrow(RmError);
+    ).toThrow("too-many-points");
   }, 1000);
+
+  it("decodes v1 24-byte stroke points", () => {
+    expect(
+      parseRm(
+        writeRm({
+          extra: [
+            writeLine({
+              tool: 2,
+              color: 0,
+              version: 1,
+              points: [
+                { x: 10, y: 20, speed: 4, width: 8, direction: 0, pressure: 255 },
+              ],
+            }),
+          ],
+        }),
+      ).strokes,
+    ).toEqual([
+      {
+        tool: 2,
+        color: "black",
+        thickness: 1,
+        points: [
+          { x: 10, y: 20, speed: 4, direction: 0, width: 8, pressure: 255 },
+        ],
+      },
+    ]);
+  });
+
+  it("rejects a page whose stroke count exceeds the render budget", () => {
+    const p = { x: 0, y: 0, speed: 0, direction: 0, width: 8, pressure: 0 };
+    expect(() =>
+      strokesToSvg([
+        { tool: 2, color: "black", thickness: 1, points: new Array(200_001).fill(p) },
+      ]),
+    ).toThrow("too-large");
+  });
 
   it("snapshots svg for a tiny page", () => {
     const buf = writeRm({
@@ -170,7 +207,7 @@ describe("parseRm", () => {
       ],
     });
     expect(strokesToSvg(parseRm(buf).strokes)).toMatchInlineSnapshot(
-      `"<svg xmlns="http://www.w3.org/2000/svg" width="1404" height="1872" viewBox="-702 0 1404 1872"><rect x="-702" y="0" width="1404" height="1872" fill="white"/><polyline points="0,100 50,150" fill="none" stroke="black" stroke-width="2" stroke-opacity="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"`,
+      `"<svg xmlns="http://www.w3.org/2000/svg" width="1404" height="1872" viewBox="-702 0 1404 1872"><rect x="-702" y="0" width="1404" height="1872" fill="white"/><polyline points="0.0,100.0 50.0,150.0" fill="none" stroke="black" stroke-width="2" stroke-opacity="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"`,
     );
   });
 

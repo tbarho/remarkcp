@@ -766,21 +766,21 @@ export async function renderPage(
     ? files.find((file) => file.id === `${pageId}.rm`)
     : undefined;
   let strokes: RmStroke[] = [];
-  if (rm) {
-    try {
-      strokes = parseRm(await getFile(rm)).strokes;
-    } catch (err) {
-      if (err instanceof RmError) throw new RemarkableError("unavailable");
-      throw err;
+  try {
+    if (rm) strokes = parseRm(await getFile(rm)).strokes;
+    const { svgToPng } = await import("../rm/png");
+    return {
+      png: await svgToPng(strokesToSvg(strokes)),
+      // shortcut: PDF/EPUB pages omit the source page image, composite it when we add a page rasterizer
+      text:
+        fileType === "pdf" || fileType === "epub"
+          ? `${name} page ${page}. PDF background is not included.`
+          : `${name} page ${page}`,
+    };
+  } catch (err) {
+    if (err instanceof RmError) {
+      throw new RemarkableError(err.code, 0, err.message);
     }
+    throw err;
   }
-  const { svgToPng } = await import("../rm/png");
-  return {
-    png: await svgToPng(strokesToSvg(strokes)),
-    // shortcut: PDF/EPUB pages omit the source page image, composite it when we add a page rasterizer
-    text:
-      fileType === "pdf" || fileType === "epub"
-        ? `${name} page ${page}. PDF background is not included.`
-        : `${name} page ${page}`,
-  };
 }
