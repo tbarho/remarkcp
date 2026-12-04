@@ -2,16 +2,14 @@
 
 Hostable, authenticated MCP server for reMarkable tablets. Read only. Deploy it on Vercel and point an MCP client (Claude, Cursor, Grok) at `/mcp`.
 
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Ftbarho%2Fremarkcp&env=REMARKCP_AUTH_SECRET,REMARKABLE_TOKEN)
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Ftbarho%2Fremarkcp&env=REMARKCP_AUTH_SECRET)
 
 ## Vercel Deployment
 
-1. Click the Deploy button above. Vercel will clone the repository to your GitHub account and create a new project.
-2. Set both environment variables on the Vercel project (they are stored encrypted, not committed):
-   - `REMARKCP_AUTH_SECRET`: a long random string. If empty, the server returns 503.
-   - `REMARKABLE_TOKEN`: leave empty during first deploy. You will add it after registration.
-3. Deploy the project. It will start, but `status` will report `unconfigured` until you add the token.
-4. Register a reMarkable device (see Register section below) by running `pnpm register` locally. Copy the printed device token.
+1. Click the Deploy button above. Vercel clones the repository to your GitHub account and creates a new project.
+2. Set `REMARKCP_AUTH_SECRET` to a long random string on the Vercel project (Settings > Environment Variables). If the button asked for it, confirm it is set on the project.
+3. Redeploy the project so the secret takes effect. Until the secret is set, `/mcp` returns 503. With the secret and no device token, `status` reports `unconfigured`.
+4. Clone your new GitHub repo locally, run `pnpm install`, then get a one-time code from https://my.remarkable.com/device/browser/connect and run `pnpm register <code>`. Copy the printed device token.
 5. Add the device token to your Vercel project as the `REMARKABLE_TOKEN` environment variable and redeploy.
 6. Add the deployment URL to your MCP client config as `https://<your-project>.vercel.app/mcp` with `Authorization: Bearer <REMARKCP_AUTH_SECRET>`.
 
