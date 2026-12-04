@@ -62,16 +62,7 @@ export type PageStore = {
   deleteBlob?(key: string): Promise<void>;
 };
 
-const CRED_PATTERNS = [
-  /(?:password|passwd|pwd|token|secret|api[_-]?key)\s*[:=]\s*\S+/i,
-  /\b(?:bearer|sk-)[a-z0-9_-]{20,}\b/i,
-  /\b[0-9]{13,19}\b/,
-  /\b[0-9]{3}[- ][0-9]{2}[- ][0-9]{4}\b/,
-];
-
-function hasCredentials(text: string): boolean {
-  return CRED_PATTERNS.some((pattern) => pattern.test(text));
-}
+import { hasCredentials } from "./credentials";
 
 export function hashRmBytes(rmBytes: Uint8Array): string {
   return createHash("sha256").update(rmBytes).digest("hex");
@@ -236,15 +227,19 @@ export function createPostgresStore(): PageStore | null {
             await tx`DELETE FROM page_text_layers WHERE version_id = ${versionId}`;
 
             const oldBlobKey = existing[0].blob_key;
+            let blobDeleted = false;
             if (oldBlobKey && blob) {
               try {
                 await blob.del(String(oldBlobKey));
-              } catch {
-                // blob delete failure is not fatal
+                blobDeleted = true;
+              } catch (err) {
+                console.error("Failed to delete blob:", err);
               }
+            } else {
+              blobDeleted = true;
             }
 
-            await tx`UPDATE page_versions SET restricted = true, blob_key = NULL WHERE id = ${versionId}`;
+            await tx`UPDATE page_versions SET restricted = true, blob_key = ${blobDeleted ? null : oldBlobKey} WHERE id = ${versionId}`;
           }
 
           return versionId;

@@ -1,17 +1,7 @@
 import { parseRm, strokesToSvg } from "../remarkable";
 import { svgToPng } from "../rm/png";
 import type { TextLayer } from "./index";
-
-const CRED_PATTERNS = [
-  /(?:password|passwd|pwd|token|secret|api[_-]?key|pin|passcode)\s*[:=]\s*\S+/i,
-  /\b(?:bearer|sk-)[a-z0-9_-]{20,}\b/i,
-  /\b[0-9]{13,19}\b/,
-  /\b[0-9]{3}[- ][0-9]{2}[- ][0-9]{4}\b/,
-];
-
-function hasCredentials(text: string): boolean {
-  return CRED_PATTERNS.some((pattern) => pattern.test(text));
-}
+import { hasCredentials } from "./credentials";
 
 export type PreparedPage = {
   assetId: string;

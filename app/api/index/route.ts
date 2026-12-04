@@ -12,6 +12,8 @@ import { ocrPage, embedText } from "@/lib/page-index/models";
 import {
   listDocuments,
   pageIdsFromContent,
+  isTrashed,
+  documentById,
   type Document,
   type FileEntry,
 } from "@/lib/remarkable";
@@ -191,6 +193,24 @@ export async function POST(request: Request): Promise<Response> {
     return Response.json({ error: "DATABASE_URL not set" }, { status: 503 });
   }
 
+  // Advisory lock: only one index pass at a time
+  const lockResult = await sql<{ locked: boolean }[]>`SELECT pg_try_advisory_lock(1234567890) as locked`;
+  if (!lockResult[0]?.locked) {
+    return Response.json({ error: "Index pass already in progress" }, { status: 409 });
+  }
+
+  try {
+    return await runIndexPass(request, store, sql);
+  } finally {
+    await sql`SELECT pg_advisory_unlock(1234567890)`;
+  }
+}
+
+async function runIndexPass(
+  request: Request,
+  store: PageStore,
+  sql: ReturnType<typeof import("postgres").default>,
+): Promise<Response> {
   await ensureSchema(sql);
 
   let limit: number | undefined;
@@ -215,8 +235,10 @@ export async function POST(request: Request): Promise<Response> {
   };
 
   const documents = await listDocuments();
+  const docMap = documentById(documents);
   const seenAssets = new Set<string>();
   let walkComplete = true;
+  let droppedCount = 0;
 
   // Upfront query: get all versions with their state
   const allVersions = await sql<{ asset_id: string; sha256: string; id: string; restricted: boolean; has_ocr: boolean }[]>`
@@ -237,11 +259,39 @@ export async function POST(request: Request): Promise<Response> {
     });
   }
 
+  // Prefetch .content files
+  const notebooksToFetch = documents.filter(
+    (doc) => doc.fileType === "notebook" && !isTrashed(doc, docMap),
+  );
+  const contentMap = new Map<string, Record<string, unknown>>();
+  
+  await mapLimit(notebooksToFetch, 8, async (doc) => {
+    const files = doc.files;
+    const contentEntry = files.find((f) => f.id.endsWith(".content"));
+    if (!contentEntry) {
+      droppedCount++;
+      return;
+    }
+    try {
+      const { getFile } = await import("@/lib/remarkable");
+      const bytes = await getFile(contentEntry);
+      const content = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+      contentMap.set(doc.id, content);
+    } catch {
+      droppedCount++;
+    }
+  });
+
+  // Set walkComplete=false if we dropped any documents
+  if (droppedCount > 0) {
+    walkComplete = false;
+  }
+
   for (let docIndex = 0; docIndex < documents.length; docIndex++) {
     const doc = documents[docIndex];
 
-    // Skip trashed documents
-    if (doc.parent === "trash") continue;
+    // Skip trashed documents (including those in trashed folders)
+    if (isTrashed(doc, docMap)) continue;
 
     // Check deadline before each document
     if (Date.now() >= deadline) {
@@ -257,21 +307,11 @@ export async function POST(request: Request): Promise<Response> {
     // Only process notebooks
     if (doc.fileType !== "notebook") continue;
 
-    // Get content file
+    // Get content from prefetched map
+    const content = contentMap.get(doc.id);
+    if (!content) continue;
+
     const files = doc.files;
-    const contentEntry = files.find((f) => f.id.endsWith(".content"));
-    if (!contentEntry) continue;
-
-    let content: Record<string, unknown>;
-    try {
-      const { getFile } = await import("@/lib/remarkable");
-      const bytes = await getFile(contentEntry);
-      content = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
-    } catch {
-      walkComplete = false;
-      continue;
-    }
-
     const pageRefs = pageIdsFromContent(content, files);
 
     for (const { id: pageId } of pageRefs) {
@@ -335,7 +375,8 @@ export async function POST(request: Request): Promise<Response> {
           }
 
         // Run OCR with timeout
-        const signal = AbortSignal.timeout(Math.min(deadline - Date.now(), 45000));
+        const timeLeft = deadline - Date.now();
+        const signal = AbortSignal.timeout(Math.max(1, Math.min(timeLeft, 45000)));
         const ingestResult: IngestResult = {
           version: {
             assetId: prepared.assetId,
@@ -349,8 +390,16 @@ export async function POST(request: Request): Promise<Response> {
         };
         let result: IngestResult = ingestResult;
         try {
-          result = await addOcrLayers(result, (pngBytes) => ocrPage(pngBytes));
-        } catch {
+          result = await addOcrLayers(result, (pngBytes) => ocrPage(pngBytes, signal));
+        } catch (err) {
+          // OCR failure counts as failed
+          stats.failed++;
+          continue;
+        }
+        
+        // If OCR didn't add an ocr layer, count as failed
+        const hasOcrLayer = result.layers.some((l) => l.provenance === "ocr");
+        if (!hasOcrLayer && result.needsModel) {
           stats.failed++;
           continue;
         }
@@ -364,32 +413,32 @@ export async function POST(request: Request): Promise<Response> {
         // Compute embeddings before transaction
         const layersWithEmbeddings = await computeEmbeddings(result.layers, signal);
 
-          // Add layers to existing version
+          // Add layers to existing version - use RETURNING to avoid duplicate chunks
           await sql.begin(async (tx) => {
             for (const layer of layersWithEmbeddings) {
-              await tx`
+              const inserted = await tx<{ id: string }[]>`
                 INSERT INTO page_text_layers (id, version_id, provenance, text)
                 VALUES (gen_random_uuid()::text, ${existing.versionId}, ${layer.provenance}, ${layer.text})
                 ON CONFLICT (version_id, provenance) DO NOTHING
+                RETURNING id
               `;
 
-              const layerId = await tx<{ id: string }[]>`
-                SELECT id FROM page_text_layers
-                WHERE version_id = ${existing.versionId} AND provenance = ${layer.provenance}
-              `;
-
-              if (layerId.length > 0 && layer.embedding && layer.embedding.length === 1536) {
-                await tx`
-                  INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector, embedding)
-                  VALUES (gen_random_uuid()::text, ${existing.versionId}, ${layerId[0].id}, ${layer.text}, to_tsvector('english', ${layer.text}), ${JSON.stringify(layer.embedding)}::vector)
-                  ON CONFLICT DO NOTHING
-                `;
-              } else if (layerId.length > 0) {
-                await tx`
-                  INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector)
-                  VALUES (gen_random_uuid()::text, ${existing.versionId}, ${layerId[0].id}, ${layer.text}, to_tsvector('english', ${layer.text}))
-                  ON CONFLICT DO NOTHING
-                `;
+              // Only insert chunk if we actually created a new layer
+              if (inserted.length > 0) {
+                const layerId = inserted[0].id;
+                if (layer.embedding && layer.embedding.length === 1536) {
+                  await tx`
+                    INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector, embedding)
+                    VALUES (gen_random_uuid()::text, ${existing.versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}), ${JSON.stringify(layer.embedding)}::vector)
+                    ON CONFLICT (layer_id) DO NOTHING
+                  `;
+                } else {
+                  await tx`
+                    INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector)
+                    VALUES (gen_random_uuid()::text, ${existing.versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}))
+                    ON CONFLICT (layer_id) DO NOTHING
+                  `;
+                }
               }
             }
           });
@@ -407,6 +456,21 @@ export async function POST(request: Request): Promise<Response> {
         const rmBytes = await getFile(rmFile);
         const computedHash = hashRmBytes(rmBytes);
 
+        // Check if computedHash version already exists (hash mismatch case)
+        const computedKey = `${assetId}:${computedHash}`;
+        const computedVersion = versionMap.get(computedKey);
+        if (computedVersion) {
+          if (computedVersion.restricted) {
+            stats.restricted++;
+          } else if (computedVersion.hasOcr) {
+            stats.skipped++;
+          } else {
+            // Has computedHash version but no OCR - treat as re-OCR
+            stats.skipped++;
+          }
+          continue;
+        }
+
         const prepared = await preparePage(rmBytes, assetId, computedHash);
 
         if (prepared.restricted) {
@@ -416,7 +480,8 @@ export async function POST(request: Request): Promise<Response> {
           continue;
         }
 
-        const signal = AbortSignal.timeout(Math.min(deadline - Date.now(), 45000));
+        const timeLeft = deadline - Date.now();
+        const signal = AbortSignal.timeout(Math.max(1, Math.min(timeLeft, 45000)));
         const ingestResult: IngestResult = {
           version: {
             assetId: prepared.assetId,
@@ -430,8 +495,15 @@ export async function POST(request: Request): Promise<Response> {
         };
         let result: IngestResult = ingestResult;
         try {
-          result = await addOcrLayers(result, (pngBytes) => ocrPage(pngBytes));
-        } catch {
+          result = await addOcrLayers(result, (pngBytes) => ocrPage(pngBytes, signal));
+        } catch (err) {
+          stats.failed++;
+          continue;
+        }
+
+        // If OCR didn't add an ocr layer, count as failed
+        const hasOcrLayer = result.layers.some((l) => l.provenance === "ocr");
+        if (!hasOcrLayer && result.needsModel) {
           stats.failed++;
           continue;
         }
@@ -452,29 +524,28 @@ export async function POST(request: Request): Promise<Response> {
 
         await sql.begin(async (tx) => {
           for (const layer of layersWithEmbeddings) {
-            await tx`
+            const inserted = await tx<{ id: string }[]>`
               INSERT INTO page_text_layers (id, version_id, provenance, text)
               VALUES (gen_random_uuid()::text, ${versionId}, ${layer.provenance}, ${layer.text})
               ON CONFLICT (version_id, provenance) DO NOTHING
+              RETURNING id
             `;
 
-            const layerId = await tx<{ id: string }[]>`
-              SELECT id FROM page_text_layers
-              WHERE version_id = ${versionId} AND provenance = ${layer.provenance}
-            `;
-
-            if (layerId.length > 0 && layer.embedding && layer.embedding.length === 1536) {
-              await tx`
-                INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector, embedding)
-                VALUES (gen_random_uuid()::text, ${versionId}, ${layerId[0].id}, ${layer.text}, to_tsvector('english', ${layer.text}), ${JSON.stringify(layer.embedding)}::vector)
-                ON CONFLICT DO NOTHING
-              `;
-            } else if (layerId.length > 0) {
-              await tx`
-                INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector)
-                VALUES (gen_random_uuid()::text, ${versionId}, ${layerId[0].id}, ${layer.text}, to_tsvector('english', ${layer.text}))
-                ON CONFLICT DO NOTHING
-              `;
+            if (inserted.length > 0) {
+              const layerId = inserted[0].id;
+              if (layer.embedding && layer.embedding.length === 1536) {
+                await tx`
+                  INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector, embedding)
+                  VALUES (gen_random_uuid()::text, ${versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}), ${JSON.stringify(layer.embedding)}::vector)
+                  ON CONFLICT (layer_id) DO NOTHING
+                `;
+              } else {
+                await tx`
+                  INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector)
+                  VALUES (gen_random_uuid()::text, ${versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}))
+                  ON CONFLICT (layer_id) DO NOTHING
+                `;
+              }
             }
           }
         });
@@ -486,8 +557,8 @@ export async function POST(request: Request): Promise<Response> {
     }
   }
 
-  // Hide assets only after complete error-free walk
-  if (walkComplete) {
+  // Hide assets only after complete error-free walk, and only if we saw at least one asset
+  if (walkComplete && seenAssets.size > 0) {
     stats.done = true;
     const seenArray = Array.from(seenAssets);
     await sql`

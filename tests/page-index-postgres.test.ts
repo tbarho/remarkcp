@@ -8,7 +8,14 @@ import {
 } from "@/lib/page-index";
 import { writeRm } from "./rm-write";
 
-const hasDatabase = Boolean(process.env.DATABASE_URL);
+// Only run against localhost to avoid writing to production
+const databaseUrl = process.env.DATABASE_URL;
+const isLocalhost = databaseUrl && (
+  databaseUrl.includes("localhost") ||
+  databaseUrl.includes("127.0.0.1") ||
+  databaseUrl.includes("@localhost:")
+);
+const hasDatabase = Boolean(isLocalhost);
 
 describe.skipIf(!hasDatabase)("createPostgresStore with real Postgres", () => {
   it("creates store when DATABASE_URL is set", () => {

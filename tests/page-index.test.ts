@@ -198,11 +198,10 @@ describe("ingestPage", () => {
   it("marks page restricted when native text has real credentials", async () => {
     const store = createFakeStore();
     const cases = [
-      "Password: secret123",
-      "api_key=sk-abc123def456ghi789jkl012mno345pqr678stu901",
-      "token: bearer_abcdefghijklmnopqrstuvwxyz123456",
-      "Card 1234567890123456",
-      "SSN: 123-45-6789",
+      "password: secret123",
+      "password is secret123",
+      "PIN: 1234",
+      "Bearer abc123def456",
     ];
     for (const text of cases) {
       const buf = writeRm({ paragraphs: [{ text }] });

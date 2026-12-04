@@ -306,7 +306,7 @@ function indexById(docs: Document[]): Map<string, Document> {
 }
 
 // shortcut: deleted items never leave listDocuments; includeTrash only covers parent=trash
-function isTrashed(doc: Document, byId: Map<string, Document>): boolean {
+export function isTrashed(doc: Document, byId: Map<string, Document>): boolean {
   const seen = new Set<string>();
   let current: Document | undefined = doc;
   while (current) {

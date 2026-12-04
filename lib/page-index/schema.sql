@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS page_chunks (
   text TEXT NOT NULL,
   tsvector tsvector,
   embedding vector(1536),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE(layer_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_page_chunks_version ON page_chunks(version_id);

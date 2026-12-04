@@ -6,10 +6,15 @@ const ocrSchema = z.object({
   summary: z.string().optional(),
 });
 
-export async function ocrPage(pngBytes: Uint8Array): Promise<{ ocr: string; summary?: string }> {
+export async function ocrPage(
+  pngBytes: Uint8Array,
+  abortSignal?: AbortSignal,
+): Promise<{ ocr: string; summary?: string }> {
   const result = await generateObject({
     model: "google/gemini-2.5-flash",
     schema: ocrSchema,
+    abortSignal,
+    maxRetries: 1,
     messages: [
       {
         role: "user",
@@ -30,10 +35,15 @@ export async function ocrPage(pngBytes: Uint8Array): Promise<{ ocr: string; summ
   return result.object;
 }
 
-export async function embedText(text: string): Promise<number[] | null> {
+export async function embedText(text: string, abortSignal?: AbortSignal): Promise<number[] | null> {
   const { embedMany } = await import("ai");
   try {
-    const result = await embedMany({ model: "openai/text-embedding-3-small", values: [text] });
+    const result = await embedMany({
+      model: "openai/text-embedding-3-small",
+      values: [text],
+      abortSignal,
+      maxRetries: 1,
+    });
     const embedding = result.embeddings[0];
     return embedding?.length === 1536 ? embedding : null;
   } catch {
