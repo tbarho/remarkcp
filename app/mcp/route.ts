@@ -177,6 +177,7 @@ const mcp = createMcpHandler(
         async ({ query, limit }) => {
           try {
             const { createPostgresStore } = await import("@/lib/page-index");
+            const { embedText } = await import("@/lib/page-index/models");
             const store = createPostgresStore();
             if (!store) {
               return {
@@ -185,7 +186,14 @@ const mcp = createMcpHandler(
               };
             }
 
-            const results = await store.searchText(query, limit ?? 10);
+            let embedFn: ((text: string) => Promise<number[]>) | undefined;
+            try {
+              embedFn = embedText;
+            } catch {
+              // fall back to keyword search
+            }
+
+            const results = await store.searchText(query, limit ?? 10, embedFn);
             const hits = results.map((hit) => {
               const [notebookId, pageId] = hit.assetId.split("/");
               return {

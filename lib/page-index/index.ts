@@ -168,6 +168,10 @@ export async function persistVersion(
 
 let sqlInstance: ReturnType<typeof postgres> | null = null;
 
+export function getSqlInstance(): ReturnType<typeof postgres> | null {
+  return sqlInstance;
+}
+
 export function createPostgresStore(): PageStore | null {
   if (!process.env.DATABASE_URL) return null;
 

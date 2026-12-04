@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { RmError, parseRm, strokesToSvg, type RmStroke } from "../rm";
 
+export { parseRm, strokesToSvg };
+
 const AUTH_HOST = "https://webapp-prod.cloud.remarkable.engineering";
 const DEVICE_TOKEN_URL = `${AUTH_HOST}/token/json/2/device/new`;
 const USER_TOKEN_URL = `${AUTH_HOST}/token/json/2/user/new`;

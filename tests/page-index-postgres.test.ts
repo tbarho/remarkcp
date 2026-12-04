@@ -262,7 +262,7 @@ describe.skipIf(!hasDatabase)("createPostgresStore with real Postgres", () => {
     expect(hits.some((h) => h.assetId === assetId && h.provenance === "ocr")).toBe(true);
   });
 
-  it("re-OCRs versions missing ocr layer", async () => {
+  it("re-OCRs versions missing ocr layer via additive putLayers", async () => {
     const store = createPostgresStore();
     if (!store) throw new Error("DATABASE_URL not set");
 
@@ -277,23 +277,26 @@ describe.skipIf(!hasDatabase)("createPostgresStore with real Postgres", () => {
     const postgres = (require("postgres") as { default: typeof import("postgres").default }).default;
     const checkSql = postgres(process.env.DATABASE_URL!);
     
+    const versionId = await checkSql<{ id: string }[]>`
+      SELECT v.id FROM page_versions v WHERE v.asset_id = ${assetId}
+    `;
+    expect(versionId.length).toBe(1);
+
     const beforeOcr = await checkSql<{ provenance: string }[]>`
       SELECT l.provenance FROM page_text_layers l
-      JOIN page_versions v ON v.id = l.version_id
-      WHERE v.asset_id = ${assetId}
+      WHERE l.version_id = ${versionId[0].id}
     `;
     expect(beforeOcr.some((row) => row.provenance === "ocr")).toBe(false);
 
-    // Now add OCR layer
-    const result2 = await addOcrLayers(result1, async () => ({ ocr: "OCR text" }));
-    await persistVersion(result2, store);
+    // Now add OCR layer directly to existing version
+    await store.putLayers(versionId[0].id, [{ provenance: "ocr", text: "OCR text" }]);
 
     const afterOcr = await checkSql<{ provenance: string }[]>`
       SELECT l.provenance FROM page_text_layers l
-      JOIN page_versions v ON v.id = l.version_id
-      WHERE v.asset_id = ${assetId}
+      WHERE l.version_id = ${versionId[0].id}
     `;
     expect(afterOcr.some((row) => row.provenance === "ocr")).toBe(true);
+    expect(afterOcr.some((row) => row.provenance === "native")).toBe(true);
   });
 
   it("RRF merge returns a vector-only hit", async () => {

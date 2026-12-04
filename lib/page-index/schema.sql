@@ -54,4 +54,4 @@ CREATE TABLE IF NOT EXISTS page_chunks (
 CREATE INDEX IF NOT EXISTS idx_page_chunks_version ON page_chunks(version_id);
 CREATE INDEX IF NOT EXISTS idx_page_chunks_layer ON page_chunks(layer_id);
 CREATE INDEX IF NOT EXISTS idx_page_chunks_tsvector ON page_chunks USING gin(tsvector);
-CREATE INDEX IF NOT EXISTS idx_page_chunks_embedding ON page_chunks USING ivfflat(embedding vector_cosine_ops) WITH (lists = 100);
+CREATE INDEX IF NOT EXISTS idx_page_chunks_embedding ON page_chunks USING hnsw(embedding vector_cosine_ops);

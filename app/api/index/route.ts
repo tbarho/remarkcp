@@ -1,16 +1,18 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { generateText } from "ai";
 import {
   type IngestResult,
   createPostgresStore,
+  getSqlInstance,
   hashRmBytes,
   ingestPage,
   addOcrLayers,
   persistVersion,
 } from "@/lib/page-index";
-import { listDocuments, type Document } from "@/lib/remarkable";
+import { ocrPage, embedText } from "@/lib/page-index/models";
+import { listDocuments, type Document, parseRm, strokesToSvg } from "@/lib/remarkable";
+import { svgToPng } from "@/lib/rm/png";
 
 export const maxDuration = 300;
 
@@ -46,12 +48,6 @@ function authorize(request: Request): Response | null {
   return null;
 }
 
-async function ensureSchema(sql: ReturnType<typeof import("postgres").default>): Promise<void> {
-  const schemaPath = join(process.cwd(), "lib/page-index/schema.sql");
-  const schema = await readFile(schemaPath, "utf-8");
-  await sql.unsafe(schema);
-}
-
 type ProgressStats = {
   processed: number;
   skipped: number;
@@ -60,43 +56,6 @@ type ProgressStats = {
   remaining: number;
   done: boolean;
 };
-
-type OcrResult = { ocr: string; summary?: string };
-
-async function ocrPage(pngBytes: Uint8Array): Promise<OcrResult> {
-  const model = process.env.AI_GATEWAY_API_KEY ? "openai:google/gemini-2.5-flash" : "google/gemini-2.5-flash";
-  const result = await generateText({
-    model,
-    messages: [
-      {
-        role: "user",
-        content: [
-          {
-            type: "image",
-            image: pngBytes,
-          },
-          {
-            type: "text",
-            text: "Return JSON: ocr (verbatim handwriting transcription) and summary (one index line plus a short layout description when the page is a sketch/diagram).",
-          },
-        ],
-      },
-    ],
-  });
-
-  try {
-    return JSON.parse(result.text) as OcrResult;
-  } catch {
-    return { ocr: result.text };
-  }
-}
-
-async function embedText(text: string): Promise<number[]> {
-  const model = process.env.AI_GATEWAY_API_KEY ? "openai:openai/text-embedding-3-small" : "openai/text-embedding-3-small";
-  const { embedMany } = await import("ai");
-  const result = await embedMany({ model, values: [text] });
-  return result.embeddings[0] ?? [];
-}
 
 async function resolvePages(doc: Document): Promise<Array<{ pageId: string; rmBytes: Uint8Array }>> {
   // shortcut: only process notebooks for now; PDF/EPUB later
@@ -144,17 +103,20 @@ export async function POST(request: Request): Promise<Response> {
     return Response.json({ error: "DATABASE_URL not set" }, { status: 503 });
   }
 
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const postgres = (require("postgres") as { default: typeof import("postgres").default }).default;
-  const sql = postgres(process.env.DATABASE_URL!);
+  const sql = getSqlInstance();
+  if (!sql) {
+    return Response.json({ error: "DATABASE_URL not set" }, { status: 503 });
+  }
 
-  await ensureSchema(sql);
+  const schemaPath = join(process.cwd(), "lib/page-index/schema.sql");
+  const schema = await readFile(schemaPath, "utf-8");
+  await sql.unsafe(schema);
 
   let limit: number | undefined;
   try {
     const body = (await request.json()) as { limit?: number };
-    if (typeof body.limit === "number" && body.limit > 0) {
-      limit = body.limit;
+    if (typeof body.limit === "number") {
+      limit = Math.max(1, Math.min(1000, Math.floor(body.limit)));
     }
   } catch {
     // empty body is fine
@@ -172,53 +134,71 @@ export async function POST(request: Request): Promise<Response> {
 
   const documents = await listDocuments();
   const seenAssets = new Set<string>();
+  let totalPages = 0;
+  let processedPages = 0;
 
   for (const doc of documents) {
-    if (limit !== undefined && stats.processed >= limit) {
-      stats.remaining = documents.length - documents.indexOf(doc);
-      break;
-    }
-
-    if (Date.now() - startTime > (maxDuration - 10) * 1000) {
-      stats.remaining = documents.length - documents.indexOf(doc);
-      break;
-    }
-
     const pages = await resolvePages(doc);
+    totalPages += pages.length;
 
     for (const { pageId, rmBytes } of pages) {
-      if (limit !== undefined && stats.processed >= limit) break;
+      if (limit !== undefined && stats.processed >= limit) {
+        stats.remaining = totalPages - processedPages;
+        stats.done = false;
+        return Response.json(stats);
+      }
 
+      if (Date.now() - startTime > (maxDuration - 10) * 1000) {
+        stats.remaining = totalPages - processedPages;
+        stats.done = false;
+        return Response.json(stats);
+      }
+
+      processedPages++;
       const assetId = `${doc.id}/${pageId}`;
       seenAssets.add(assetId);
 
       const sha256 = hashRmBytes(rmBytes);
 
-      // Check if version already has OCR layers
-      const existingLayers = await sql<{ provenance: string }[]>`
-        SELECT l.provenance
-        FROM page_text_layers l
-        JOIN page_versions v ON v.id = l.version_id
+      const existingVersion = await sql<{ id: string; provenance: string }[]>`
+        SELECT v.id, l.provenance
+        FROM page_versions v
+        LEFT JOIN page_text_layers l ON l.version_id = v.id
         WHERE v.asset_id = ${assetId} AND v.sha256 = ${sha256}
       `;
-      const hasOcr = existingLayers.some((row) => row.provenance === "ocr");
 
-      if (await store.hasVersion(assetId, sha256)) {
+      if (existingVersion.length > 0) {
+        const hasOcr = existingVersion.some((row) => row.provenance === "ocr");
         if (hasOcr) {
           stats.skipped++;
           continue;
         }
-        // Re-OCR versions missing ocr layer
+
+        // Re-OCR existing version: re-render and add missing layers
+        try {
+          const parsed = parseRm(rmBytes);
+          const svg = strokesToSvg(parsed.strokes);
+          const pngBytes = await svgToPng(svg);
+
+          const { ocr, summary } = await ocrPage(pngBytes);
+          const layers: Array<{ provenance: "native" | "ocr" | "vision" | "vision_summary"; text: string }> = [
+            { provenance: "ocr", text: ocr },
+          ];
+          if (summary) {
+            layers.push({ provenance: "vision_summary", text: summary });
+          }
+
+          await store.putLayers(existingVersion[0].id, layers, embedText);
+          stats.processed++;
+          continue;
+        } catch {
+          stats.failed++;
+          continue;
+        }
       }
 
       try {
-        let result: IngestResult;
-        if (hasOcr) {
-          stats.skipped++;
-          continue;
-        }
-
-        result = await ingestPage(rmBytes, assetId, doc.id, store);
+        let result = await ingestPage(rmBytes, assetId, doc.id, store);
 
         if (result.version.restricted) {
           stats.restricted++;
@@ -247,15 +227,14 @@ export async function POST(request: Request): Promise<Response> {
     }
   }
 
-  // Hide assets no longer in the library
+  // Only hide assets when the entire library was walked
+  stats.done = true;
   const allAssetIds = await sql<{ id: string }[]>`SELECT id FROM page_assets WHERE source = 'remarkable'`;
   for (const { id } of allAssetIds) {
     if (!seenAssets.has(id)) {
       await store.hideAsset(id);
     }
   }
-
-  stats.done = stats.remaining === 0;
 
   return Response.json(stats);
 }
