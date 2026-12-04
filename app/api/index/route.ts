@@ -13,7 +13,6 @@ import {
   listDocuments,
   pageIdsFromContent,
   isTrashed,
-  documentById,
   type Document,
   type FileEntry,
 } from "@/lib/remarkable";
@@ -235,7 +234,7 @@ async function runIndexPass(
   };
 
   const documents = await listDocuments();
-  const docMap = documentById(documents);
+  const docMap = new Map(documents.map((doc) => [doc.id, doc]));
   const seenAssets = new Set<string>();
   let walkComplete = true;
   let droppedCount = 0;
