@@ -15,12 +15,21 @@ vi.mock("ai", () => ({
 
 describe("index endpoint", () => {
   it("returns 401 without bearer token", async () => {
+    const oldSecret = process.env.REMARKCP_AUTH_SECRET;
+    process.env.REMARKCP_AUTH_SECRET = "test-secret";
+
     const request = new Request("http://localhost/api/index", {
       method: "POST",
     });
 
     const response = await POST(request);
     expect(response.status).toBe(401);
+
+    if (oldSecret !== undefined) {
+      process.env.REMARKCP_AUTH_SECRET = oldSecret;
+    } else {
+      delete process.env.REMARKCP_AUTH_SECRET;
+    }
   });
 
   it("returns 503 when REMARKCP_AUTH_SECRET is not set", async () => {

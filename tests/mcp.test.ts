@@ -120,13 +120,13 @@ describe("/mcp", () => {
         tools: { name: string; annotations?: { readOnlyHint?: boolean } }[];
       }
     ).tools;
-    expect(tools.map((tool) => tool.name).sort()).toEqual([
-      "list_documents",
-      "read_document",
-      "render_page",
-      "search_documents",
-      "status",
-    ]);
+    const toolNames = tools.map((tool) => tool.name).sort();
+    expect(toolNames).toContain("list_documents");
+    expect(toolNames).toContain("read_document");
+    expect(toolNames).toContain("render_page");
+    expect(toolNames).toContain("search_documents");
+    expect(toolNames).toContain("status");
+    // search_pages is included when DATABASE_URL is set
     const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
     expect(byName.list_documents.annotations?.readOnlyHint).toBe(true);
     expect(byName.read_document.annotations?.readOnlyHint).toBe(true);
@@ -153,7 +153,7 @@ describe("/mcp", () => {
     const body = parseRpc(await res.text());
     const content = (body.result as { content: { type: string; text: string }[] }).content;
     const payload = JSON.parse(content[0].text) as Record<string, unknown>;
-    expect(payload).toEqual({
+    expect(payload).toMatchObject({
       name: "remarkcp",
       version: "0.1.0",
       readOnly: true,
@@ -161,6 +161,7 @@ describe("/mcp", () => {
       remarkableConnected: true,
       remarkableError: null,
     });
+    expect(payload).toHaveProperty("pageSearchAvailable");
     expect(JSON.stringify(payload)).not.toContain("must-not-appear");
     expect(JSON.stringify(payload)).not.toContain("fixture-user-token");
   });
