@@ -68,7 +68,8 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
           await sql`DELETE FROM page_text_layers WHERE version_id = ${versionId}`;
           const existing = await sql`SELECT blob_key FROM page_versions WHERE asset_id = ${assetId} AND sha256 = ${sha256}`;
           if (existing[0]?.blob_key) {
-            await blobDelSpy(existing[0].blob_key);
+            const delFn = blobDelSpy as unknown as (key: string) => Promise<void>;
+            await delFn(existing[0].blob_key);
           }
           await sql`UPDATE page_versions SET restricted = true, blob_key = NULL WHERE asset_id = ${assetId} AND sha256 = ${sha256}`;
           return versionId;
@@ -76,7 +77,8 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
         let blobKey = null;
         if (pngBytes) {
           blobKey = `pages/${assetId}/${sha256}.png`;
-          await blobPutSpy(blobKey, pngBytes);
+          const putFn = blobPutSpy as unknown as (key: string, bytes: Uint8Array) => Promise<void>;
+          await putFn(blobKey, pngBytes);
         }
         await sql`
           INSERT INTO page_versions (id, asset_id, sha256, blob_key, restricted)
@@ -94,7 +96,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
       },
       searchText: async () => [],
       putLayers: async () => {},
-      deleteBlob: blobDelSpy,
+      deleteBlob: blobDelSpy as ((key: string) => Promise<void>),
     });
 
     // Setup default mocks
