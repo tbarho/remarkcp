@@ -35,7 +35,8 @@ CREATE TABLE IF NOT EXISTS page_text_layers (
   provenance TEXT NOT NULL,
   text TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CHECK(provenance IN ('native', 'ocr', 'vision', 'vision_summary'))
+  CHECK(provenance IN ('native', 'ocr', 'vision', 'vision_summary')),
+  UNIQUE(version_id, provenance)
 );
 
 CREATE INDEX IF NOT EXISTS idx_page_text_layers_version ON page_text_layers(version_id);

@@ -1,20 +1,92 @@
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
+  type PageStore,
   type IngestResult,
   createPostgresStore,
   getSqlInstance,
   hashRmBytes,
-  ingestPage,
   addOcrLayers,
-  persistVersion,
 } from "@/lib/page-index";
+import { preparePage, type PreparedPage } from "@/lib/page-index/prepare";
 import { ocrPage, embedText } from "@/lib/page-index/models";
-import { listDocuments, type Document, parseRm, strokesToSvg } from "@/lib/remarkable";
-import { svgToPng } from "@/lib/rm/png";
+import {
+  listDocuments,
+  pageIdsFromContent,
+  type Document,
+  type FileEntry,
+} from "@/lib/remarkable";
 
 export const maxDuration = 300;
+
+const SCHEMA_SQL = `
+CREATE EXTENSION IF NOT EXISTS vector;
+
+CREATE TABLE IF NOT EXISTS page_assets (
+  id TEXT PRIMARY KEY,
+  source TEXT NOT NULL DEFAULT 'remarkable',
+  notebook_id TEXT NOT NULL,
+  hidden BOOLEAN NOT NULL DEFAULT false,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_page_assets_notebook ON page_assets(notebook_id) WHERE NOT hidden;
+
+CREATE TABLE IF NOT EXISTS page_versions (
+  id TEXT PRIMARY KEY,
+  asset_id TEXT NOT NULL REFERENCES page_assets(id),
+  sha256 TEXT NOT NULL,
+  blob_key TEXT,
+  restricted BOOLEAN NOT NULL DEFAULT false,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE(asset_id, sha256)
+);
+
+CREATE INDEX IF NOT EXISTS idx_page_versions_asset ON page_versions(asset_id);
+CREATE INDEX IF NOT EXISTS idx_page_versions_sha ON page_versions(sha256);
+
+CREATE TABLE IF NOT EXISTS page_text_layers (
+  id TEXT PRIMARY KEY,
+  version_id TEXT NOT NULL REFERENCES page_versions(id),
+  provenance TEXT NOT NULL,
+  text TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CHECK(provenance IN ('native', 'ocr', 'vision', 'vision_summary')),
+  UNIQUE(version_id, provenance)
+);
+
+CREATE INDEX IF NOT EXISTS idx_page_text_layers_version ON page_text_layers(version_id);
+
+CREATE TABLE IF NOT EXISTS page_chunks (
+  id TEXT PRIMARY KEY,
+  version_id TEXT NOT NULL REFERENCES page_versions(id),
+  layer_id TEXT NOT NULL REFERENCES page_text_layers(id),
+  text TEXT NOT NULL,
+  tsvector tsvector,
+  embedding vector(1536),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_page_chunks_version ON page_chunks(version_id);
+CREATE INDEX IF NOT EXISTS idx_page_chunks_layer ON page_chunks(layer_id);
+CREATE INDEX IF NOT EXISTS idx_page_chunks_tsvector ON page_chunks USING gin(tsvector);
+CREATE INDEX IF NOT EXISTS idx_page_chunks_embedding ON page_chunks USING hnsw(embedding vector_cosine_ops);
+`;
+
+type ProgressStats = {
+  processed: number;
+  skipped: number;
+  restricted: number;
+  failed: number;
+  documentsRemaining: number;
+  done: boolean;
+};
+
+type VersionInfo = {
+  versionId: string;
+  restricted: boolean;
+  hasOcr: boolean;
+};
 
 function unauthorized(): Response {
   return new Response("Unauthorized", {
@@ -48,50 +120,61 @@ function authorize(request: Request): Response | null {
   return null;
 }
 
-type ProgressStats = {
-  processed: number;
-  skipped: number;
-  restricted: number;
-  failed: number;
-  remaining: number;
-  done: boolean;
-};
+async function ensureSchema(sql: ReturnType<typeof import("postgres").default>): Promise<void> {
+  const check = await sql`
+    SELECT to_regclass('page_versions') as exists,
+           EXISTS (
+             SELECT 1 FROM information_schema.columns
+             WHERE table_name = 'page_chunks' AND column_name = 'embedding'
+           ) as has_embedding
+  `;
+  if (!check[0]?.exists || !check[0]?.has_embedding) {
+    await sql.unsafe(SCHEMA_SQL);
+  }
+}
 
-async function resolvePagesLazy(
-  doc: Document,
-): Promise<Array<{ pageId: string; hash: string; getBytes: () => Promise<Uint8Array> }>> {
-  // shortcut: only process notebooks for now; PDF/EPUB later
-  if (doc.fileType !== "notebook") return [];
+async function mapLimit<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results: R[] = [];
+  for (let i = 0; i < items.length; i += limit) {
+    const batch = items.slice(i, i + limit);
+    results.push(...(await Promise.all(batch.map(fn))));
+  }
+  return results;
+}
 
-  const { listDocumentFiles, findRmFile, getFile } = await import("@/lib/remarkable");
-  const files = await listDocumentFiles(doc.hash, doc.id);
+async function markRestricted(
+  store: PageStore,
+  sql: ReturnType<typeof import("postgres").default>,
+  assetId: string,
+  sha256: string,
+): Promise<void> {
+  await store.putVersion(assetId, sha256, null, true);
+}
 
-  const contentEntry = files.find((file) => file.id.endsWith(".content"));
-  if (!contentEntry) return [];
+async function computeEmbeddings(
+  layers: Array<{ provenance: string; text: string }>,
+  signal: AbortSignal,
+): Promise<Array<{ provenance: string; text: string; embedding: number[] | null }>> {
+  const embedPromise = Promise.all(
+    layers.map(async (layer) => ({
+      ...layer,
+      embedding: await embedText(layer.text),
+    })),
+  );
 
-  let content: Record<string, unknown>;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("timeout")));
+  });
+
   try {
-    content = JSON.parse(new TextDecoder().decode(await getFile(contentEntry))) as Record<string, unknown>;
+    return await Promise.race([embedPromise, timeoutPromise]);
   } catch {
-    return [];
+    return layers.map((layer) => ({ ...layer, embedding: null }));
   }
-
-  const pages = content.pages;
-  if (!Array.isArray(pages) || !pages.every((id) => typeof id === "string")) {
-    return [];
-  }
-
-  const result: Array<{ pageId: string; hash: string; getBytes: () => Promise<Uint8Array> }> = [];
-  for (const pageId of pages) {
-    const rm = findRmFile(files, pageId);
-    if (!rm) continue;
-    result.push({
-      pageId,
-      hash: rm.hash,
-      getBytes: () => getFile(rm),
-    });
-  }
-  return result;
 }
 
 export async function POST(request: Request): Promise<Response> {
@@ -108,9 +191,7 @@ export async function POST(request: Request): Promise<Response> {
     return Response.json({ error: "DATABASE_URL not set" }, { status: 503 });
   }
 
-  const schemaPath = join(process.cwd(), "lib/page-index/schema.sql");
-  const schema = await readFile(schemaPath, "utf-8");
-  await sql.unsafe(schema);
+  await ensureSchema(sql);
 
   let limit: number | undefined;
   try {
@@ -123,157 +204,297 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const startTime = Date.now();
+  const deadline = startTime + (maxDuration - 60) * 1000;
   const stats: ProgressStats = {
     processed: 0,
     skipped: 0,
     restricted: 0,
     failed: 0,
-    remaining: 0,
+    documentsRemaining: 0,
     done: false,
   };
 
   const documents = await listDocuments();
   const seenAssets = new Set<string>();
-  let totalPages = 0;
-  let processedPages = 0;
+  let walkComplete = true;
 
-  for (const doc of documents) {
-    const pages = await resolvePagesLazy(doc);
-    totalPages += pages.length;
+  // Upfront query: get all versions with their state
+  const allVersions = await sql<{ asset_id: string; sha256: string; id: string; restricted: boolean; has_ocr: boolean }[]>`
+    SELECT 
+      v.asset_id,
+      v.sha256,
+      v.id,
+      v.restricted,
+      EXISTS(SELECT 1 FROM page_text_layers l WHERE l.version_id = v.id AND l.provenance = 'ocr') as has_ocr
+    FROM page_versions v
+  `;
+  const versionMap = new Map<string, VersionInfo>();
+  for (const row of allVersions) {
+    versionMap.set(`${row.asset_id}:${row.sha256}`, {
+      versionId: row.id,
+      restricted: row.restricted,
+      hasOcr: row.has_ocr,
+    });
+  }
 
-    for (const { pageId, hash, getBytes } of pages) {
+  for (let docIndex = 0; docIndex < documents.length; docIndex++) {
+    const doc = documents[docIndex];
+
+    // Skip trashed documents
+    if (doc.parent === "trash") continue;
+
+    // Check deadline before each document
+    if (Date.now() >= deadline) {
+      stats.documentsRemaining = documents.length - docIndex;
+      return Response.json(stats);
+    }
+
+    if (limit !== undefined && stats.processed >= limit) {
+      stats.documentsRemaining = documents.length - docIndex;
+      return Response.json(stats);
+    }
+
+    // Only process notebooks
+    if (doc.fileType !== "notebook") continue;
+
+    // Get content file
+    const files = doc.files;
+    const contentEntry = files.find((f) => f.id.endsWith(".content"));
+    if (!contentEntry) continue;
+
+    let content: Record<string, unknown>;
+    try {
+      const { getFile } = await import("@/lib/remarkable");
+      const bytes = await getFile(contentEntry);
+      content = JSON.parse(new TextDecoder().decode(bytes)) as Record<string, unknown>;
+    } catch {
+      walkComplete = false;
+      continue;
+    }
+
+    const pageRefs = pageIdsFromContent(content, files);
+
+    for (const { id: pageId } of pageRefs) {
+      if (Date.now() >= deadline) {
+        stats.documentsRemaining = documents.length - docIndex;
+        return Response.json(stats);
+      }
+
       if (limit !== undefined && stats.processed >= limit) {
-        stats.remaining = totalPages - processedPages;
-        stats.done = false;
+        stats.documentsRemaining = documents.length - docIndex;
         return Response.json(stats);
       }
 
-      if (Date.now() - startTime > (maxDuration - 10) * 1000) {
-        stats.remaining = totalPages - processedPages;
-        stats.done = false;
-        return Response.json(stats);
-      }
+      const { findRmFile } = await import("@/lib/remarkable");
+      const rmFile = findRmFile(files, pageId);
+      if (!rmFile) continue;
 
-      processedPages++;
       const assetId = `${doc.id}/${pageId}`;
       seenAssets.add(assetId);
 
-      // Check if version exists and has OCR using the entry hash before downloading
-      const existingVersion = await sql<{ id: string; restricted: boolean; provenance: string | null }[]>`
-        SELECT v.id, v.restricted, l.provenance
-        FROM page_versions v
-        LEFT JOIN page_text_layers l ON l.version_id = v.id
-        WHERE v.asset_id = ${assetId} AND v.sha256 = ${hash}
-      `;
+      // Check version using entry hash
+      const versionKey = `${assetId}:${rmFile.hash}`;
+      const existing = versionMap.get(versionKey);
 
-      if (existingVersion.length > 0) {
-        const isRestricted = existingVersion[0].restricted;
-        if (isRestricted) {
+      if (existing) {
+        if (existing.restricted) {
           stats.restricted++;
           continue;
         }
-
-        const hasOcr = existingVersion.some((row) => row.provenance === "ocr");
-        if (hasOcr) {
+        if (existing.hasOcr) {
           stats.skipped++;
           continue;
         }
 
-        // Re-OCR: download and process through the same path as new pages
-        const rmBytes = await getBytes();
-        const computedHash = hashRmBytes(rmBytes);
-        if (computedHash !== hash) {
-          // Hash mismatch; use computed hash
-          const recheck = await sql<{ id: string; restricted: boolean }[]>`
-            SELECT v.id, v.restricted FROM page_versions v
-            WHERE v.asset_id = ${assetId} AND v.sha256 = ${computedHash}
-          `;
-          if (recheck.length > 0) {
-            if (recheck[0].restricted) {
-              stats.restricted++;
-            } else {
-              stats.skipped++;
-            }
-            continue;
-          }
-        }
-
+        // Re-OCR path: download and process
         try {
-          let result = await ingestPage(rmBytes, assetId, doc.id, store);
+          const { getFile } = await import("@/lib/remarkable");
+          const rmBytes = await getFile(rmFile);
+          const computedHash = hashRmBytes(rmBytes);
 
-          if (result.version.restricted) {
-            await persistVersion(result, store);
-            // Mark existing version as restricted
-            await sql`UPDATE page_versions SET restricted = true WHERE id = ${existingVersion[0].id}`;
-            await sql`DELETE FROM page_chunks WHERE version_id = ${existingVersion[0].id}`;
-            await sql`DELETE FROM page_text_layers WHERE version_id = ${existingVersion[0].id}`;
+          // Verify hash
+          if (computedHash !== rmFile.hash) {
+            const computedKey = `${assetId}:${computedHash}`;
+            const computedVersion = versionMap.get(computedKey);
+            if (computedVersion) {
+              if (computedVersion.restricted) {
+                stats.restricted++;
+              } else {
+                stats.skipped++;
+              }
+              continue;
+            }
+          }
+
+          const prepared = await preparePage(rmBytes, assetId, computedHash);
+
+          if (prepared.restricted) {
+            await markRestricted(store, sql, assetId, computedHash);
             stats.restricted++;
             continue;
           }
 
-          if (result.needsModel && result.version.pngBytes) {
-            result = await addOcrLayers(result, ocrPage);
-          }
-
-          if (result.version.restricted) {
-            await persistVersion(result, store);
-            await sql`UPDATE page_versions SET restricted = true WHERE id = ${existingVersion[0].id}`;
-            await sql`DELETE FROM page_chunks WHERE version_id = ${existingVersion[0].id}`;
-            await sql`DELETE FROM page_text_layers WHERE version_id = ${existingVersion[0].id}`;
-            stats.restricted++;
-          } else {
-            // Add layers to existing version
-            await store.putLayers(existingVersion[0].id, result.layers, embedText);
-            stats.processed++;
-          }
-          continue;
+        // Run OCR with timeout
+        const signal = AbortSignal.timeout(Math.min(deadline - Date.now(), 45000));
+        const ingestResult: IngestResult = {
+          version: {
+            assetId: prepared.assetId,
+            sha256: prepared.sha256,
+            pngBytes: prepared.pngBytes,
+            nativeText: prepared.nativeText,
+            restricted: prepared.restricted,
+          },
+          layers: prepared.layers,
+          needsModel: true,
+        };
+        let result: IngestResult = ingestResult;
+        try {
+          result = await addOcrLayers(result, (pngBytes) => ocrPage(pngBytes));
         } catch {
           stats.failed++;
           continue;
         }
-      }
-
-      // New version: download and process
-      const rmBytes = await getBytes();
-      const computedHash = hashRmBytes(rmBytes);
-
-      try {
-        let result = await ingestPage(rmBytes, assetId, doc.id, store);
 
         if (result.version.restricted) {
+          await markRestricted(store, sql, assetId, computedHash);
           stats.restricted++;
-          await persistVersion(result, store);
           continue;
         }
 
-        if (result.needsModel && result.version.pngBytes) {
-          result = await addOcrLayers(result, ocrPage);
-        }
+        // Compute embeddings before transaction
+        const layersWithEmbeddings = await computeEmbeddings(result.layers, signal);
 
-        await persistVersion(result, store, embedText);
+          // Add layers to existing version
+          await sql.begin(async (tx) => {
+            for (const layer of layersWithEmbeddings) {
+              await tx`
+                INSERT INTO page_text_layers (id, version_id, provenance, text)
+                VALUES (gen_random_uuid()::text, ${existing.versionId}, ${layer.provenance}, ${layer.text})
+                ON CONFLICT (version_id, provenance) DO NOTHING
+              `;
 
-        if (result.version.restricted) {
-          stats.restricted++;
-        } else {
+              const layerId = await tx<{ id: string }[]>`
+                SELECT id FROM page_text_layers
+                WHERE version_id = ${existing.versionId} AND provenance = ${layer.provenance}
+              `;
+
+              if (layerId.length > 0 && layer.embedding && layer.embedding.length === 1536) {
+                await tx`
+                  INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector, embedding)
+                  VALUES (gen_random_uuid()::text, ${existing.versionId}, ${layerId[0].id}, ${layer.text}, to_tsvector('english', ${layer.text}), ${JSON.stringify(layer.embedding)}::vector)
+                  ON CONFLICT DO NOTHING
+                `;
+              } else if (layerId.length > 0) {
+                await tx`
+                  INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector)
+                  VALUES (gen_random_uuid()::text, ${existing.versionId}, ${layerId[0].id}, ${layer.text}, to_tsvector('english', ${layer.text}))
+                  ON CONFLICT DO NOTHING
+                `;
+              }
+            }
+          });
+
           stats.processed++;
-        }
-      } catch (err) {
-        if (err && typeof err === "object" && "code" in err && err.code === "already_indexed") {
-          stats.skipped++;
-        } else {
+        } catch {
           stats.failed++;
         }
+        continue;
+      }
+
+      // New version path
+      try {
+        const { getFile } = await import("@/lib/remarkable");
+        const rmBytes = await getFile(rmFile);
+        const computedHash = hashRmBytes(rmBytes);
+
+        const prepared = await preparePage(rmBytes, assetId, computedHash);
+
+        if (prepared.restricted) {
+          await store.putAsset(assetId, doc.id);
+          await markRestricted(store, sql, assetId, computedHash);
+          stats.restricted++;
+          continue;
+        }
+
+        const signal = AbortSignal.timeout(Math.min(deadline - Date.now(), 45000));
+        const ingestResult: IngestResult = {
+          version: {
+            assetId: prepared.assetId,
+            sha256: prepared.sha256,
+            pngBytes: prepared.pngBytes,
+            nativeText: prepared.nativeText,
+            restricted: prepared.restricted,
+          },
+          layers: prepared.layers,
+          needsModel: true,
+        };
+        let result: IngestResult = ingestResult;
+        try {
+          result = await addOcrLayers(result, (pngBytes) => ocrPage(pngBytes));
+        } catch {
+          stats.failed++;
+          continue;
+        }
+
+        if (result.version.restricted) {
+          await store.putAsset(assetId, doc.id);
+          await markRestricted(store, sql, assetId, computedHash);
+          stats.restricted++;
+          continue;
+        }
+
+        // Compute embeddings before transaction
+        const layersWithEmbeddings = await computeEmbeddings(result.layers, signal);
+
+        // Store new version
+        await store.putAsset(assetId, doc.id);
+        const versionId = await store.putVersion(assetId, computedHash, result.version.pngBytes, false);
+
+        await sql.begin(async (tx) => {
+          for (const layer of layersWithEmbeddings) {
+            await tx`
+              INSERT INTO page_text_layers (id, version_id, provenance, text)
+              VALUES (gen_random_uuid()::text, ${versionId}, ${layer.provenance}, ${layer.text})
+              ON CONFLICT (version_id, provenance) DO NOTHING
+            `;
+
+            const layerId = await tx<{ id: string }[]>`
+              SELECT id FROM page_text_layers
+              WHERE version_id = ${versionId} AND provenance = ${layer.provenance}
+            `;
+
+            if (layerId.length > 0 && layer.embedding && layer.embedding.length === 1536) {
+              await tx`
+                INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector, embedding)
+                VALUES (gen_random_uuid()::text, ${versionId}, ${layerId[0].id}, ${layer.text}, to_tsvector('english', ${layer.text}), ${JSON.stringify(layer.embedding)}::vector)
+                ON CONFLICT DO NOTHING
+              `;
+            } else if (layerId.length > 0) {
+              await tx`
+                INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector)
+                VALUES (gen_random_uuid()::text, ${versionId}, ${layerId[0].id}, ${layer.text}, to_tsvector('english', ${layer.text}))
+                ON CONFLICT DO NOTHING
+              `;
+            }
+          }
+        });
+
+        stats.processed++;
+      } catch {
+        stats.failed++;
       }
     }
   }
 
-  // Only hide assets when the entire library was walked
-  stats.done = true;
-  const allAssetIds = await sql<{ id: string }[]>`SELECT id FROM page_assets WHERE source = 'remarkable'`;
-  for (const { id } of allAssetIds) {
-    if (!seenAssets.has(id)) {
-      await store.hideAsset(id);
-    }
+  // Hide assets only after complete error-free walk
+  if (walkComplete) {
+    stats.done = true;
+    const seenArray = Array.from(seenAssets);
+    await sql`
+      UPDATE page_assets
+      SET hidden = true
+      WHERE source = 'remarkable' AND NOT hidden AND id <> ALL(${seenArray})
+    `;
   }
 
   return Response.json(stats);

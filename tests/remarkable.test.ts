@@ -357,6 +357,7 @@ function item(partial: Partial<Document> & Pick<Document, "id" | "name">): Docum
     lastModified: null,
     fileType: "notebook",
     hash: "",
+    files: [],
     ...partial,
   };
 }

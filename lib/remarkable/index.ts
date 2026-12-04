@@ -39,6 +39,7 @@ export type Document = {
   parent: string;
   lastModified: string | null;
   fileType: string;
+  files: FileEntry[];
 };
 
 export type ListedItem = {
@@ -278,6 +279,7 @@ async function loadDocument(entry: FileEntry): Promise<Document | null> {
     lastModified: parseLastModified(metadata.lastModified),
     // shortcut: infer fileType from blob names only, fetch .content if a new source type appears
     fileType: inferFileType(type, files),
+    files,
   };
 }
 
@@ -537,7 +539,7 @@ function pageDeleted(row: object): boolean {
   return Boolean(d);
 }
 
-function pageIdsFromContent(
+export function pageIdsFromContent(
   content: Record<string, unknown>,
   files: FileEntry[],
 ): PageRef[] {
