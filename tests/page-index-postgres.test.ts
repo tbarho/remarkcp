@@ -167,4 +167,64 @@ describe.skipIf(!hasDatabase)("createPostgresStore with real Postgres", () => {
     hits = await store.searchText("unhide", 100);
     expect(hits.some((h) => h.assetId === assetId)).toBe(true);
   });
+
+  it("unhides when same unchanged bytes arrive", async () => {
+    const store = createPostgresStore();
+    if (!store) throw new Error("DATABASE_URL not set");
+
+    const buf = writeRm({ paragraphs: [{ text: "Unchanged content test" }] });
+    const assetId = `test-${Date.now()}-${Math.random()}`;
+    const result = await ingestPage(buf, assetId, "nb-test", store);
+    await persistVersion(result, store);
+
+    await store.hideAsset(assetId);
+    let hits = await store.searchText("unchanged", 100);
+    expect(hits.some((h) => h.assetId === assetId)).toBe(false);
+
+    try {
+      await ingestPage(buf, assetId, "nb-test", store);
+    } catch {
+      // already_indexed is expected
+    }
+
+    hits = await store.searchText("unchanged", 100);
+    expect(hits.some((h) => h.assetId === assetId)).toBe(true);
+  });
+
+  it("deletes layers when clean version becomes restricted", async () => {
+    const store = createPostgresStore();
+    if (!store) throw new Error("DATABASE_URL not set");
+
+    const buf = writeRm({ paragraphs: [{ text: "Clean then restricted" }] });
+    const assetId = `test-${Date.now()}-${Math.random()}`;
+    const result = await ingestPage(buf, assetId, "nb-test", store);
+    await persistVersion(result, store);
+
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const postgres = (require("postgres") as { default: typeof import("postgres").default }).default;
+    const checkSql = postgres(process.env.DATABASE_URL!);
+    
+    let hits = await store.searchText("restricted", 100);
+    expect(hits.some((h) => h.assetId === assetId)).toBe(true);
+
+    const withOcr = await addOcrLayers(result, async () => ({
+      ocr: "api_key=sk-secret123456789012345678901234567890",
+    }));
+    await persistVersion(withOcr, store);
+
+    const layers = await checkSql`
+      SELECT COUNT(*) as count FROM page_text_layers
+      WHERE version_id = (SELECT id FROM page_versions WHERE asset_id = ${assetId} LIMIT 1)
+    `;
+    expect(Number(layers[0]?.count ?? 0)).toBe(0);
+
+    const versions = await checkSql`
+      SELECT restricted, blob_key FROM page_versions WHERE asset_id = ${assetId} LIMIT 1
+    `;
+    expect(versions[0]?.restricted).toBe(true);
+    expect(versions[0]?.blob_key).toBeNull();
+
+    hits = await store.searchText("restricted", 100);
+    expect(hits.some((h) => h.assetId === assetId)).toBe(false);
+  });
 });

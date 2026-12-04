@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { parseRm, strokesToSvg } from "../rm";
 import { svgToPng } from "../rm/png";
+import postgres from "postgres";
 
 export class PageIndexError extends Error {
   constructor(
@@ -50,6 +51,7 @@ export type PageStore = {
       provenance: string;
     }>
   >;
+  deleteBlob?(key: string): Promise<void>;
 };
 
 const CRED_PATTERNS = [
@@ -74,11 +76,12 @@ export async function ingestPage(
   store: PageStore,
 ): Promise<IngestResult> {
   const sha256 = hashRmBytes(rmBytes);
+
+  await store.putAsset(assetId, notebookId);
+
   if (await store.hasVersion(assetId, sha256)) {
     throw new PageIndexError("already_indexed");
   }
-
-  await store.putAsset(assetId, notebookId);
 
   const parsed = parseRm(rmBytes);
   const nativeText = parsed.text;
@@ -112,7 +115,8 @@ export async function addOcrLayers(
   try {
     const { ocr, summary } = await ocrFn(result.version.pngBytes);
 
-    if (hasCredentials(ocr)) {
+    const allText = [ocr, summary].filter(Boolean).join(" ");
+    if (hasCredentials(allText)) {
       return {
         ...result,
         version: { ...result.version, pngBytes: null, nativeText: "", restricted: true },
@@ -152,19 +156,32 @@ export async function persistVersion(
   }
 }
 
+let sqlInstance: ReturnType<typeof postgres> | null = null;
+
 export function createPostgresStore(): PageStore | null {
   if (!process.env.DATABASE_URL) return null;
 
-  // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const postgres = (require("postgres") as { default: typeof import("postgres").default }).default;
-  const sql = postgres(process.env.DATABASE_URL);
+  if (!sqlInstance) {
+    const isLocalhost = process.env.DATABASE_URL.includes("localhost") || 
+                        process.env.DATABASE_URL.includes("127.0.0.1") ||
+                        process.env.DATABASE_URL.includes("::1");
 
-  const { put } = process.env.BLOB_STORE_ID
+    sqlInstance = postgres(process.env.DATABASE_URL, {
+      max: 3,
+      prepare: false,
+      ssl: isLocalhost ? false : "require",
+    });
+  }
+
+  const sql = sqlInstance;
+
+  const blob = process.env.BLOB_STORE_ID
     ? // eslint-disable-next-line @typescript-eslint/no-require-imports
       (require("@vercel/blob") as {
-        put: (key: string, data: Uint8Array, options: { access: string }) => Promise<{ url: string }>;
+        put: (key: string, data: Uint8Array, options: { access: string; addRandomSuffix?: boolean }) => Promise<{ url: string }>;
+        del: (key: string) => Promise<void>;
       })
-    : { put: null };
+    : null;
 
   return {
     async hasVersion(assetId: string, sha256: string): Promise<boolean> {
@@ -190,41 +207,73 @@ export function createPostgresStore(): PageStore | null {
       pngBytes: Uint8Array | null,
       restricted: boolean,
     ): Promise<string> {
-      let blobKey: string | null = null;
-      if (pngBytes && !restricted && put) {
-        const key = `pages/${assetId}/${sha256}.png`;
-        await put(key, pngBytes, { access: "private" });
-        blobKey = key;
-      }
+      return await sql.begin(async (tx) => {
+        const existing = await tx`
+          SELECT id, restricted, blob_key FROM page_versions
+          WHERE asset_id = ${assetId} AND sha256 = ${sha256}
+          LIMIT 1
+        `;
 
-      const result = await sql`
-        INSERT INTO page_versions (id, asset_id, sha256, blob_key, restricted)
-        VALUES (${randomUUID()}, ${assetId}, ${sha256}, ${blobKey}, ${restricted})
-        ON CONFLICT (asset_id, sha256) DO UPDATE SET restricted = ${restricted}
-        RETURNING id
-      `;
-      return String(result[0]?.id ?? "");
+        if (existing.length > 0) {
+          const versionId = String(existing[0].id);
+          const wasRestricted = Boolean(existing[0].restricted);
+
+          if (restricted && !wasRestricted) {
+            await tx`DELETE FROM page_chunks WHERE version_id = ${versionId}`;
+            await tx`DELETE FROM page_text_layers WHERE version_id = ${versionId}`;
+
+            const oldBlobKey = existing[0].blob_key;
+            if (oldBlobKey && blob) {
+              try {
+                await blob.del(String(oldBlobKey));
+              } catch {
+                // blob delete failure is not fatal
+              }
+            }
+
+            await tx`UPDATE page_versions SET restricted = true, blob_key = NULL WHERE id = ${versionId}`;
+          }
+
+          return versionId;
+        }
+
+        let blobKey: string | null = null;
+        if (pngBytes && !restricted && blob) {
+          const key = `pages/${assetId}/${sha256}.png`;
+          await blob.put(key, pngBytes, { access: "private", addRandomSuffix: false });
+          blobKey = key;
+        }
+
+        const result = await tx`
+          INSERT INTO page_versions (id, asset_id, sha256, blob_key, restricted)
+          VALUES (${randomUUID()}, ${assetId}, ${sha256}, ${blobKey}, ${restricted})
+          RETURNING id
+        `;
+        return String(result[0]?.id ?? "");
+      });
     },
 
     async putLayers(versionId: string, layers: TextLayer[]): Promise<void> {
-      const existing = await sql`
-        SELECT 1 FROM page_text_layers WHERE version_id = ${versionId} LIMIT 1
-      `;
-      if (existing.length > 0) return;
-
-      for (const layer of layers) {
-        const layerId = randomUUID();
-        await sql`
-          INSERT INTO page_text_layers (id, version_id, provenance, text)
-          VALUES (${layerId}, ${versionId}, ${layer.provenance}, ${layer.text})
+      await sql.begin(async (tx) => {
+        const existing = await tx`
+          SELECT 1 FROM page_text_layers WHERE version_id = ${versionId} LIMIT 1
         `;
+        if (existing.length > 0) return;
 
-        const chunkId = randomUUID();
-        await sql`
-          INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector)
-          VALUES (${chunkId}, ${versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}))
-        `;
-      }
+        for (const layer of layers) {
+          const layerId = randomUUID();
+          await tx`
+            INSERT INTO page_text_layers (id, version_id, provenance, text)
+            VALUES (${layerId}, ${versionId}, ${layer.provenance}, ${layer.text})
+          `;
+
+          const chunkId = randomUUID();
+          await tx`
+            INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector)
+            VALUES (${chunkId}, ${versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}))
+          `;
+        }
+      });
     },
 
     async hideAsset(assetId: string): Promise<void> {
@@ -243,19 +292,28 @@ export function createPostgresStore(): PageStore | null {
       }>
     > {
       const result = await sql`
-        SELECT DISTINCT ON (a.id)
+        WITH latest_versions AS (
+          SELECT DISTINCT ON (v.asset_id)
+            v.id,
+            v.asset_id,
+            v.restricted
+          FROM page_versions v
+          ORDER BY v.asset_id, v.created_at DESC
+        )
+        SELECT
           a.id as asset_id,
           a.notebook_id,
           l.text,
-          l.provenance
+          l.provenance,
+          ts_rank(c.tsvector, plainto_tsquery('english', ${query})) as rank
         FROM page_chunks c
         JOIN page_text_layers l ON l.id = c.layer_id
-        JOIN page_versions v ON v.id = c.version_id
+        JOIN latest_versions v ON v.id = c.version_id
         JOIN page_assets a ON a.id = v.asset_id
         WHERE c.tsvector @@ plainto_tsquery('english', ${query})
           AND NOT a.hidden
           AND NOT v.restricted
-        ORDER BY a.id, v.created_at DESC
+        ORDER BY rank DESC
         LIMIT ${limit}
       `;
       return result.map((row: Record<string, unknown>) => ({
@@ -264,6 +322,12 @@ export function createPostgresStore(): PageStore | null {
         text: String(row.text),
         provenance: String(row.provenance),
       }));
+    },
+
+    async deleteBlob(key: string): Promise<void> {
+      if (blob) {
+        await blob.del(key);
+      }
     },
   };
 }
