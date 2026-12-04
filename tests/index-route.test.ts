@@ -21,6 +21,15 @@ vi.mock("@/lib/remarkable", async () => {
   };
 });
 
+// Mock page-index store
+vi.mock("@/lib/page-index", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/page-index")>("@/lib/page-index");
+  return {
+    ...actual,
+    createPostgresStore: vi.fn(),
+  };
+});
+
 // Mock OCR and embed
 vi.mock("@/lib/page-index/models", () => ({
   ocrPage: vi.fn(),
