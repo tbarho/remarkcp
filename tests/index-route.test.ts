@@ -45,9 +45,9 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
   });
 
   beforeEach(async () => {
-    // Clear test data
-    await sql`DELETE FROM page_chunks WHERE version_id LIKE 'test-%'`;
-    await sql`DELETE FROM page_text_layers WHERE version_id LIKE 'test-%'`;
+    // Clear test data - must delete in correct order due to foreign key constraints
+    await sql`DELETE FROM page_chunks WHERE version_id IN (SELECT id FROM page_versions WHERE asset_id LIKE 'test-%')`;
+    await sql`DELETE FROM page_text_layers WHERE version_id IN (SELECT id FROM page_versions WHERE asset_id LIKE 'test-%')`;
     await sql`DELETE FROM page_versions WHERE asset_id LIKE 'test-%'`;
     await sql`DELETE FROM page_assets WHERE id LIKE 'test-%'`;
 
@@ -64,8 +64,9 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
   });
 
   afterEach(async () => {
-    await sql`DELETE FROM page_chunks WHERE version_id LIKE 'test-%'`;
-    await sql`DELETE FROM page_text_layers WHERE version_id LIKE 'test-%'`;
+    // Delete in correct order due to foreign key constraints
+    await sql`DELETE FROM page_chunks WHERE version_id IN (SELECT id FROM page_versions WHERE asset_id LIKE 'test-%')`;
+    await sql`DELETE FROM page_text_layers WHERE version_id IN (SELECT id FROM page_versions WHERE asset_id LIKE 'test-%')`;
     await sql`DELETE FROM page_versions WHERE asset_id LIKE 'test-%'`;
     await sql`DELETE FROM page_assets WHERE id LIKE 'test-%'`;
   });
