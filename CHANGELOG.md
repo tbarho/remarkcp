@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Deploy to Vercel button in README for self-service deployment.
+
 ### Fixed
 
 - `read_document` and `render_page` find notebook ink at `<documentUuid>/<pageUuid>.rm`, not only a bare `<pageUuid>.rm`.
