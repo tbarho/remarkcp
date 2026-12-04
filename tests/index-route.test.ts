@@ -21,21 +21,13 @@ vi.mock("@/lib/remarkable", async () => {
   };
 });
 
-// Mock rm utilities
-vi.mock("@/lib/rm", async () => {
-  const actual = await vi.importActual<typeof import("@/lib/rm")>("@/lib/rm");
-  return {
-    ...actual,
-    hashRmBytes: vi.fn(),
-  };
-});
-
-// Mock page-index store
+// Mock page-index functions
 vi.mock("@/lib/page-index", async () => {
   const actual = await vi.importActual<typeof import("@/lib/page-index")>("@/lib/page-index");
   return {
     ...actual,
     createPostgresStore: vi.fn(),
+    hashRmBytes: vi.fn(),
   };
 });
 
