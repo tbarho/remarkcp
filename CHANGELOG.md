@@ -11,6 +11,7 @@
 
 ### Added
 
+- Deploy to Vercel button in README for self-service deployment.
 - `render_page` tool: PNG of one notebook page of ink, or PDF/EPUB annotation strokes on white.
 - `read_document` tool and a built-in `.rm` v6 parser for typed text and highlights. PDF text via unpdf; EPUB text extraction is unsupported.
 - `list_documents` and `search_documents` tools for folder listing and name search.

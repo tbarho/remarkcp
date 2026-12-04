@@ -2,7 +2,18 @@
 
 Hostable, authenticated MCP server for reMarkable tablets. Read only. Deploy it on Vercel and point an MCP client (Claude, Cursor, Grok) at `/mcp`.
 
-## Setup
+[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Ftbarho%2Fremarkcp&env=REMARKCP_AUTH_SECRET)
+
+## Vercel Deployment
+
+1. Click the Deploy button above. Vercel clones the repository to your GitHub account and creates a new project.
+2. Set `REMARKCP_AUTH_SECRET` to a long random string on the Vercel project (Settings > Environment Variables). If the button asked for it, confirm it is set on the project.
+3. Redeploy the project so the secret takes effect. Until the secret is set, `/mcp` returns 503. With the secret and no device token, `status` reports `unconfigured`.
+4. Clone your new GitHub repo locally, run `pnpm install`, then get a one-time code from https://my.remarkable.com/device/browser/connect and run `pnpm register <code>`. Copy the printed device token.
+5. Add the device token to your Vercel project as the `REMARKABLE_TOKEN` environment variable and redeploy.
+6. Add the deployment URL to your MCP client config as `https://<your-project>.vercel.app/mcp` with `Authorization: Bearer <REMARKCP_AUTH_SECRET>`.
+
+## Local Setup
 
 1. Copy `.env.example` to `.env.local`.
 2. Set `REMARKCP_AUTH_SECRET` to a long random string. Clients send it as `Authorization: Bearer <secret>`.
