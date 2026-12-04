@@ -153,7 +153,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
       },
     ]);
 
-    vi.mocked(getFile).mockImplementation(async (entry: any) => {
+    vi.mocked(getFile).mockImplementation(async (entry) => {
       if (entry.id === "test-doc1.content") {
         return new TextEncoder().encode(JSON.stringify({
           cPages: {
@@ -167,8 +167,8 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
       return rmBytes;
     });
 
-    vi.mocked(findRmFile).mockImplementation((files: any[], pageId: string) => {
-      return files.find((f: any) => f.id === `${pageId}.rm`) || null;
+    vi.mocked(findRmFile).mockImplementation((files, pageId: string) => {
+      return files.find((f) => f.id === `${pageId}.rm`);
     });
 
     vi.mocked(hashRmBytes).mockReturnValue("page1hash");
@@ -207,7 +207,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
       },
     ]);
 
-    vi.mocked(getFile).mockImplementation(async (entry: any) => {
+    vi.mocked(getFile).mockImplementation(async (entry) => {
       if (entry.id === "test-doc2.content") {
         return new TextEncoder().encode(JSON.stringify({ pages: ["page1"] }));
       }
@@ -222,7 +222,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
     
     // Reset getFile mock to track second call
     vi.mocked(getFile).mockClear();
-    vi.mocked(getFile).mockImplementation(async (entry: any) => {
+    vi.mocked(getFile).mockImplementation(async (entry) => {
       if (entry.id === "test-doc2.content") {
         return new TextEncoder().encode(JSON.stringify({ pages: ["page1"] }));
       }
@@ -238,7 +238,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
     expect(body2.processed).toBe(0);
     
     // Verify .rm file was not requested
-    const rmCalls = vi.mocked(getFile).mock.calls.filter((call: any) => call[0].id.endsWith(".rm"));
+    const rmCalls = vi.mocked(getFile).mock.calls.filter((call) => call[0].id.endsWith(".rm"));
     expect(rmCalls.length).toBe(0);
   });
 
@@ -265,7 +265,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
       },
     ]);
 
-    vi.mocked(getFile).mockImplementation(async (entry: any) => {
+    vi.mocked(getFile).mockImplementation(async (entry) => {
       if (entry.id === "test-doc3.content") {
         return new TextEncoder().encode(JSON.stringify({ pages: ["page1"] }));
       }
@@ -295,7 +295,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
 
     const layers = await sql`SELECT provenance FROM page_text_layers WHERE version_id = ${versionId[0].id}`;
     expect(layers).toHaveLength(2);
-    expect(layers.map((l: any) => l.provenance).sort()).toEqual(["native", "ocr"]);
+    expect(layers.map((l) => l.provenance).sort()).toEqual(["native", "ocr"]);
 
     const chunks = await sql`SELECT layer_id FROM page_chunks WHERE version_id = ${versionId[0].id}`;
     expect(chunks).toHaveLength(2); // No duplicates
@@ -324,7 +324,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
       },
     ]);
 
-    vi.mocked(getFile).mockImplementation(async (entry: any) => {
+    vi.mocked(getFile).mockImplementation(async (entry) => {
       if (entry.id === "test-doc4.content") {
         return new TextEncoder().encode(JSON.stringify({ pages: ["page1"] }));
       }
@@ -385,7 +385,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
       },
     ]);
 
-    vi.mocked(getFile).mockImplementation(async (entry: any) => {
+    vi.mocked(getFile).mockImplementation(async (entry) => {
       if (entry.id === "test-doc5.content") {
         return new TextEncoder().encode(JSON.stringify({ pages: ["page1"] }));
       }
@@ -436,7 +436,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
       },
     ]);
 
-    vi.mocked(getFile).mockImplementation(async (entry: any) => {
+    vi.mocked(getFile).mockImplementation(async (entry) => {
       if (entry.id === "test-doc6a.content") {
         return new TextEncoder().encode(JSON.stringify({ pages: [] }));
       }
@@ -479,7 +479,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
       },
     ]);
 
-    vi.mocked(getFile).mockImplementation(async (entry: any) => {
+    vi.mocked(getFile).mockImplementation(async (entry) => {
       if (entry.id === "test-doc7.content") {
         return new TextEncoder().encode(JSON.stringify({ pages: ["page1"] }));
       }
@@ -582,7 +582,6 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
     );
 
     // Override maxDuration to trigger deadline quickly
-    const originalMaxDuration = (await import("@/app/api/index/route")).maxDuration;
     vi.doMock("@/app/api/index/route", async () => {
       const actual = await vi.importActual<typeof import("@/app/api/index/route")>("@/app/api/index/route");
       return { ...actual, maxDuration: 1 }; // 1 second
@@ -645,7 +644,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
       },
     ]);
 
-    vi.mocked(getFile).mockImplementation(async (entry: any) => {
+    vi.mocked(getFile).mockImplementation(async (entry) => {
       if (entry.id === "test-doc11.content") {
         return new TextEncoder().encode(JSON.stringify({ pages: ["page1"] }));
       }
@@ -664,7 +663,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
 
     // Second POST: should not download again
     vi.mocked(getFile).mockClear();
-    vi.mocked(getFile).mockImplementation(async (entry: any) => {
+    vi.mocked(getFile).mockImplementation(async (entry) => {
       if (entry.id === "test-doc11.content") {
         return new TextEncoder().encode(JSON.stringify({ pages: ["page1"] }));
       }
@@ -676,7 +675,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
     const body2 = await response2.json();
     expect(body2.skipped).toBe(1);
 
-    const rmCalls = vi.mocked(getFile).mock.calls.filter((call: any) => call[0].id.endsWith(".rm"));
+    const rmCalls = vi.mocked(getFile).mock.calls.filter((call) => call[0].id.endsWith(".rm"));
     expect(rmCalls).toHaveLength(0);
   });
 
@@ -717,23 +716,22 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
       },
     ]);
 
-    vi.mocked(getFile).mockImplementation(async (entry: any) => {
+    vi.mocked(getFile).mockImplementation(async (entry) => {
       if (entry.id.endsWith(".content")) {
         return new TextEncoder().encode(JSON.stringify({ pages: ["page1"] }));
       }
       return rmBytes;
     });
 
-    vi.mocked(findRmFile).mockImplementation((files: any[], pageId: string) => {
-      const file = files.find((f: any) => f.id === `${pageId}.rm`);
-      return file || null;
+    vi.mocked(findRmFile).mockImplementation((files, pageId: string) => {
+      return files.find((f) => f.id === `${pageId}.rm`);
     });
 
-    vi.mocked(hashRmBytes).mockImplementation((bytes: Uint8Array) => {
+    vi.mocked(hashRmBytes).mockImplementation((bytes) => {
       return bytes === rmBytes ? "p1" : "p2";
     });
 
-    vi.mocked(ocrPage).mockImplementation(async (pngBytes: Uint8Array) => {
+    vi.mocked(ocrPage).mockImplementation(async (pngBytes) => {
       // Different OCR for different pages
       return { ocr: pngBytes.length > 100 ? "findable word" : "password: secret" };
     });
@@ -769,7 +767,7 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
           ORDER BY rank DESC
           LIMIT ${limit}
         `;
-        return results.map((r: any) => ({
+        return results.map((r) => ({
           assetId: r.assetId,
           notebookId: r.notebookId,
           text: r.text,
@@ -780,6 +778,6 @@ describe.skipIf(!hasDatabase)("POST /api/index integration", () => {
     const hits = await realStore.searchText("findable", 10);
     expect(hits.length).toBeGreaterThan(0);
     expect(hits[0].assetId).toBe("test-doc12a/page1");
-    expect(hits.every((h: any) => !h.assetId.includes("test-doc12b"))).toBe(true);
+    expect(hits.every((h) => !h.assetId.includes("test-doc12b"))).toBe(true);
   });
 });
