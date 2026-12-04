@@ -17,9 +17,9 @@
     "@modelcontextprotocol/server": "^2.0.0",
     "@resvg/resvg-wasm": "^2.6.2",
     "@vercel/blob": "^2.9.0",
-    "@vercel/postgres": "^0.10.0",
     "mcp-handler": "^2.0.0",
     "next": "16.5.0",
+    "postgres": "^4.2.0",
     "unpdf": "^2.2.3",
     "zod": "^4.2.0"
   },

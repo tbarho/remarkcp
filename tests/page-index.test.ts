@@ -38,6 +38,7 @@ function createFakeStore(): PageStore & {
       const existing = assets.get(assetId);
       if (existing) {
         existing.notebookId = notebookId;
+        existing.hidden = false;
       } else {
         assets.set(assetId, { hidden: false, notebookId });
       }
@@ -68,6 +69,7 @@ function createFakeStore(): PageStore & {
     },
 
     async putLayers(versionId: string, newLayers: TextLayer[]): Promise<void> {
+      if (layers.has(versionId)) return;
       layers.set(versionId, newLayers);
     },
 
@@ -387,9 +389,15 @@ describe("persistVersion", () => {
 
     await persistVersion(result, store);
     expect(store.versions.size).toBe(1);
+    expect(store.layers.size).toBe(1);
+    const firstLayers = store.layers.get(Array.from(store.layers.keys())[0]);
+    expect(firstLayers).toHaveLength(1);
 
     await persistVersion(result, store);
     expect(store.versions.size).toBe(1);
+    expect(store.layers.size).toBe(1);
+    const secondLayers = store.layers.get(Array.from(store.layers.keys())[0]);
+    expect(secondLayers).toHaveLength(1);
   });
 
   it("handles OCR-restricted then persist path", async () => {
@@ -422,6 +430,20 @@ describe("hideAsset", () => {
     expect(store.assets.get("asset-1")?.hidden).toBe(true);
     expect(store.assets.has("asset-1")).toBe(true);
     expect(store.versions.size).toBe(1);
+  });
+
+  it("unhides page when ingested again after being hidden", async () => {
+    const store = createFakeStore();
+    const buf1 = writeRm({ paragraphs: [{ text: "V1" }] });
+    const result1 = await ingestPage(buf1, "asset-1", "nb-1", store);
+    await persistVersion(result1, store);
+
+    await store.hideAsset("asset-1");
+    expect(store.assets.get("asset-1")?.hidden).toBe(true);
+
+    const buf2 = writeRm({ paragraphs: [{ text: "V2" }] });
+    await ingestPage(buf2, "asset-1", "nb-1", store);
+    expect(store.assets.get("asset-1")?.hidden).toBe(false);
   });
 });
 

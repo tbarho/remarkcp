@@ -8,9 +8,9 @@ import {
 } from "@/lib/page-index";
 import { writeRm } from "./rm-write";
 
-const hasVercelPostgres = process.env.POSTGRES_URL?.includes("neon.tech") ?? false;
+const hasDatabase = Boolean(process.env.DATABASE_URL);
 
-describe.skipIf(!hasVercelPostgres)("createPostgresStore with real Postgres", () => {
+describe.skipIf(!hasDatabase)("createPostgresStore with real Postgres", () => {
   it("creates store when DATABASE_URL is set", () => {
     const store = createPostgresStore();
     expect(store).not.toBeNull();
@@ -30,16 +30,33 @@ describe.skipIf(!hasVercelPostgres)("createPostgresStore with real Postgres", ()
     expect(hasIt).toBe(true);
   });
 
-  it("does not throw on duplicate insert", async () => {
+  it("does not throw on duplicate insert and does not duplicate layers", async () => {
     const store = createPostgresStore();
     if (!store) throw new Error("DATABASE_URL not set");
 
-    const buf = writeRm({ paragraphs: [{ text: "Duplicate test" }] });
+    const buf = writeRm({ paragraphs: [{ text: "Duplicate test content" }] });
     const assetId = `test-${Date.now()}-${Math.random()}`;
     const result = await ingestPage(buf, assetId, "nb-test", store);
 
     await persistVersion(result, store);
+
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const postgres = (require("postgres") as { default: typeof import("postgres").default }).default;
+    const checkSql = postgres(process.env.DATABASE_URL!);
+    const before = await checkSql`
+      SELECT COUNT(*) as count FROM page_text_layers
+      WHERE version_id = (SELECT id FROM page_versions WHERE asset_id = ${assetId} LIMIT 1)
+    `;
+    const countBefore = Number(before[0]?.count ?? 0);
+
     await persistVersion(result, store);
+
+    const after = await checkSql`
+      SELECT COUNT(*) as count FROM page_text_layers
+      WHERE version_id = (SELECT id FROM page_versions WHERE asset_id = ${assetId} LIMIT 1)
+    `;
+    const countAfter = Number(after[0]?.count ?? 0);
+    expect(countAfter).toBe(countBefore);
 
     const hasIt = await store.hasVersion(assetId, result.version.sha256);
     expect(hasIt).toBe(true);
@@ -129,5 +146,25 @@ describe.skipIf(!hasVercelPostgres)("createPostgresStore with real Postgres", ()
     const hits = await store.searchText("secretkey", 100);
     const match = hits.find((h) => h.assetId === assetId);
     expect(match).toBeUndefined();
+  });
+
+  it("unhides page when ingested after being hidden", async () => {
+    const store = createPostgresStore();
+    if (!store) throw new Error("DATABASE_URL not set");
+
+    const buf1 = writeRm({ paragraphs: [{ text: "First version unhide test" }] });
+    const assetId = `test-${Date.now()}-${Math.random()}`;
+    const result1 = await ingestPage(buf1, assetId, "nb-test", store);
+    await persistVersion(result1, store);
+
+    await store.hideAsset(assetId);
+    let hits = await store.searchText("unhide", 100);
+    expect(hits.some((h) => h.assetId === assetId)).toBe(false);
+
+    const buf2 = writeRm({ paragraphs: [{ text: "Second version unhide test" }] });
+    await ingestPage(buf2, assetId, "nb-test", store);
+
+    hits = await store.searchText("unhide", 100);
+    expect(hits.some((h) => h.assetId === assetId)).toBe(true);
   });
 });

@@ -156,9 +156,8 @@ export function createPostgresStore(): PageStore | null {
   if (!process.env.DATABASE_URL) return null;
 
   // eslint-disable-next-line @typescript-eslint/no-require-imports
-  const { sql } = require("@vercel/postgres") as {
-    sql: (strings: TemplateStringsArray, ...values: unknown[]) => Promise<{ rows: unknown[] }>;
-  };
+  const postgres = (require("postgres") as { default: typeof import("postgres").default }).default;
+  const sql = postgres(process.env.DATABASE_URL);
 
   const { put } = process.env.BLOB_STORE_ID
     ? // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -174,14 +173,14 @@ export function createPostgresStore(): PageStore | null {
         WHERE asset_id = ${assetId} AND sha256 = ${sha256}
         LIMIT 1
       `;
-      return result.rows.length > 0;
+      return result.length > 0;
     },
 
     async putAsset(assetId: string, notebookId: string): Promise<void> {
       await sql`
         INSERT INTO page_assets (id, source, notebook_id, hidden)
         VALUES (${assetId}, 'remarkable', ${notebookId}, false)
-        ON CONFLICT (id) DO UPDATE SET notebook_id = ${notebookId}
+        ON CONFLICT (id) DO UPDATE SET notebook_id = ${notebookId}, hidden = false
       `;
     },
 
@@ -204,10 +203,15 @@ export function createPostgresStore(): PageStore | null {
         ON CONFLICT (asset_id, sha256) DO UPDATE SET restricted = ${restricted}
         RETURNING id
       `;
-      return String(result.rows[0] && typeof result.rows[0] === "object" && "id" in result.rows[0] ? result.rows[0].id : "");
+      return String(result[0]?.id ?? "");
     },
 
     async putLayers(versionId: string, layers: TextLayer[]): Promise<void> {
+      const existing = await sql`
+        SELECT 1 FROM page_text_layers WHERE version_id = ${versionId} LIMIT 1
+      `;
+      if (existing.length > 0) return;
+
       for (const layer of layers) {
         const layerId = randomUUID();
         await sql`
@@ -254,15 +258,12 @@ export function createPostgresStore(): PageStore | null {
         ORDER BY a.id, v.created_at DESC
         LIMIT ${limit}
       `;
-      return result.rows.map((row) => {
-        const r = row as Record<string, unknown>;
-        return {
-          assetId: String(r.asset_id),
-          notebookId: String(r.notebook_id),
-          text: String(r.text),
-          provenance: String(r.provenance),
-        };
-      });
+      return result.map((row: Record<string, unknown>) => ({
+        assetId: String(row.asset_id),
+        notebookId: String(row.notebook_id),
+        text: String(row.text),
+        provenance: String(row.provenance),
+      }));
     },
   };
 }
