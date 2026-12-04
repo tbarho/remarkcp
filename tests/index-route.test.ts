@@ -1,5 +1,4 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import type { PageStore } from "@/lib/page-index";
 
 describe("POST /api/index authorization", () => {
   beforeEach(() => {
@@ -65,7 +64,9 @@ describe("credential screening", () => {
 });
 
 describe("route behavior with mocked dependencies", () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
   const fs = require("fs");
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
   const path = require("path");
   const routePath = path.join(__dirname, "../app/api/index/route.ts");
   const routeCode = fs.existsSync(routePath) ? fs.readFileSync(routePath, "utf-8") : "";

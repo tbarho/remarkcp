@@ -7,14 +7,12 @@ import {
   hashRmBytes,
   addOcrLayers,
 } from "@/lib/page-index";
-import { preparePage, type PreparedPage } from "@/lib/page-index/prepare";
+import { preparePage } from "@/lib/page-index/prepare";
 import { ocrPage, embedText } from "@/lib/page-index/models";
 import {
   listDocuments,
   pageIdsFromContent,
   isTrashed,
-  type Document,
-  type FileEntry,
 } from "@/lib/remarkable";
 
 export const maxDuration = 300;
@@ -390,7 +388,7 @@ async function runIndexPass(
         let result: IngestResult = ingestResult;
         try {
           result = await addOcrLayers(result, (pngBytes) => ocrPage(pngBytes, signal));
-        } catch (err) {
+        } catch {
           // OCR failure counts as failed
           stats.failed++;
           continue;
@@ -495,7 +493,7 @@ async function runIndexPass(
         let result: IngestResult = ingestResult;
         try {
           result = await addOcrLayers(result, (pngBytes) => ocrPage(pngBytes, signal));
-        } catch (err) {
+        } catch {
           stats.failed++;
           continue;
         }
