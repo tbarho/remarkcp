@@ -136,7 +136,7 @@ export async function addOcrLayers(
 
     return { ...result, layers, needsModel: false };
   } catch {
-    return result;
+    return { ...result, version: { ...result.version, pngBytes: null } };
   }
 }
 
@@ -144,10 +144,11 @@ export async function persistVersion(
   result: IngestResult,
   store: PageStore,
 ): Promise<void> {
+  const pngBytes = result.needsModel ? null : result.version.pngBytes;
   const versionId = await store.putVersion(
     result.version.assetId,
     result.version.sha256,
-    result.version.pngBytes,
+    pngBytes,
     result.version.restricted,
   );
 
@@ -162,14 +163,13 @@ export function createPostgresStore(): PageStore | null {
   if (!process.env.DATABASE_URL) return null;
 
   if (!sqlInstance) {
-    const isLocalhost = process.env.DATABASE_URL.includes("localhost") || 
-                        process.env.DATABASE_URL.includes("127.0.0.1") ||
-                        process.env.DATABASE_URL.includes("::1");
+    const hostname = new URL(process.env.DATABASE_URL).hostname;
+    const isLocalhost = hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
 
     sqlInstance = postgres(process.env.DATABASE_URL, {
       max: 3,
       prepare: false,
-      ssl: isLocalhost ? false : "require",
+      ssl: isLocalhost ? false : "verify-full",
     });
   }
 
@@ -178,7 +178,7 @@ export function createPostgresStore(): PageStore | null {
   const blob = process.env.BLOB_STORE_ID
     ? // eslint-disable-next-line @typescript-eslint/no-require-imports
       (require("@vercel/blob") as {
-        put: (key: string, data: Uint8Array, options: { access: string; addRandomSuffix?: boolean }) => Promise<{ url: string }>;
+        put: (key: string, data: Uint8Array, options: { access: string; addRandomSuffix?: boolean; allowOverwrite?: boolean }) => Promise<{ url: string }>;
         del: (key: string) => Promise<void>;
       })
     : null;
@@ -240,7 +240,7 @@ export function createPostgresStore(): PageStore | null {
         let blobKey: string | null = null;
         if (pngBytes && !restricted && blob) {
           const key = `pages/${assetId}/${sha256}.png`;
-          await blob.put(key, pngBytes, { access: "private", addRandomSuffix: false });
+          await blob.put(key, pngBytes, { access: "private", addRandomSuffix: false, allowOverwrite: true });
           blobKey = key;
         }
 
@@ -256,11 +256,13 @@ export function createPostgresStore(): PageStore | null {
     async putLayers(versionId: string, layers: TextLayer[]): Promise<void> {
       await sql.begin(async (tx) => {
         const existing = await tx`
-          SELECT 1 FROM page_text_layers WHERE version_id = ${versionId} LIMIT 1
+          SELECT provenance FROM page_text_layers WHERE version_id = ${versionId}
         `;
-        if (existing.length > 0) return;
+        const existingProvenances = new Set(existing.map((r: Record<string, unknown>) => String(r.provenance)));
 
         for (const layer of layers) {
+          if (existingProvenances.has(layer.provenance)) continue;
+
           const layerId = randomUUID();
           await tx`
             INSERT INTO page_text_layers (id, version_id, provenance, text)

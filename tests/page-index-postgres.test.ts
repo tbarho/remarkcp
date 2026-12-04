@@ -227,4 +227,38 @@ describe.skipIf(!hasDatabase)("createPostgresStore with real Postgres", () => {
     hits = await store.searchText("restricted", 100);
     expect(hits.some((h) => h.assetId === assetId)).toBe(false);
   });
+
+  it("adds OCR layers after native persist and makes them searchable", async () => {
+    const store = createPostgresStore();
+    if (!store) throw new Error("DATABASE_URL not set");
+
+    const buf = writeRm({ paragraphs: [{ text: "Native text" }] });
+    const assetId = `test-${Date.now()}-${Math.random()}`;
+    const result = await ingestPage(buf, assetId, "nb-test", store);
+    await persistVersion(result, store);
+
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const postgres = (require("postgres") as { default: typeof import("postgres").default }).default;
+    const checkSql = postgres(process.env.DATABASE_URL!);
+
+    const beforeLayers = await checkSql`
+      SELECT COUNT(*) as count FROM page_text_layers
+      WHERE version_id = (SELECT id FROM page_versions WHERE asset_id = ${assetId} LIMIT 1)
+    `;
+    expect(Number(beforeLayers[0]?.count ?? 0)).toBe(1);
+
+    const withOcr = await addOcrLayers(result, async () => ({
+      ocr: "Handwritten recognition text",
+    }));
+    await persistVersion(withOcr, store);
+
+    const afterLayers = await checkSql`
+      SELECT COUNT(*) as count FROM page_text_layers
+      WHERE version_id = (SELECT id FROM page_versions WHERE asset_id = ${assetId} LIMIT 1)
+    `;
+    expect(Number(afterLayers[0]?.count ?? 0)).toBe(2);
+
+    const hits = await store.searchText("handwritten", 100);
+    expect(hits.some((h) => h.assetId === assetId && h.provenance === "ocr")).toBe(true);
+  });
 });

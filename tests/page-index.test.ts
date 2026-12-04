@@ -72,8 +72,10 @@ function createFakeStore(): PageStore & {
     },
 
     async putLayers(versionId: string, newLayers: TextLayer[]): Promise<void> {
-      if (layers.has(versionId)) return;
-      layers.set(versionId, newLayers);
+      const existing = layers.get(versionId) || [];
+      const existingProvenances = new Set(existing.map((l) => l.provenance));
+      const toAdd = newLayers.filter((l) => !existingProvenances.has(l.provenance));
+      layers.set(versionId, [...existing, ...toAdd]);
     },
 
     async hideAsset(assetId: string): Promise<void> {
@@ -361,14 +363,18 @@ describe("addOcrLayers", () => {
     expect(withOcr.layers).toEqual([]);
   });
 
-  it("handles OCR failure gracefully", async () => {
+  it("handles OCR failure gracefully and clears PNG", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Test" }] });
     const result = await ingestPage(buf, "asset-1", "nb-1", store);
+    expect(result.version.pngBytes).not.toBeNull();
+    
     const withOcr = await addOcrLayers(result, async () => {
       throw new Error("Model unavailable");
     });
-    expect(withOcr).toEqual(result);
+    expect(withOcr.version.pngBytes).toBeNull();
+    expect(withOcr.needsModel).toBe(true);
+    expect(withOcr.layers).toEqual(result.layers);
   });
 });
 
@@ -450,6 +456,30 @@ describe("persistVersion", () => {
     const version = Array.from(store.versions.values())[0];
     expect(version.restricted).toBe(true);
     expect(store.layers.size).toBe(0);
+  });
+
+  it("adds OCR layers after native persist", async () => {
+    const store = createFakeStore();
+    const buf = writeRm({ paragraphs: [{ text: "Clean text" }] });
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
+    await persistVersion(result, store);
+
+    expect(store.versions.size).toBe(1);
+    expect(store.layers.size).toBe(1);
+    const versionId = Array.from(store.versions.keys())[0];
+    expect(store.layers.get(versionId)).toHaveLength(1);
+    expect(store.layers.get(versionId)?.[0].provenance).toBe("native");
+
+    const withOcr = await addOcrLayers(result, async () => ({
+      ocr: "OCR handwriting",
+    }));
+    await persistVersion(withOcr, store);
+
+    expect(store.versions.size).toBe(1);
+    expect(store.layers.size).toBe(1);
+    expect(store.layers.get(versionId)).toHaveLength(2);
+    expect(store.layers.get(versionId)?.[0].provenance).toBe("native");
+    expect(store.layers.get(versionId)?.[1].provenance).toBe("ocr");
   });
 });
 
