@@ -195,13 +195,13 @@ export async function POST(request: Request): Promise<Response> {
       const sha256 = hashRmBytes(rmBytes);
 
       // Check if version already has OCR layers
-      const existingLayers = await sql`
+      const existingLayers = await sql<{ provenance: string }[]>`
         SELECT l.provenance
         FROM page_text_layers l
         JOIN page_versions v ON v.id = l.version_id
         WHERE v.asset_id = ${assetId} AND v.sha256 = ${sha256}
       `;
-      const hasOcr = existingLayers.some((row: { provenance: string }) => row.provenance === "ocr");
+      const hasOcr = existingLayers.some((row) => row.provenance === "ocr");
 
       if (await store.hasVersion(assetId, sha256)) {
         if (hasOcr) {

@@ -295,7 +295,7 @@ export function createPostgresStore(): PageStore | null {
           if (embedding) {
             await tx`
               INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector, embedding)
-              VALUES (${chunkId}, ${versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}), ${sql.array(embedding)})
+              VALUES (${chunkId}, ${versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}), ${JSON.stringify(embedding)}::vector)
             `;
           } else {
             await tx`
@@ -383,7 +383,7 @@ export function createPostgresStore(): PageStore | null {
         vector_ranked AS (
           SELECT
             c.id as chunk_id,
-            ROW_NUMBER() OVER (ORDER BY c.embedding <=> ${sql.array(embedding)}::vector) as rank
+            ROW_NUMBER() OVER (ORDER BY c.embedding <=> ${JSON.stringify(embedding)}::vector) as rank
           FROM page_chunks c
           JOIN latest_versions v ON v.id = c.version_id
           JOIN page_assets a ON a.id = v.asset_id

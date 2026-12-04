@@ -277,23 +277,23 @@ describe.skipIf(!hasDatabase)("createPostgresStore with real Postgres", () => {
     const postgres = (require("postgres") as { default: typeof import("postgres").default }).default;
     const checkSql = postgres(process.env.DATABASE_URL!);
     
-    const beforeOcr = await checkSql`
+    const beforeOcr = await checkSql<{ provenance: string }[]>`
       SELECT l.provenance FROM page_text_layers l
       JOIN page_versions v ON v.id = l.version_id
       WHERE v.asset_id = ${assetId}
     `;
-    expect(beforeOcr.some((row: { provenance: string }) => row.provenance === "ocr")).toBe(false);
+    expect(beforeOcr.some((row) => row.provenance === "ocr")).toBe(false);
 
     // Now add OCR layer
     const result2 = await addOcrLayers(result1, async () => ({ ocr: "OCR text" }));
     await persistVersion(result2, store);
 
-    const afterOcr = await checkSql`
+    const afterOcr = await checkSql<{ provenance: string }[]>`
       SELECT l.provenance FROM page_text_layers l
       JOIN page_versions v ON v.id = l.version_id
       WHERE v.asset_id = ${assetId}
     `;
-    expect(afterOcr.some((row: { provenance: string }) => row.provenance === "ocr")).toBe(true);
+    expect(afterOcr.some((row) => row.provenance === "ocr")).toBe(true);
   });
 
   it("RRF merge returns a vector-only hit", async () => {
