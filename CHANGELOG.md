@@ -4,7 +4,7 @@
 
 ### Added
 
-- Page index for OCR and search of handwritten content. Not live until the Postgres schema is applied and pages are indexed. Includes SQL migration, ingest module, and tests.
+- Page index for OCR and search of handwritten content. Not live until the Postgres schema is applied and pages are indexed. Includes SQL migration, ingest module with Postgres and Vercel Blob storage, keyword search over stored text, tighter credential screening, and tests with fake store.
 
 ### Fixed
 

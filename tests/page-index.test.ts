@@ -1,29 +1,128 @@
 import { describe, expect, it } from "vitest";
 import {
+  type PageStore,
+  type TextLayer,
   PageIndexError,
   addOcrLayers,
+  createPostgresStore,
   hashRmBytes,
   ingestPage,
+  persistVersion,
 } from "@/lib/page-index";
-import { strokesToSvg } from "@/lib/rm";
-import { svgToPng } from "@/lib/rm/png";
 import { writeLine, writeRm } from "./rm-write";
+
+function createFakeStore(): PageStore & {
+  versions: Map<string, { assetId: string; sha256: string; restricted: boolean }>;
+  layers: Map<string, TextLayer[]>;
+  assets: Map<string, { hidden: boolean; notebookId: string }>;
+} {
+  const versions = new Map<
+    string,
+    { assetId: string; sha256: string; restricted: boolean }
+  >();
+  const layers = new Map<string, TextLayer[]>();
+  const assets = new Map<string, { hidden: boolean; notebookId: string }>();
+
+  return {
+    versions,
+    layers,
+    assets,
+
+    async hasVersion(assetId: string, sha256: string): Promise<boolean> {
+      return Array.from(versions.values()).some(
+        (v) => v.assetId === assetId && v.sha256 === sha256,
+      );
+    },
+
+    async putVersion(
+      assetId: string,
+      sha256: string,
+      _pngBytes: Uint8Array,
+      restricted: boolean,
+    ): Promise<string> {
+      if (!assets.has(assetId)) {
+        assets.set(assetId, { hidden: false, notebookId: "nb-1" });
+      }
+      const versionId = `v-${assetId}-${sha256.slice(0, 8)}`;
+      versions.set(versionId, { assetId, sha256, restricted });
+      return versionId;
+    },
+
+    async putLayers(versionId: string, newLayers: TextLayer[]): Promise<void> {
+      layers.set(versionId, newLayers);
+    },
+
+    async hideAsset(assetId: string): Promise<void> {
+      const asset = assets.get(assetId);
+      if (asset) asset.hidden = true;
+    },
+
+    async searchText(
+      query: string,
+      limit: number,
+    ): Promise<
+      Array<{
+        assetId: string;
+        notebookId: string;
+        text: string;
+        provenance: string;
+      }>
+    > {
+      const results: Array<{
+        assetId: string;
+        notebookId: string;
+        text: string;
+        provenance: string;
+      }> = [];
+
+      for (const [versionId, version] of versions) {
+        const asset = assets.get(version.assetId);
+        if (!asset || asset.hidden || version.restricted) continue;
+
+        const versionLayers = layers.get(versionId);
+        if (!versionLayers) continue;
+
+        const lowerQuery = query.toLowerCase();
+        for (const layer of versionLayers) {
+          if (layer.text.toLowerCase().includes(lowerQuery)) {
+            results.push({
+              assetId: version.assetId,
+              notebookId: asset.notebookId,
+              text: layer.text,
+              provenance: layer.provenance,
+            });
+            if (results.length >= limit) return results;
+            break;
+          }
+        }
+      }
+
+      return results;
+    },
+  };
+}
 
 describe("ingestPage", () => {
   it("skips when sha256 already exists", async () => {
+    const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Test" }] });
     const hash = hashRmBytes(buf);
-    await expect(
-      ingestPage(buf, "asset-1", new Set([hash])),
-    ).rejects.toThrow(PageIndexError);
-    await expect(
-      ingestPage(buf, "asset-1", new Set([hash])),
-    ).rejects.toThrow("already_indexed");
+
+    await store.putVersion("asset-1", hash, new Uint8Array(), false);
+
+    await expect(ingestPage(buf, "asset-1", store)).rejects.toThrow(
+      PageIndexError,
+    );
+    await expect(ingestPage(buf, "asset-1", store)).rejects.toThrow(
+      "already_indexed",
+    );
   });
 
   it("creates new version for new hash and keeps needsModel true", async () => {
+    const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "New content" }] });
-    const result = await ingestPage(buf, "asset-1", new Set());
+    const result = await ingestPage(buf, "asset-1", store);
+
     expect(result.version.assetId).toBe("asset-1");
     expect(result.version.sha256).toBe(hashRmBytes(buf));
     expect(result.version.restricted).toBe(false);
@@ -34,7 +133,8 @@ describe("ingestPage", () => {
     expect(result.needsModel).toBe(true);
   });
 
-  it("stores PNG as rendered bytes and counts non-white pixels", async () => {
+  it("stores PNG as rendered bytes", async () => {
+    const store = createFakeStore();
     const buf = writeRm({
       extra: [
         writeLine({
@@ -47,7 +147,7 @@ describe("ingestPage", () => {
         }),
       ],
     });
-    const result = await ingestPage(buf, "asset-1", new Set());
+    const result = await ingestPage(buf, "asset-1", store);
     expect(result.version.pngBytes.length).toBeGreaterThan(100);
     const header = result.version.pngBytes.subarray(0, 8);
     expect(header).toEqual(
@@ -55,81 +155,113 @@ describe("ingestPage", () => {
     );
   });
 
-  it("marks page restricted when native text has credential patterns", async () => {
+  it("marks page restricted when native text has real credentials", async () => {
+    const store = createFakeStore();
     const cases = [
-      "Contact me at user@example.com",
       "Password: secret123",
-      "API_KEY=abc123",
+      "api_key=sk-abc123def456ghi789jkl012mno345pqr678stu901",
+      "token: bearer_abcdefghijklmnopqrstuvwxyz123456",
+      "Card 1234567890123456",
       "SSN: 123-45-6789",
-      "Card 1234-5678-9012-3456",
     ];
     for (const text of cases) {
       const buf = writeRm({ paragraphs: [{ text }] });
-      const result = await ingestPage(buf, "asset-1", new Set());
+      const result = await ingestPage(buf, `asset-${text.length}`, store);
       expect(result.version.restricted).toBe(true);
+      expect(result.version.nativeText).toBe("");
       expect(result.layers).toEqual([]);
       expect(result.needsModel).toBe(false);
     }
   });
 
-  it("does not mark benign text as restricted", async () => {
-    const buf = writeRm({
-      paragraphs: [{ text: "Meeting notes for project review" }],
-    });
-    const result = await ingestPage(buf, "asset-1", new Set());
-    expect(result.version.restricted).toBe(false);
-    expect(result.needsModel).toBe(true);
+  it("does not mark benign text with password word or email as restricted", async () => {
+    const store = createFakeStore();
+    const cases = [
+      "Meeting notes for project review",
+      "Remember to change your password next week",
+      "The word token appears in linguistics",
+      "Contact me at user@example.com for details",
+      "Email support@company.org with questions",
+    ];
+    for (const text of cases) {
+      const buf = writeRm({ paragraphs: [{ text }] });
+      const result = await ingestPage(buf, `asset-${text.length}`, store);
+      expect(result.version.restricted).toBe(false);
+      expect(result.needsModel).toBe(true);
+    }
   });
 
   it("keeps old version when new hash arrives", async () => {
+    const store = createFakeStore();
     const buf1 = writeRm({ paragraphs: [{ text: "V1" }] });
     const buf2 = writeRm({ paragraphs: [{ text: "V2" }] });
     const hash1 = hashRmBytes(buf1);
     const hash2 = hashRmBytes(buf2);
     expect(hash1).not.toBe(hash2);
 
-    const result1 = await ingestPage(buf1, "asset-1", new Set());
+    const result1 = await ingestPage(buf1, "asset-1", store);
+    await persistVersion(result1, store);
     expect(result1.version.sha256).toBe(hash1);
 
-    const existing = new Set([hash1]);
-    const result2 = await ingestPage(buf2, "asset-1", existing);
+    const result2 = await ingestPage(buf2, "asset-1", store);
+    await persistVersion(result2, store);
     expect(result2.version.sha256).toBe(hash2);
+
+    expect(store.versions.size).toBe(2);
+    const hashes = Array.from(store.versions.values()).map((v) => v.sha256);
+    expect(hashes).toContain(hash1);
+    expect(hashes).toContain(hash2);
   });
 });
 
 describe("addOcrLayers", () => {
   it("skips model when needsModel is false", async () => {
+    const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Test" }] });
-    const result = await ingestPage(buf, "asset-1", new Set());
+    const result = await ingestPage(buf, "asset-1", store);
     const withoutNeed = { ...result, needsModel: false };
     const ocrCalled = { count: 0 };
-    const withOcr = await addOcrLayers(withoutNeed, async () => {
-      ocrCalled.count++;
-      return { ocr: "mock" };
-    });
+    const withOcr = await addOcrLayers(
+      withoutNeed,
+      async () => {
+        ocrCalled.count++;
+        return { ocr: "mock" };
+      },
+      store,
+    );
     expect(ocrCalled.count).toBe(0);
     expect(withOcr.layers).toEqual(withoutNeed.layers);
   });
 
   it("skips model when page is restricted", async () => {
-    const buf = writeRm({ paragraphs: [{ text: "password123" }] });
-    const result = await ingestPage(buf, "asset-1", new Set());
+    const store = createFakeStore();
+    const buf = writeRm({ paragraphs: [{ text: "password: secret" }] });
+    const result = await ingestPage(buf, "asset-1", store);
     expect(result.version.restricted).toBe(true);
     const ocrCalled = { count: 0 };
-    const withOcr = await addOcrLayers(result, async () => {
-      ocrCalled.count++;
-      return { ocr: "mock" };
-    });
+    const withOcr = await addOcrLayers(
+      result,
+      async () => {
+        ocrCalled.count++;
+        return { ocr: "mock" };
+      },
+      store,
+    );
     expect(ocrCalled.count).toBe(0);
     expect(withOcr.layers).toEqual([]);
   });
 
   it("adds vision layer when OCR succeeds", async () => {
+    const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Clean" }] });
-    const result = await ingestPage(buf, "asset-1", new Set());
-    const withOcr = await addOcrLayers(result, async () => ({
-      ocr: "Handwritten text from vision model",
-    }));
+    const result = await ingestPage(buf, "asset-1", store);
+    const withOcr = await addOcrLayers(
+      result,
+      async () => ({
+        ocr: "Handwritten text from vision model",
+      }),
+      store,
+    );
     expect(withOcr.needsModel).toBe(false);
     expect(withOcr.layers).toHaveLength(2);
     expect(withOcr.layers[0]).toEqual({ provenance: "native", text: "Clean" });
@@ -140,12 +272,17 @@ describe("addOcrLayers", () => {
   });
 
   it("adds vision_summary layer when summary is provided", async () => {
+    const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Sketch" }] });
-    const result = await ingestPage(buf, "asset-1", new Set());
-    const withOcr = await addOcrLayers(result, async () => ({
-      ocr: "Some text",
-      summary: "Layout: diagram with arrows and boxes",
-    }));
+    const result = await ingestPage(buf, "asset-1", store);
+    const withOcr = await addOcrLayers(
+      result,
+      async () => ({
+        ocr: "Some text",
+        summary: "Layout: diagram with arrows and boxes",
+      }),
+      store,
+    );
     expect(withOcr.layers).toHaveLength(3);
     expect(withOcr.layers[2]).toEqual({
       provenance: "vision_summary",
@@ -153,35 +290,125 @@ describe("addOcrLayers", () => {
     });
   });
 
-  it("marks restricted when OCR output has credentials", async () => {
+  it("marks restricted when OCR output has credentials and clears text", async () => {
+    const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Clean input" }] });
-    const result = await ingestPage(buf, "asset-1", new Set());
-    const withOcr = await addOcrLayers(result, async () => ({
-      ocr: "OCR found: user@example.com",
-    }));
+    const result = await ingestPage(buf, "asset-1", store);
+    const withOcr = await addOcrLayers(
+      result,
+      async () => ({
+        ocr: "OCR found: api_key=sk-secret123456789012345678901234567890",
+      }),
+      store,
+    );
     expect(withOcr.version.restricted).toBe(true);
+    expect(withOcr.version.nativeText).toBe("");
     expect(withOcr.layers).toEqual([]);
     expect(withOcr.needsModel).toBe(false);
   });
 
   it("handles OCR failure gracefully", async () => {
+    const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Test" }] });
-    const result = await ingestPage(buf, "asset-1", new Set());
-    const withOcr = await addOcrLayers(result, async () => {
-      throw new Error("Model unavailable");
-    });
+    const result = await ingestPage(buf, "asset-1", store);
+    const withOcr = await addOcrLayers(
+      result,
+      async () => {
+        throw new Error("Model unavailable");
+      },
+      store,
+    );
     expect(withOcr).toEqual(result);
   });
+});
 
-  it("asserts stored text length on fixture OCR mock", async () => {
-    const buf = writeRm({ paragraphs: [{ text: "Page content" }] });
-    const result = await ingestPage(buf, "asset-1", new Set());
-    const mockOcr = "This is a mock transcript of handwritten notes";
-    const withOcr = await addOcrLayers(result, async () => ({
-      ocr: mockOcr,
-    }));
-    expect(withOcr.layers[1]?.text).toBe(mockOcr);
-    expect(withOcr.layers[1]?.text.length).toBe(mockOcr.length);
+describe("persistVersion", () => {
+  it("does not persist credential text in restricted versions", async () => {
+    const store = createFakeStore();
+    const buf = writeRm({ paragraphs: [{ text: "password: secret" }] });
+    const result = await ingestPage(buf, "asset-1", store);
+    await persistVersion(result, store);
+
+    expect(store.versions.size).toBe(1);
+    const version = Array.from(store.versions.values())[0];
+    expect(version.restricted).toBe(true);
+    expect(store.layers.size).toBe(0);
+  });
+
+  it("persists layers for non-restricted versions", async () => {
+    const store = createFakeStore();
+    const buf = writeRm({ paragraphs: [{ text: "Safe content" }] });
+    const result = await ingestPage(buf, "asset-1", store);
+    await persistVersion(result, store);
+
+    expect(store.versions.size).toBe(1);
+    expect(store.layers.size).toBe(1);
+    const storedLayers = Array.from(store.layers.values())[0];
+    expect(storedLayers).toEqual([
+      { provenance: "native", text: "Safe content" },
+    ]);
+  });
+});
+
+describe("hideAsset", () => {
+  it("hides page without deleting the row", async () => {
+    const store = createFakeStore();
+    const buf = writeRm({ paragraphs: [{ text: "Content" }] });
+    const result = await ingestPage(buf, "asset-1", store);
+    await persistVersion(result, store);
+
+    expect(store.assets.get("asset-1")?.hidden).toBe(false);
+
+    await store.hideAsset("asset-1");
+
+    expect(store.assets.get("asset-1")?.hidden).toBe(true);
+    expect(store.assets.has("asset-1")).toBe(true);
+    expect(store.versions.size).toBe(1);
+  });
+});
+
+describe("searchText", () => {
+  it("returns matching pages that are not hidden or restricted", async () => {
+    const store = createFakeStore();
+    const buf = writeRm({ paragraphs: [{ text: "Meeting notes" }] });
+    const result = await ingestPage(buf, "asset-1", store);
+    await persistVersion(result, store);
+
+    const hits = await store.searchText("meeting", 10);
+    expect(hits).toHaveLength(1);
+    expect(hits[0].assetId).toBe("asset-1");
+    expect(hits[0].text).toBe("Meeting notes");
+    expect(hits[0].provenance).toBe("native");
+  });
+
+  it("does not return hidden pages", async () => {
+    const store = createFakeStore();
+    const buf = writeRm({ paragraphs: [{ text: "Hidden content" }] });
+    const result = await ingestPage(buf, "asset-1", store);
+    await persistVersion(result, store);
+    await store.hideAsset("asset-1");
+
+    const hits = await store.searchText("hidden", 10);
+    expect(hits).toHaveLength(0);
+  });
+
+  it("does not return restricted pages", async () => {
+    const store = createFakeStore();
+    const buf = writeRm({ paragraphs: [{ text: "password: secret" }] });
+    const result = await ingestPage(buf, "asset-1", store);
+    await persistVersion(result, store);
+
+    const hits = await store.searchText("secret", 10);
+    expect(hits).toHaveLength(0);
+  });
+});
+
+describe("createPostgresStore", () => {
+  it("returns null when DATABASE_URL is not set", () => {
+    const original = process.env.DATABASE_URL;
+    delete process.env.DATABASE_URL;
+    expect(createPostgresStore()).toBeNull();
+    if (original) process.env.DATABASE_URL = original;
   });
 });
 

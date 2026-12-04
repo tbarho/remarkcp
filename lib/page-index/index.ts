@@ -1,10 +1,10 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { parseRm, strokesToSvg } from "../rm";
 import { svgToPng } from "../rm/png";
 
 export class PageIndexError extends Error {
   constructor(
-    readonly code: "unavailable" | "restricted" | "already_indexed",
+    readonly code: "unavailable" | "restricted" | "already_indexed" | "unconfigured",
     message = code,
   ) {
     super(message);
@@ -31,11 +31,31 @@ export type IngestResult = {
   needsModel: boolean;
 };
 
+export type PageStore = {
+  hasVersion(assetId: string, sha256: string): Promise<boolean>;
+  putVersion(
+    assetId: string,
+    sha256: string,
+    pngBytes: Uint8Array,
+    restricted: boolean,
+  ): Promise<string>;
+  putLayers(versionId: string, layers: TextLayer[]): Promise<void>;
+  hideAsset(assetId: string): Promise<void>;
+  searchText(query: string, limit: number): Promise<
+    Array<{
+      assetId: string;
+      notebookId: string;
+      text: string;
+      provenance: string;
+    }>
+  >;
+};
+
 const CRED_PATTERNS = [
-  /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b/,
-  /(?:password|passwd|pwd|token|secret|api[_-]?key)/i,
-  /\b(?:[0-9]{3}[- ]?[0-9]{2}[- ]?[0-9]{4})\b/,
-  /\b(?:[0-9]{4}[- ]?[0-9]{4}[- ]?[0-9]{4}[- ]?[0-9]{4})\b/,
+  /(?:password|passwd|pwd|token|secret|api[_-]?key)\s*[:=]\s*\S+/i,
+  /\b(?:bearer|sk-)[a-z0-9_-]{20,}\b/i,
+  /\b[0-9]{13,19}\b/,
+  /\b[0-9]{3}[- ][0-9]{2}[- ][0-9]{4}\b/,
 ];
 
 function hasCredentials(text: string): boolean {
@@ -49,28 +69,26 @@ export function hashRmBytes(rmBytes: Uint8Array): string {
 export async function ingestPage(
   rmBytes: Uint8Array,
   assetId: string,
-  existingHashes: Set<string>,
+  store: PageStore,
 ): Promise<IngestResult> {
   const sha256 = hashRmBytes(rmBytes);
-  if (existingHashes.has(sha256)) {
+  if (await store.hasVersion(assetId, sha256)) {
     throw new PageIndexError("already_indexed");
   }
 
   const parsed = parseRm(rmBytes);
   const nativeText = parsed.text;
+  const svg = strokesToSvg(parsed.strokes);
+  const pngBytes = await svgToPng(svg);
 
   if (hasCredentials(nativeText)) {
-    const svg = strokesToSvg(parsed.strokes);
-    const pngBytes = await svgToPng(svg);
+    await store.putVersion(assetId, sha256, pngBytes, true);
     return {
-      version: { assetId, sha256, pngBytes, nativeText, restricted: true },
+      version: { assetId, sha256, pngBytes, nativeText: "", restricted: true },
       layers: [],
       needsModel: false,
     };
   }
-
-  const svg = strokesToSvg(parsed.strokes);
-  const pngBytes = await svgToPng(svg);
 
   return {
     version: { assetId, sha256, pngBytes, nativeText, restricted: false },
@@ -82,6 +100,7 @@ export async function ingestPage(
 export async function addOcrLayers(
   result: IngestResult,
   ocrFn: (pngBytes: Uint8Array) => Promise<{ ocr: string; summary?: string }>,
+  store: PageStore,
 ): Promise<IngestResult> {
   if (!result.needsModel || result.version.restricted) {
     return result;
@@ -91,9 +110,15 @@ export async function addOcrLayers(
     const { ocr, summary } = await ocrFn(result.version.pngBytes);
 
     if (hasCredentials(ocr)) {
+      await store.putVersion(
+        result.version.assetId,
+        result.version.sha256,
+        result.version.pngBytes,
+        true,
+      );
       return {
         ...result,
-        version: { ...result.version, restricted: true },
+        version: { ...result.version, nativeText: "", restricted: true },
         layers: [],
         needsModel: false,
       };
@@ -112,4 +137,142 @@ export async function addOcrLayers(
   } catch {
     return result;
   }
+}
+
+export async function persistVersion(
+  result: IngestResult,
+  store: PageStore,
+): Promise<void> {
+  if (result.version.restricted) {
+    await store.putVersion(
+      result.version.assetId,
+      result.version.sha256,
+      result.version.pngBytes,
+      true,
+    );
+    return;
+  }
+
+  const versionId = await store.putVersion(
+    result.version.assetId,
+    result.version.sha256,
+    result.version.pngBytes,
+    false,
+  );
+
+  if (result.layers.length > 0) {
+    await store.putLayers(versionId, result.layers);
+  }
+}
+
+export function createPostgresStore(): PageStore | null {
+  if (!process.env.DATABASE_URL) return null;
+
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { sql } = require("@vercel/postgres") as {
+    sql: (strings: TemplateStringsArray, ...values: unknown[]) => Promise<{ rows: unknown[] }>;
+  };
+
+  const { put } = process.env.BLOB_STORE_ID
+    ? // eslint-disable-next-line @typescript-eslint/no-require-imports
+      (require("@vercel/blob") as {
+        put: (key: string, data: Uint8Array, options: { access: string }) => Promise<{ url: string }>;
+      })
+    : { put: null };
+
+  return {
+    async hasVersion(assetId: string, sha256: string): Promise<boolean> {
+      const result = await sql`
+        SELECT 1 FROM page_versions
+        WHERE asset_id = ${assetId} AND sha256 = ${sha256}
+        LIMIT 1
+      `;
+      return result.rows.length > 0;
+    },
+
+    async putVersion(
+      assetId: string,
+      sha256: string,
+      pngBytes: Uint8Array,
+      restricted: boolean,
+    ): Promise<string> {
+      await sql`
+        INSERT INTO page_assets (id, source, notebook_id, hidden)
+        VALUES (${assetId}, 'remarkable', '', false)
+        ON CONFLICT (id) DO NOTHING
+      `;
+
+      let blobKey: string | null = null;
+      if (put) {
+        const key = `pages/${assetId}/${sha256}.png`;
+        await put(key, pngBytes, { access: "private" });
+        blobKey = key;
+      }
+
+      const versionId = randomUUID();
+      await sql`
+        INSERT INTO page_versions (id, asset_id, sha256, blob_key, restricted)
+        VALUES (${versionId}, ${assetId}, ${sha256}, ${blobKey}, ${restricted})
+      `;
+      return versionId;
+    },
+
+    async putLayers(versionId: string, layers: TextLayer[]): Promise<void> {
+      for (const layer of layers) {
+        const layerId = randomUUID();
+        await sql`
+          INSERT INTO page_text_layers (id, version_id, provenance, text)
+          VALUES (${layerId}, ${versionId}, ${layer.provenance}, ${layer.text})
+        `;
+
+        const chunkId = randomUUID();
+        await sql`
+          INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector)
+          VALUES (${chunkId}, ${versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}))
+        `;
+      }
+    },
+
+    async hideAsset(assetId: string): Promise<void> {
+      await sql`UPDATE page_assets SET hidden = true WHERE id = ${assetId}`;
+    },
+
+    async searchText(
+      query: string,
+      limit: number,
+    ): Promise<
+      Array<{
+        assetId: string;
+        notebookId: string;
+        text: string;
+        provenance: string;
+      }>
+    > {
+      const result = await sql`
+        SELECT DISTINCT ON (c.version_id)
+          a.id as asset_id,
+          a.notebook_id,
+          l.text,
+          l.provenance
+        FROM page_chunks c
+        JOIN page_text_layers l ON l.id = c.layer_id
+        JOIN page_versions v ON v.id = c.version_id
+        JOIN page_assets a ON a.id = v.asset_id
+        WHERE c.tsvector @@ plainto_tsquery('english', ${query})
+          AND NOT a.hidden
+          AND NOT v.restricted
+        ORDER BY c.version_id, l.created_at
+        LIMIT ${limit}
+      `;
+      return result.rows.map((row) => {
+        const r = row as Record<string, unknown>;
+        return {
+          assetId: String(r.asset_id),
+          notebookId: String(r.notebook_id),
+          text: String(r.text),
+          provenance: String(r.provenance),
+        };
+      });
+    },
+  };
 }
