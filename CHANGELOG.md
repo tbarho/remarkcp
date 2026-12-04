@@ -4,6 +4,8 @@
 
 ### Added
 
+- `search_pages` MCP tool: search handwriting and typed text in notebook pages via keyword + vector (RRF) or keyword only. Returns notebook id, page id, provenance, and snippet.
+- Ingest endpoint at `/api/index` (POST, bearer auth): OCR pages with Gemini Flash, embed chunks with text-embedding-3-small via Vercel AI Gateway, persist to Postgres + Vercel Blob.
 - Page index for OCR and search of handwritten content. Not live until the Postgres schema is applied and pages are indexed. Includes SQL migration, ingest module with Postgres and Vercel Blob storage, keyword search over stored text, tighter credential screening, and tests with fake store.
 
 ### Fixed

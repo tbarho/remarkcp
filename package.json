@@ -17,6 +17,7 @@
     "@modelcontextprotocol/server": "^2.0.0",
     "@resvg/resvg-wasm": "^2.6.2",
     "@vercel/blob": "^2.9.0",
+    "ai": "^7.1.1",
     "mcp-handler": "^2.0.0",
     "next": "16.5.0",
     "postgres": "^4.2.0",

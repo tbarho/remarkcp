@@ -41,9 +41,17 @@ export type PageStore = {
     pngBytes: Uint8Array | null,
     restricted: boolean,
   ): Promise<string>;
-  putLayers(versionId: string, layers: TextLayer[]): Promise<void>;
+  putLayers(
+    versionId: string,
+    layers: TextLayer[],
+    embedFn?: (text: string) => Promise<number[]>,
+  ): Promise<void>;
   hideAsset(assetId: string): Promise<void>;
-  searchText(query: string, limit: number): Promise<
+  searchText(
+    query: string,
+    limit: number,
+    embedFn?: (text: string) => Promise<number[]>,
+  ): Promise<
     Array<{
       assetId: string;
       notebookId: string;
@@ -143,6 +151,7 @@ export async function addOcrLayers(
 export async function persistVersion(
   result: IngestResult,
   store: PageStore,
+  embedFn?: (text: string) => Promise<number[]>,
 ): Promise<void> {
   const pngBytes = result.needsModel ? null : result.version.pngBytes;
   const versionId = await store.putVersion(
@@ -153,7 +162,7 @@ export async function persistVersion(
   );
 
   if (result.layers.length > 0) {
-    await store.putLayers(versionId, result.layers);
+    await store.putLayers(versionId, result.layers, embedFn);
   }
 }
 
@@ -253,7 +262,11 @@ export function createPostgresStore(): PageStore | null {
       });
     },
 
-    async putLayers(versionId: string, layers: TextLayer[]): Promise<void> {
+    async putLayers(
+      versionId: string,
+      layers: TextLayer[],
+      embedFn?: (text: string) => Promise<number[]>,
+    ): Promise<void> {
       await sql.begin(async (tx) => {
         const existing = await tx`
           SELECT provenance FROM page_text_layers WHERE version_id = ${versionId}
@@ -270,10 +283,26 @@ export function createPostgresStore(): PageStore | null {
           `;
 
           const chunkId = randomUUID();
-          await tx`
-            INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector)
-            VALUES (${chunkId}, ${versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}))
-          `;
+          let embedding: number[] | null = null;
+          if (embedFn) {
+            try {
+              embedding = await embedFn(layer.text);
+            } catch {
+              // embedding failure is not fatal
+            }
+          }
+
+          if (embedding) {
+            await tx`
+              INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector, embedding)
+              VALUES (${chunkId}, ${versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}), ${sql.array(embedding)})
+            `;
+          } else {
+            await tx`
+              INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector)
+              VALUES (${chunkId}, ${versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}))
+            `;
+          }
         }
       });
     },
@@ -285,6 +314,7 @@ export function createPostgresStore(): PageStore | null {
     async searchText(
       query: string,
       limit: number,
+      embedFn?: (text: string) => Promise<number[]>,
     ): Promise<
       Array<{
         assetId: string;
@@ -293,6 +323,43 @@ export function createPostgresStore(): PageStore | null {
         provenance: string;
       }>
     > {
+      if (!embedFn) {
+        const result = await sql`
+          WITH latest_versions AS (
+            SELECT DISTINCT ON (v.asset_id)
+              v.id,
+              v.asset_id,
+              v.restricted
+            FROM page_versions v
+            ORDER BY v.asset_id, v.created_at DESC
+          )
+          SELECT
+            a.id as asset_id,
+            a.notebook_id,
+            l.text,
+            l.provenance,
+            ts_rank(c.tsvector, plainto_tsquery('english', ${query})) as rank
+          FROM page_chunks c
+          JOIN page_text_layers l ON l.id = c.layer_id
+          JOIN latest_versions v ON v.id = c.version_id
+          JOIN page_assets a ON a.id = v.asset_id
+          WHERE c.tsvector @@ plainto_tsquery('english', ${query})
+            AND NOT a.hidden
+            AND NOT v.restricted
+          ORDER BY rank DESC
+          LIMIT ${limit}
+        `;
+        return result.map((row: Record<string, unknown>) => ({
+          assetId: String(row.asset_id),
+          notebookId: String(row.notebook_id),
+          text: String(row.text),
+          provenance: String(row.provenance),
+        }));
+      }
+
+      const embedding = await embedFn(query);
+
+      // RRF: merge keyword and vector ranks with k=60
       const result = await sql`
         WITH latest_versions AS (
           SELECT DISTINCT ON (v.asset_id)
@@ -301,21 +368,45 @@ export function createPostgresStore(): PageStore | null {
             v.restricted
           FROM page_versions v
           ORDER BY v.asset_id, v.created_at DESC
+        ),
+        keyword_ranked AS (
+          SELECT
+            c.id as chunk_id,
+            ROW_NUMBER() OVER (ORDER BY ts_rank(c.tsvector, plainto_tsquery('english', ${query})) DESC) as rank
+          FROM page_chunks c
+          JOIN latest_versions v ON v.id = c.version_id
+          JOIN page_assets a ON a.id = v.asset_id
+          WHERE c.tsvector @@ plainto_tsquery('english', ${query})
+            AND NOT a.hidden
+            AND NOT v.restricted
+        ),
+        vector_ranked AS (
+          SELECT
+            c.id as chunk_id,
+            ROW_NUMBER() OVER (ORDER BY c.embedding <=> ${sql.array(embedding)}::vector) as rank
+          FROM page_chunks c
+          JOIN latest_versions v ON v.id = c.version_id
+          JOIN page_assets a ON a.id = v.asset_id
+          WHERE c.embedding IS NOT NULL
+            AND NOT a.hidden
+            AND NOT v.restricted
         )
         SELECT
           a.id as asset_id,
           a.notebook_id,
           l.text,
           l.provenance,
-          ts_rank(c.tsvector, plainto_tsquery('english', ${query})) as rank
+          COALESCE(1.0 / (60 + k.rank), 0) + COALESCE(1.0 / (60 + v.rank), 0) as rrf_score
         FROM page_chunks c
         JOIN page_text_layers l ON l.id = c.layer_id
-        JOIN latest_versions v ON v.id = c.version_id
-        JOIN page_assets a ON a.id = v.asset_id
-        WHERE c.tsvector @@ plainto_tsquery('english', ${query})
+        JOIN latest_versions lv ON lv.id = c.version_id
+        JOIN page_assets a ON a.id = lv.asset_id
+        LEFT JOIN keyword_ranked k ON k.chunk_id = c.id
+        LEFT JOIN vector_ranked v ON v.chunk_id = c.id
+        WHERE (k.rank IS NOT NULL OR v.rank IS NOT NULL)
           AND NOT a.hidden
-          AND NOT v.restricted
-        ORDER BY rank DESC
+          AND NOT lv.restricted
+        ORDER BY rrf_score DESC
         LIMIT ${limit}
       `;
       return result.map((row: Record<string, unknown>) => ({

@@ -41,7 +41,7 @@ const mcp = createMcpHandler(
       "status",
       {
         description:
-          "Server name, version, read-only flag, whether a reMarkable token is configured, and whether the cloud accepted a token exchange. Connection errors are a short class only.",
+          "Server name, version, read-only flag, whether a reMarkable token is configured, whether the cloud accepted a token exchange, and whether page search is available (DATABASE_URL is set). Connection errors are a short class only.",
       },
       async () => {
         const remarkable = await checkConnection();
@@ -56,6 +56,7 @@ const mcp = createMcpHandler(
                 remarkableTokenConfigured: Boolean(process.env.REMARKABLE_TOKEN),
                 remarkableConnected: remarkable.connected,
                 remarkableError: remarkable.error,
+                pageSearchAvailable: Boolean(process.env.DATABASE_URL),
               }),
             },
           ],
@@ -160,6 +161,48 @@ const mcp = createMcpHandler(
         }
       },
     );
+
+    if (process.env.DATABASE_URL) {
+      server.registerTool(
+        "search_pages",
+        {
+          description:
+            "Search handwriting and typed text in notebook pages. query is required. Optional limit (default 10, max 20). Returns per hit: notebook id, page id, provenance (native, ocr, vision_summary), and a text snippet (max 300 chars). Does not return restricted content.",
+          inputSchema: z.object({
+            query: z.string().min(1).max(500),
+            limit: z.number().int().min(1).max(20).optional(),
+          }),
+          annotations: { readOnlyHint: true },
+        },
+        async ({ query, limit }) => {
+          try {
+            const { createPostgresStore } = await import("@/lib/page-index");
+            const store = createPostgresStore();
+            if (!store) {
+              return {
+                content: [{ type: "text" as const, text: JSON.stringify({ error: "unavailable" }) }],
+                isError: true,
+              };
+            }
+
+            const results = await store.searchText(query, limit ?? 10);
+            const hits = results.map((hit) => {
+              const [notebookId, pageId] = hit.assetId.split("/");
+              return {
+                notebookId,
+                pageId,
+                provenance: hit.provenance,
+                snippet: hit.text.length > 300 ? `${hit.text.slice(0, 297)}...` : hit.text,
+              };
+            });
+
+            return toolResult(hits);
+          } catch (err) {
+            return toolError(err);
+          }
+        },
+      );
+    }
   },
   { serverInfo: { name: "remarkcp", version } },
 );

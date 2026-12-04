@@ -481,7 +481,7 @@ export type ReadDocument = {
   message?: string;
 };
 
-async function getFile(file: FileEntry): Promise<Uint8Array> {
+export async function getFile(file: FileEntry): Promise<Uint8Array> {
   if (Number.isFinite(file.size) && file.size > MAX_BLOB) {
     throw new RemarkableError("unavailable");
   }
@@ -613,7 +613,7 @@ function combineText(
   return rmText;
 }
 
-function findRmFile(files: FileEntry[], pageId: string): FileEntry | undefined {
+export function findRmFile(files: FileEntry[], pageId: string): FileEntry | undefined {
   return (
     files.find((file) => file.id === `${pageId}.rm`) ??
     files.find((file) => file.id.endsWith(`/${pageId}.rm`))

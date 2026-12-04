@@ -1,5 +1,7 @@
 -- Page index for OCR and search of reMarkable page content
 
+CREATE EXTENSION IF NOT EXISTS vector;
+
 -- Assets table: one row per page, keyed by page UUID
 CREATE TABLE IF NOT EXISTS page_assets (
   id TEXT PRIMARY KEY,
@@ -38,16 +40,18 @@ CREATE TABLE IF NOT EXISTS page_text_layers (
 
 CREATE INDEX IF NOT EXISTS idx_page_text_layers_version ON page_text_layers(version_id);
 
--- Chunks table: keyword search only (no vector yet)
+-- Chunks table: keyword + vector search
 CREATE TABLE IF NOT EXISTS page_chunks (
   id TEXT PRIMARY KEY,
   version_id TEXT NOT NULL REFERENCES page_versions(id),
   layer_id TEXT NOT NULL REFERENCES page_text_layers(id),
   text TEXT NOT NULL,
   tsvector tsvector,
+  embedding vector(1536),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_page_chunks_version ON page_chunks(version_id);
 CREATE INDEX IF NOT EXISTS idx_page_chunks_layer ON page_chunks(layer_id);
 CREATE INDEX IF NOT EXISTS idx_page_chunks_tsvector ON page_chunks USING gin(tsvector);
+CREATE INDEX IF NOT EXISTS idx_page_chunks_embedding ON page_chunks USING ivfflat(embedding vector_cosine_ops) WITH (lists = 100);

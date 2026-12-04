@@ -261,4 +261,62 @@ describe.skipIf(!hasDatabase)("createPostgresStore with real Postgres", () => {
     const hits = await store.searchText("handwritten", 100);
     expect(hits.some((h) => h.assetId === assetId && h.provenance === "ocr")).toBe(true);
   });
+
+  it("re-OCRs versions missing ocr layer", async () => {
+    const store = createPostgresStore();
+    if (!store) throw new Error("DATABASE_URL not set");
+
+    const buf = writeRm({ paragraphs: [{ text: "Native text only" }] });
+    const assetId = `test-${Date.now()}-${Math.random()}`;
+    
+    // First persist without OCR
+    const result1 = await ingestPage(buf, assetId, "nb-test", store);
+    await persistVersion(result1, store);
+
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const postgres = (require("postgres") as { default: typeof import("postgres").default }).default;
+    const checkSql = postgres(process.env.DATABASE_URL!);
+    
+    const beforeOcr = await checkSql`
+      SELECT l.provenance FROM page_text_layers l
+      JOIN page_versions v ON v.id = l.version_id
+      WHERE v.asset_id = ${assetId}
+    `;
+    expect(beforeOcr.some((row: { provenance: string }) => row.provenance === "ocr")).toBe(false);
+
+    // Now add OCR layer
+    const result2 = await addOcrLayers(result1, async () => ({ ocr: "OCR text" }));
+    await persistVersion(result2, store);
+
+    const afterOcr = await checkSql`
+      SELECT l.provenance FROM page_text_layers l
+      JOIN page_versions v ON v.id = l.version_id
+      WHERE v.asset_id = ${assetId}
+    `;
+    expect(afterOcr.some((row: { provenance: string }) => row.provenance === "ocr")).toBe(true);
+  });
+
+  it("RRF merge returns a vector-only hit", async () => {
+    const store = createPostgresStore();
+    if (!store) throw new Error("DATABASE_URL not set");
+
+    const mockEmbed = async (text: string) => {
+      // Return different embeddings based on text
+      if (text.includes("quantum")) return Array(1536).fill(0.9);
+      return Array(1536).fill(0.1);
+    };
+
+    // Create a page with a term that won't match keyword search
+    const buf = writeRm({ paragraphs: [{ text: "quantum mechanics" }] });
+    const assetId = `test-${Date.now()}-${Math.random()}`;
+    const result = await ingestPage(buf, assetId, "nb-test", store);
+    await persistVersion(result, store, mockEmbed);
+
+    // Search with a query that only matches by vector (not keyword)
+    const hits = await store.searchText("physics", 10, mockEmbed);
+    
+    // Should find the quantum mechanics page via vector similarity
+    const match = hits.find((h) => h.assetId === assetId);
+    expect(match).toBeDefined();
+  });
 });
