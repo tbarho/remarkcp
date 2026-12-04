@@ -15,7 +15,7 @@ export class PageIndexError extends Error {
 export type PageVersion = {
   assetId: string;
   sha256: string;
-  pngBytes: Uint8Array;
+  pngBytes: Uint8Array | null;
   nativeText: string;
   restricted: boolean;
 };
@@ -33,10 +33,11 @@ export type IngestResult = {
 
 export type PageStore = {
   hasVersion(assetId: string, sha256: string): Promise<boolean>;
+  putAsset(assetId: string, notebookId: string): Promise<void>;
   putVersion(
     assetId: string,
     sha256: string,
-    pngBytes: Uint8Array,
+    pngBytes: Uint8Array | null,
     restricted: boolean,
   ): Promise<string>;
   putLayers(versionId: string, layers: TextLayer[]): Promise<void>;
@@ -69,6 +70,7 @@ export function hashRmBytes(rmBytes: Uint8Array): string {
 export async function ingestPage(
   rmBytes: Uint8Array,
   assetId: string,
+  notebookId: string,
   store: PageStore,
 ): Promise<IngestResult> {
   const sha256 = hashRmBytes(rmBytes);
@@ -76,19 +78,21 @@ export async function ingestPage(
     throw new PageIndexError("already_indexed");
   }
 
+  await store.putAsset(assetId, notebookId);
+
   const parsed = parseRm(rmBytes);
   const nativeText = parsed.text;
-  const svg = strokesToSvg(parsed.strokes);
-  const pngBytes = await svgToPng(svg);
 
   if (hasCredentials(nativeText)) {
-    await store.putVersion(assetId, sha256, pngBytes, true);
     return {
-      version: { assetId, sha256, pngBytes, nativeText: "", restricted: true },
+      version: { assetId, sha256, pngBytes: null, nativeText: "", restricted: true },
       layers: [],
       needsModel: false,
     };
   }
+
+  const svg = strokesToSvg(parsed.strokes);
+  const pngBytes = await svgToPng(svg);
 
   return {
     version: { assetId, sha256, pngBytes, nativeText, restricted: false },
@@ -100,9 +104,8 @@ export async function ingestPage(
 export async function addOcrLayers(
   result: IngestResult,
   ocrFn: (pngBytes: Uint8Array) => Promise<{ ocr: string; summary?: string }>,
-  store: PageStore,
 ): Promise<IngestResult> {
-  if (!result.needsModel || result.version.restricted) {
+  if (!result.needsModel || result.version.restricted || !result.version.pngBytes) {
     return result;
   }
 
@@ -110,15 +113,9 @@ export async function addOcrLayers(
     const { ocr, summary } = await ocrFn(result.version.pngBytes);
 
     if (hasCredentials(ocr)) {
-      await store.putVersion(
-        result.version.assetId,
-        result.version.sha256,
-        result.version.pngBytes,
-        true,
-      );
       return {
         ...result,
-        version: { ...result.version, nativeText: "", restricted: true },
+        version: { ...result.version, pngBytes: null, nativeText: "", restricted: true },
         layers: [],
         needsModel: false,
       };
@@ -126,7 +123,7 @@ export async function addOcrLayers(
 
     const layers: TextLayer[] = [
       ...result.layers,
-      { provenance: "vision", text: ocr },
+      { provenance: "ocr", text: ocr },
     ];
 
     if (summary) {
@@ -143,21 +140,11 @@ export async function persistVersion(
   result: IngestResult,
   store: PageStore,
 ): Promise<void> {
-  if (result.version.restricted) {
-    await store.putVersion(
-      result.version.assetId,
-      result.version.sha256,
-      result.version.pngBytes,
-      true,
-    );
-    return;
-  }
-
   const versionId = await store.putVersion(
     result.version.assetId,
     result.version.sha256,
     result.version.pngBytes,
-    false,
+    result.version.restricted,
   );
 
   if (result.layers.length > 0) {
@@ -190,31 +177,34 @@ export function createPostgresStore(): PageStore | null {
       return result.rows.length > 0;
     },
 
+    async putAsset(assetId: string, notebookId: string): Promise<void> {
+      await sql`
+        INSERT INTO page_assets (id, source, notebook_id, hidden)
+        VALUES (${assetId}, 'remarkable', ${notebookId}, false)
+        ON CONFLICT (id) DO UPDATE SET notebook_id = ${notebookId}
+      `;
+    },
+
     async putVersion(
       assetId: string,
       sha256: string,
-      pngBytes: Uint8Array,
+      pngBytes: Uint8Array | null,
       restricted: boolean,
     ): Promise<string> {
-      await sql`
-        INSERT INTO page_assets (id, source, notebook_id, hidden)
-        VALUES (${assetId}, 'remarkable', '', false)
-        ON CONFLICT (id) DO NOTHING
-      `;
-
       let blobKey: string | null = null;
-      if (put) {
+      if (pngBytes && !restricted && put) {
         const key = `pages/${assetId}/${sha256}.png`;
         await put(key, pngBytes, { access: "private" });
         blobKey = key;
       }
 
-      const versionId = randomUUID();
-      await sql`
+      const result = await sql`
         INSERT INTO page_versions (id, asset_id, sha256, blob_key, restricted)
-        VALUES (${versionId}, ${assetId}, ${sha256}, ${blobKey}, ${restricted})
+        VALUES (${randomUUID()}, ${assetId}, ${sha256}, ${blobKey}, ${restricted})
+        ON CONFLICT (asset_id, sha256) DO UPDATE SET restricted = ${restricted}
+        RETURNING id
       `;
-      return versionId;
+      return String(result.rows[0] && typeof result.rows[0] === "object" && "id" in result.rows[0] ? result.rows[0].id : "");
     },
 
     async putLayers(versionId: string, layers: TextLayer[]): Promise<void> {
@@ -249,7 +239,7 @@ export function createPostgresStore(): PageStore | null {
       }>
     > {
       const result = await sql`
-        SELECT DISTINCT ON (c.version_id)
+        SELECT DISTINCT ON (a.id)
           a.id as asset_id,
           a.notebook_id,
           l.text,
@@ -261,7 +251,7 @@ export function createPostgresStore(): PageStore | null {
         WHERE c.tsvector @@ plainto_tsquery('english', ${query})
           AND NOT a.hidden
           AND NOT v.restricted
-        ORDER BY c.version_id, l.created_at
+        ORDER BY a.id, v.created_at DESC
         LIMIT ${limit}
       `;
       return result.rows.map((row) => {

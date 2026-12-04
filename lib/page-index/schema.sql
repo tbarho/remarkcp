@@ -1,5 +1,4 @@
 -- Page index for OCR and search of reMarkable page content
-CREATE EXTENSION IF NOT EXISTS vector;
 
 -- Assets table: one row per page, keyed by page UUID
 CREATE TABLE IF NOT EXISTS page_assets (

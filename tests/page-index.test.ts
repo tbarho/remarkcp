@@ -34,16 +34,35 @@ function createFakeStore(): PageStore & {
       );
     },
 
+    async putAsset(assetId: string, notebookId: string): Promise<void> {
+      const existing = assets.get(assetId);
+      if (existing) {
+        existing.notebookId = notebookId;
+      } else {
+        assets.set(assetId, { hidden: false, notebookId });
+      }
+    },
+
     async putVersion(
       assetId: string,
       sha256: string,
-      _pngBytes: Uint8Array,
+      _pngBytes: Uint8Array | null,
       restricted: boolean,
     ): Promise<string> {
-      if (!assets.has(assetId)) {
-        assets.set(assetId, { hidden: false, notebookId: "nb-1" });
+      const existing = Array.from(versions.entries()).find(
+        ([, v]) => v.assetId === assetId && v.sha256 === sha256,
+      );
+      if (existing) {
+        const [id, version] = existing;
+        version.restricted = restricted;
+        return id;
       }
-      const versionId = `v-${assetId}-${sha256.slice(0, 8)}`;
+      const versionId = `v-${versions.size}`;
+      if (versions.has(versionId)) {
+        throw new Error(
+          `Duplicate version insert attempt: ${assetId} ${sha256}`,
+        );
+      }
       versions.set(versionId, { assetId, sha256, restricted });
       return versionId;
     },
@@ -75,10 +94,21 @@ function createFakeStore(): PageStore & {
         provenance: string;
       }> = [];
 
+      const assetLatest = new Map<string, string>();
       for (const [versionId, version] of versions) {
         const asset = assets.get(version.assetId);
         if (!asset || asset.hidden || version.restricted) continue;
 
+        if (
+          !assetLatest.has(version.assetId) ||
+          versionId > assetLatest.get(version.assetId)!
+        ) {
+          assetLatest.set(version.assetId, versionId);
+        }
+      }
+
+      for (const [assetId, versionId] of assetLatest) {
+        const asset = assets.get(assetId)!;
         const versionLayers = layers.get(versionId);
         if (!versionLayers) continue;
 
@@ -86,7 +116,7 @@ function createFakeStore(): PageStore & {
         for (const layer of versionLayers) {
           if (layer.text.toLowerCase().includes(lowerQuery)) {
             results.push({
-              assetId: version.assetId,
+              assetId,
               notebookId: asset.notebookId,
               text: layer.text,
               provenance: layer.provenance,
@@ -108,12 +138,13 @@ describe("ingestPage", () => {
     const buf = writeRm({ paragraphs: [{ text: "Test" }] });
     const hash = hashRmBytes(buf);
 
+    await store.putAsset("asset-1", "nb-1");
     await store.putVersion("asset-1", hash, new Uint8Array(), false);
 
-    await expect(ingestPage(buf, "asset-1", store)).rejects.toThrow(
+    await expect(ingestPage(buf, "asset-1", "nb-1", store)).rejects.toThrow(
       PageIndexError,
     );
-    await expect(ingestPage(buf, "asset-1", store)).rejects.toThrow(
+    await expect(ingestPage(buf, "asset-1", "nb-1", store)).rejects.toThrow(
       "already_indexed",
     );
   });
@@ -121,12 +152,13 @@ describe("ingestPage", () => {
   it("creates new version for new hash and keeps needsModel true", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "New content" }] });
-    const result = await ingestPage(buf, "asset-1", store);
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
 
     expect(result.version.assetId).toBe("asset-1");
     expect(result.version.sha256).toBe(hashRmBytes(buf));
     expect(result.version.restricted).toBe(false);
-    expect(result.version.pngBytes.length).toBeGreaterThan(0);
+    expect(result.version.pngBytes).not.toBeNull();
+    expect(result.version.pngBytes!.length).toBeGreaterThan(0);
     expect(result.layers).toEqual([
       { provenance: "native", text: "New content" },
     ]);
@@ -147,9 +179,10 @@ describe("ingestPage", () => {
         }),
       ],
     });
-    const result = await ingestPage(buf, "asset-1", store);
-    expect(result.version.pngBytes.length).toBeGreaterThan(100);
-    const header = result.version.pngBytes.subarray(0, 8);
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
+    expect(result.version.pngBytes).not.toBeNull();
+    expect(result.version.pngBytes!.length).toBeGreaterThan(100);
+    const header = result.version.pngBytes!.subarray(0, 8);
     expect(header).toEqual(
       new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
     );
@@ -166,9 +199,10 @@ describe("ingestPage", () => {
     ];
     for (const text of cases) {
       const buf = writeRm({ paragraphs: [{ text }] });
-      const result = await ingestPage(buf, `asset-${text.length}`, store);
+      const result = await ingestPage(buf, `asset-${text.length}`, "nb-1", store);
       expect(result.version.restricted).toBe(true);
       expect(result.version.nativeText).toBe("");
+      expect(result.version.pngBytes).toBeNull();
       expect(result.layers).toEqual([]);
       expect(result.needsModel).toBe(false);
     }
@@ -185,10 +219,28 @@ describe("ingestPage", () => {
     ];
     for (const text of cases) {
       const buf = writeRm({ paragraphs: [{ text }] });
-      const result = await ingestPage(buf, `asset-${text.length}`, store);
+      const result = await ingestPage(buf, `asset-${text.length}`, "nb-1", store);
       expect(result.version.restricted).toBe(false);
       expect(result.needsModel).toBe(true);
     }
+  });
+
+  it("stores notebook id", async () => {
+    const store = createFakeStore();
+    const buf = writeRm({ paragraphs: [{ text: "Content" }] });
+    await ingestPage(buf, "asset-1", "nb-123", store);
+    expect(store.assets.get("asset-1")?.notebookId).toBe("nb-123");
+  });
+
+  it("updates notebook id on conflict", async () => {
+    const store = createFakeStore();
+    const buf = writeRm({ paragraphs: [{ text: "V1" }] });
+    await ingestPage(buf, "asset-1", "nb-old", store);
+    expect(store.assets.get("asset-1")?.notebookId).toBe("nb-old");
+
+    const buf2 = writeRm({ paragraphs: [{ text: "V2" }] });
+    await ingestPage(buf2, "asset-1", "nb-new", store);
+    expect(store.assets.get("asset-1")?.notebookId).toBe("nb-new");
   });
 
   it("keeps old version when new hash arrives", async () => {
@@ -199,11 +251,11 @@ describe("ingestPage", () => {
     const hash2 = hashRmBytes(buf2);
     expect(hash1).not.toBe(hash2);
 
-    const result1 = await ingestPage(buf1, "asset-1", store);
+    const result1 = await ingestPage(buf1, "asset-1", "nb-1", store);
     await persistVersion(result1, store);
     expect(result1.version.sha256).toBe(hash1);
 
-    const result2 = await ingestPage(buf2, "asset-1", store);
+    const result2 = await ingestPage(buf2, "asset-1", "nb-1", store);
     await persistVersion(result2, store);
     expect(result2.version.sha256).toBe(hash2);
 
@@ -218,17 +270,13 @@ describe("addOcrLayers", () => {
   it("skips model when needsModel is false", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Test" }] });
-    const result = await ingestPage(buf, "asset-1", store);
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
     const withoutNeed = { ...result, needsModel: false };
     const ocrCalled = { count: 0 };
-    const withOcr = await addOcrLayers(
-      withoutNeed,
-      async () => {
-        ocrCalled.count++;
-        return { ocr: "mock" };
-      },
-      store,
-    );
+    const withOcr = await addOcrLayers(withoutNeed, async () => {
+      ocrCalled.count++;
+      return { ocr: "mock" };
+    });
     expect(ocrCalled.count).toBe(0);
     expect(withOcr.layers).toEqual(withoutNeed.layers);
   });
@@ -236,37 +284,29 @@ describe("addOcrLayers", () => {
   it("skips model when page is restricted", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "password: secret" }] });
-    const result = await ingestPage(buf, "asset-1", store);
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
     expect(result.version.restricted).toBe(true);
     const ocrCalled = { count: 0 };
-    const withOcr = await addOcrLayers(
-      result,
-      async () => {
-        ocrCalled.count++;
-        return { ocr: "mock" };
-      },
-      store,
-    );
+    const withOcr = await addOcrLayers(result, async () => {
+      ocrCalled.count++;
+      return { ocr: "mock" };
+    });
     expect(ocrCalled.count).toBe(0);
     expect(withOcr.layers).toEqual([]);
   });
 
-  it("adds vision layer when OCR succeeds", async () => {
+  it("adds ocr layer when OCR succeeds", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Clean" }] });
-    const result = await ingestPage(buf, "asset-1", store);
-    const withOcr = await addOcrLayers(
-      result,
-      async () => ({
-        ocr: "Handwritten text from vision model",
-      }),
-      store,
-    );
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
+    const withOcr = await addOcrLayers(result, async () => ({
+      ocr: "Handwritten text from vision model",
+    }));
     expect(withOcr.needsModel).toBe(false);
     expect(withOcr.layers).toHaveLength(2);
     expect(withOcr.layers[0]).toEqual({ provenance: "native", text: "Clean" });
     expect(withOcr.layers[1]).toEqual({
-      provenance: "vision",
+      provenance: "ocr",
       text: "Handwritten text from vision model",
     });
   });
@@ -274,15 +314,11 @@ describe("addOcrLayers", () => {
   it("adds vision_summary layer when summary is provided", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Sketch" }] });
-    const result = await ingestPage(buf, "asset-1", store);
-    const withOcr = await addOcrLayers(
-      result,
-      async () => ({
-        ocr: "Some text",
-        summary: "Layout: diagram with arrows and boxes",
-      }),
-      store,
-    );
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
+    const withOcr = await addOcrLayers(result, async () => ({
+      ocr: "Some text",
+      summary: "Layout: diagram with arrows and boxes",
+    }));
     expect(withOcr.layers).toHaveLength(3);
     expect(withOcr.layers[2]).toEqual({
       provenance: "vision_summary",
@@ -290,19 +326,18 @@ describe("addOcrLayers", () => {
     });
   });
 
-  it("marks restricted when OCR output has credentials and clears text", async () => {
+  it("marks restricted when OCR output has credentials and clears PNG", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Clean input" }] });
-    const result = await ingestPage(buf, "asset-1", store);
-    const withOcr = await addOcrLayers(
-      result,
-      async () => ({
-        ocr: "OCR found: api_key=sk-secret123456789012345678901234567890",
-      }),
-      store,
-    );
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
+    expect(result.version.pngBytes).not.toBeNull();
+
+    const withOcr = await addOcrLayers(result, async () => ({
+      ocr: "OCR found: api_key=sk-secret123456789012345678901234567890",
+    }));
     expect(withOcr.version.restricted).toBe(true);
     expect(withOcr.version.nativeText).toBe("");
+    expect(withOcr.version.pngBytes).toBeNull();
     expect(withOcr.layers).toEqual([]);
     expect(withOcr.needsModel).toBe(false);
   });
@@ -310,14 +345,10 @@ describe("addOcrLayers", () => {
   it("handles OCR failure gracefully", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Test" }] });
-    const result = await ingestPage(buf, "asset-1", store);
-    const withOcr = await addOcrLayers(
-      result,
-      async () => {
-        throw new Error("Model unavailable");
-      },
-      store,
-    );
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
+    const withOcr = await addOcrLayers(result, async () => {
+      throw new Error("Model unavailable");
+    });
     expect(withOcr).toEqual(result);
   });
 });
@@ -326,7 +357,7 @@ describe("persistVersion", () => {
   it("does not persist credential text in restricted versions", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "password: secret" }] });
-    const result = await ingestPage(buf, "asset-1", store);
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
     await persistVersion(result, store);
 
     expect(store.versions.size).toBe(1);
@@ -338,7 +369,7 @@ describe("persistVersion", () => {
   it("persists layers for non-restricted versions", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Safe content" }] });
-    const result = await ingestPage(buf, "asset-1", store);
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
     await persistVersion(result, store);
 
     expect(store.versions.size).toBe(1);
@@ -348,13 +379,40 @@ describe("persistVersion", () => {
       { provenance: "native", text: "Safe content" },
     ]);
   });
+
+  it("does not throw on second persist of same version", async () => {
+    const store = createFakeStore();
+    const buf = writeRm({ paragraphs: [{ text: "Content" }] });
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
+
+    await persistVersion(result, store);
+    expect(store.versions.size).toBe(1);
+
+    await persistVersion(result, store);
+    expect(store.versions.size).toBe(1);
+  });
+
+  it("handles OCR-restricted then persist path", async () => {
+    const store = createFakeStore();
+    const buf = writeRm({ paragraphs: [{ text: "Clean" }] });
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
+    const withOcr = await addOcrLayers(result, async () => ({
+      ocr: "password: leaked",
+    }));
+
+    await persistVersion(withOcr, store);
+    expect(store.versions.size).toBe(1);
+    const version = Array.from(store.versions.values())[0];
+    expect(version.restricted).toBe(true);
+    expect(store.layers.size).toBe(0);
+  });
 });
 
 describe("hideAsset", () => {
   it("hides page without deleting the row", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Content" }] });
-    const result = await ingestPage(buf, "asset-1", store);
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
     await persistVersion(result, store);
 
     expect(store.assets.get("asset-1")?.hidden).toBe(false);
@@ -371,12 +429,13 @@ describe("searchText", () => {
   it("returns matching pages that are not hidden or restricted", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Meeting notes" }] });
-    const result = await ingestPage(buf, "asset-1", store);
+    const result = await ingestPage(buf, "asset-1", "nb-123", store);
     await persistVersion(result, store);
 
     const hits = await store.searchText("meeting", 10);
     expect(hits).toHaveLength(1);
     expect(hits[0].assetId).toBe("asset-1");
+    expect(hits[0].notebookId).toBe("nb-123");
     expect(hits[0].text).toBe("Meeting notes");
     expect(hits[0].provenance).toBe("native");
   });
@@ -384,7 +443,7 @@ describe("searchText", () => {
   it("does not return hidden pages", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "Hidden content" }] });
-    const result = await ingestPage(buf, "asset-1", store);
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
     await persistVersion(result, store);
     await store.hideAsset("asset-1");
 
@@ -395,11 +454,26 @@ describe("searchText", () => {
   it("does not return restricted pages", async () => {
     const store = createFakeStore();
     const buf = writeRm({ paragraphs: [{ text: "password: secret" }] });
-    const result = await ingestPage(buf, "asset-1", store);
+    const result = await ingestPage(buf, "asset-1", "nb-1", store);
     await persistVersion(result, store);
 
     const hits = await store.searchText("secret", 10);
     expect(hits).toHaveLength(0);
+  });
+
+  it("returns latest version of each asset only", async () => {
+    const store = createFakeStore();
+    const buf1 = writeRm({ paragraphs: [{ text: "Version one" }] });
+    const result1 = await ingestPage(buf1, "asset-1", "nb-1", store);
+    await persistVersion(result1, store);
+
+    const buf2 = writeRm({ paragraphs: [{ text: "Version two" }] });
+    const result2 = await ingestPage(buf2, "asset-1", "nb-1", store);
+    await persistVersion(result2, store);
+
+    const hits = await store.searchText("version", 10);
+    expect(hits).toHaveLength(1);
+    expect(hits[0].text).toBe("Version two");
   });
 });
 
