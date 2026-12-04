@@ -322,4 +322,54 @@ describe.skipIf(!hasDatabase)("createPostgresStore with real Postgres", () => {
     const match = hits.find((h) => h.assetId === assetId);
     expect(match).toBeDefined();
   });
+
+  it("embedText failure returns null and chunk is stored without embedding", async () => {
+    const store = createPostgresStore();
+    if (!store) throw new Error("DATABASE_URL not set");
+
+    const failEmbed = async () => null;
+
+    const buf = writeRm({ paragraphs: [{ text: "Test text" }] });
+    const assetId = `test-${Date.now()}-${Math.random()}`;
+    const result = await ingestPage(buf, assetId, "nb-test", store);
+    await persistVersion(result, store, failEmbed);
+
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const postgres = (require("postgres") as { default: typeof import("postgres").default }).default;
+    const checkSql = postgres(process.env.DATABASE_URL!);
+
+    const chunks = await checkSql`
+      SELECT c.embedding FROM page_chunks c
+      JOIN page_versions v ON v.id = c.version_id
+      WHERE v.asset_id = ${assetId}
+    `;
+    expect(chunks.length).toBeGreaterThan(0);
+    expect(chunks[0].embedding).toBeNull();
+  });
+
+  it("restricted versions are never re-OCR'd", async () => {
+    const store = createPostgresStore();
+    if (!store) throw new Error("DATABASE_URL not set");
+
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const postgres = (require("postgres") as { default: typeof import("postgres").default }).default;
+    const checkSql = postgres(process.env.DATABASE_URL!);
+
+    const buf = writeRm({ paragraphs: [{ text: "password=secret123" }] });
+    const assetId = `test-${Date.now()}-${Math.random()}`;
+    const result = await ingestPage(buf, assetId, "nb-test", store);
+    await persistVersion(result, store);
+
+    expect(result.version.restricted).toBe(true);
+
+    const versionId = await checkSql<{ id: string }[]>`
+      SELECT v.id FROM page_versions v WHERE v.asset_id = ${assetId}
+    `;
+    expect(versionId.length).toBe(1);
+
+    const layers = await checkSql<{ provenance: string }[]>`
+      SELECT l.provenance FROM page_text_layers l WHERE l.version_id = ${versionId[0].id}
+    `;
+    expect(layers.length).toBe(0);
+  });
 });

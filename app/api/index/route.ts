@@ -57,17 +57,18 @@ type ProgressStats = {
   done: boolean;
 };
 
-async function resolvePages(doc: Document): Promise<Array<{ pageId: string; rmBytes: Uint8Array }>> {
+async function resolvePagesLazy(
+  doc: Document,
+): Promise<Array<{ pageId: string; hash: string; getBytes: () => Promise<Uint8Array> }>> {
   // shortcut: only process notebooks for now; PDF/EPUB later
   if (doc.fileType !== "notebook") return [];
 
-  const { listDocumentFiles, findRmFile } = await import("@/lib/remarkable");
+  const { listDocumentFiles, findRmFile, getFile } = await import("@/lib/remarkable");
   const files = await listDocumentFiles(doc.hash, doc.id);
 
   const contentEntry = files.find((file) => file.id.endsWith(".content"));
   if (!contentEntry) return [];
 
-  const { getFile } = await import("@/lib/remarkable");
   let content: Record<string, unknown>;
   try {
     content = JSON.parse(new TextDecoder().decode(await getFile(contentEntry))) as Record<string, unknown>;
@@ -80,16 +81,15 @@ async function resolvePages(doc: Document): Promise<Array<{ pageId: string; rmBy
     return [];
   }
 
-  const result: Array<{ pageId: string; rmBytes: Uint8Array }> = [];
+  const result: Array<{ pageId: string; hash: string; getBytes: () => Promise<Uint8Array> }> = [];
   for (const pageId of pages) {
     const rm = findRmFile(files, pageId);
     if (!rm) continue;
-    try {
-      const rmBytes = await getFile(rm);
-      result.push({ pageId, rmBytes });
-    } catch {
-      // skip missing pages
-    }
+    result.push({
+      pageId,
+      hash: rm.hash,
+      getBytes: () => getFile(rm),
+    });
   }
   return result;
 }
@@ -138,10 +138,10 @@ export async function POST(request: Request): Promise<Response> {
   let processedPages = 0;
 
   for (const doc of documents) {
-    const pages = await resolvePages(doc);
+    const pages = await resolvePagesLazy(doc);
     totalPages += pages.length;
 
-    for (const { pageId, rmBytes } of pages) {
+    for (const { pageId, hash, getBytes } of pages) {
       if (limit !== undefined && stats.processed >= limit) {
         stats.remaining = totalPages - processedPages;
         stats.done = false;
@@ -158,44 +158,84 @@ export async function POST(request: Request): Promise<Response> {
       const assetId = `${doc.id}/${pageId}`;
       seenAssets.add(assetId);
 
-      const sha256 = hashRmBytes(rmBytes);
-
-      const existingVersion = await sql<{ id: string; provenance: string }[]>`
-        SELECT v.id, l.provenance
+      // Check if version exists and has OCR using the entry hash before downloading
+      const existingVersion = await sql<{ id: string; restricted: boolean; provenance: string | null }[]>`
+        SELECT v.id, v.restricted, l.provenance
         FROM page_versions v
         LEFT JOIN page_text_layers l ON l.version_id = v.id
-        WHERE v.asset_id = ${assetId} AND v.sha256 = ${sha256}
+        WHERE v.asset_id = ${assetId} AND v.sha256 = ${hash}
       `;
 
       if (existingVersion.length > 0) {
+        const isRestricted = existingVersion[0].restricted;
+        if (isRestricted) {
+          stats.restricted++;
+          continue;
+        }
+
         const hasOcr = existingVersion.some((row) => row.provenance === "ocr");
         if (hasOcr) {
           stats.skipped++;
           continue;
         }
 
-        // Re-OCR existing version: re-render and add missing layers
-        try {
-          const parsed = parseRm(rmBytes);
-          const svg = strokesToSvg(parsed.strokes);
-          const pngBytes = await svgToPng(svg);
+        // Re-OCR: download and process through the same path as new pages
+        const rmBytes = await getBytes();
+        const computedHash = hashRmBytes(rmBytes);
+        if (computedHash !== hash) {
+          // Hash mismatch; use computed hash
+          const recheck = await sql<{ id: string; restricted: boolean }[]>`
+            SELECT v.id, v.restricted FROM page_versions v
+            WHERE v.asset_id = ${assetId} AND v.sha256 = ${computedHash}
+          `;
+          if (recheck.length > 0) {
+            if (recheck[0].restricted) {
+              stats.restricted++;
+            } else {
+              stats.skipped++;
+            }
+            continue;
+          }
+        }
 
-          const { ocr, summary } = await ocrPage(pngBytes);
-          const layers: Array<{ provenance: "native" | "ocr" | "vision" | "vision_summary"; text: string }> = [
-            { provenance: "ocr", text: ocr },
-          ];
-          if (summary) {
-            layers.push({ provenance: "vision_summary", text: summary });
+        try {
+          let result = await ingestPage(rmBytes, assetId, doc.id, store);
+
+          if (result.version.restricted) {
+            await persistVersion(result, store);
+            // Mark existing version as restricted
+            await sql`UPDATE page_versions SET restricted = true WHERE id = ${existingVersion[0].id}`;
+            await sql`DELETE FROM page_chunks WHERE version_id = ${existingVersion[0].id}`;
+            await sql`DELETE FROM page_text_layers WHERE version_id = ${existingVersion[0].id}`;
+            stats.restricted++;
+            continue;
           }
 
-          await store.putLayers(existingVersion[0].id, layers, embedText);
-          stats.processed++;
+          if (result.needsModel && result.version.pngBytes) {
+            result = await addOcrLayers(result, ocrPage);
+          }
+
+          if (result.version.restricted) {
+            await persistVersion(result, store);
+            await sql`UPDATE page_versions SET restricted = true WHERE id = ${existingVersion[0].id}`;
+            await sql`DELETE FROM page_chunks WHERE version_id = ${existingVersion[0].id}`;
+            await sql`DELETE FROM page_text_layers WHERE version_id = ${existingVersion[0].id}`;
+            stats.restricted++;
+          } else {
+            // Add layers to existing version
+            await store.putLayers(existingVersion[0].id, result.layers, embedText);
+            stats.processed++;
+          }
           continue;
         } catch {
           stats.failed++;
           continue;
         }
       }
+
+      // New version: download and process
+      const rmBytes = await getBytes();
+      const computedHash = hashRmBytes(rmBytes);
 
       try {
         let result = await ingestPage(rmBytes, assetId, doc.id, store);

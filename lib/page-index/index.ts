@@ -44,13 +44,13 @@ export type PageStore = {
   putLayers(
     versionId: string,
     layers: TextLayer[],
-    embedFn?: (text: string) => Promise<number[]>,
+    embedFn?: (text: string) => Promise<number[] | null>,
   ): Promise<void>;
   hideAsset(assetId: string): Promise<void>;
   searchText(
     query: string,
     limit: number,
-    embedFn?: (text: string) => Promise<number[]>,
+    embedFn?: (text: string) => Promise<number[] | null>,
   ): Promise<
     Array<{
       assetId: string;
@@ -151,7 +151,7 @@ export async function addOcrLayers(
 export async function persistVersion(
   result: IngestResult,
   store: PageStore,
-  embedFn?: (text: string) => Promise<number[]>,
+  embedFn?: (text: string) => Promise<number[] | null>,
 ): Promise<void> {
   const pngBytes = result.needsModel ? null : result.version.pngBytes;
   const versionId = await store.putVersion(
@@ -269,7 +269,7 @@ export function createPostgresStore(): PageStore | null {
     async putLayers(
       versionId: string,
       layers: TextLayer[],
-      embedFn?: (text: string) => Promise<number[]>,
+      embedFn?: (text: string) => Promise<number[] | null>,
     ): Promise<void> {
       await sql.begin(async (tx) => {
         const existing = await tx`
@@ -296,7 +296,7 @@ export function createPostgresStore(): PageStore | null {
             }
           }
 
-          if (embedding) {
+          if (embedding && embedding.length === 1536) {
             await tx`
               INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector, embedding)
               VALUES (${chunkId}, ${versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}), ${JSON.stringify(embedding)}::vector)
@@ -318,7 +318,7 @@ export function createPostgresStore(): PageStore | null {
     async searchText(
       query: string,
       limit: number,
-      embedFn?: (text: string) => Promise<number[]>,
+      embedFn?: (text: string) => Promise<number[] | null>,
     ): Promise<
       Array<{
         assetId: string;
@@ -327,7 +327,9 @@ export function createPostgresStore(): PageStore | null {
         provenance: string;
       }>
     > {
-      if (!embedFn) {
+      const embedding = embedFn ? await embedFn(query) : null;
+
+      if (!embedding || embedding.length !== 1536) {
         const result = await sql`
           WITH latest_versions AS (
             SELECT DISTINCT ON (v.asset_id)
@@ -360,8 +362,6 @@ export function createPostgresStore(): PageStore | null {
           provenance: String(row.provenance),
         }));
       }
-
-      const embedding = await embedFn(query);
 
       // RRF: merge keyword and vector ranks with k=60
       const result = await sql`

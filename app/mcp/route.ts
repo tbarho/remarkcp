@@ -186,7 +186,7 @@ const mcp = createMcpHandler(
               };
             }
 
-            let embedFn: ((text: string) => Promise<number[]>) | undefined;
+            let embedFn: ((text: string) => Promise<number[] | null>) | undefined;
             try {
               embedFn = embedText;
             } catch {

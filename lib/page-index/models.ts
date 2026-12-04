@@ -30,12 +30,13 @@ export async function ocrPage(pngBytes: Uint8Array): Promise<{ ocr: string; summ
   return result.object;
 }
 
-export async function embedText(text: string): Promise<number[]> {
+export async function embedText(text: string): Promise<number[] | null> {
   const { embedMany } = await import("ai");
   try {
     const result = await embedMany({ model: "openai/text-embedding-3-small", values: [text] });
-    return result.embeddings[0] ?? [];
+    const embedding = result.embeddings[0];
+    return embedding?.length === 1536 ? embedding : null;
   } catch {
-    return [];
+    return null;
   }
 }
