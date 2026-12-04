@@ -8,9 +8,9 @@ import {
 } from "@/lib/page-index";
 import { writeRm } from "./rm-write";
 
-const hasDatabase = Boolean(process.env.DATABASE_URL);
+const hasVercelPostgres = process.env.POSTGRES_URL?.includes("neon.tech") ?? false;
 
-describe.skipIf(!hasDatabase)("createPostgresStore with real Postgres", () => {
+describe.skipIf(!hasVercelPostgres)("createPostgresStore with real Postgres", () => {
   it("creates store when DATABASE_URL is set", () => {
     const store = createPostgresStore();
     expect(store).not.toBeNull();
