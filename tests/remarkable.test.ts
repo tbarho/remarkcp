@@ -114,6 +114,7 @@ describe("reMarkable client", () => {
         parent: "",
         lastModified: "2023-11-14T22:13:20.000Z",
         fileType: "pdf",
+        files: expect.any(Array),
       },
       {
         id: FOLDER_ID,
@@ -123,6 +124,7 @@ describe("reMarkable client", () => {
         parent: "",
         lastModified: "2023-11-14T22:13:21.000Z",
         fileType: "",
+        files: expect.any(Array),
       },
     ]);
 
