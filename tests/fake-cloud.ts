@@ -21,7 +21,7 @@ export type Request = {
 export type Seed = {
   id: string;
   meta: Record<string, unknown> | string;
-  files?: Record<string, string>;
+  files?: Record<string, string | Uint8Array>;
   // Schema of this item's docSchema. "4" is the rmapi-js shape: header
   // 0:<id>:N:S, root line type 0, hash = sha256 of the body.
   schema?: "3" | "4";
@@ -61,7 +61,7 @@ export function fakeCloud(seeds: Seed[], options: { rootSchema?: "3" | "4" } = {
   const requests: Request[] = [];
   const state = { hash: "", generation: 7, conflicts: 0, rejected: [] as string[] };
 
-  const put = (bytes: Buffer | string) => {
+  const put = (bytes: Uint8Array | string) => {
     const buf = Buffer.from(bytes);
     const hash = sha256(buf);
     blobs.set(hash, buf);
@@ -69,7 +69,7 @@ export function fakeCloud(seeds: Seed[], options: { rootSchema?: "3" | "4" } = {
   };
 
   const entries = seeds.map((seed) => {
-    const files: Record<string, string> = {
+    const files: Record<string, string | Uint8Array> = {
       [`${seed.id}.metadata`]:
         typeof seed.meta === "string" ? seed.meta : JSON.stringify(seed.meta),
       ...seed.files,

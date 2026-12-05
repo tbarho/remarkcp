@@ -54,6 +54,7 @@ const CONTENT_CONCURRENCY = 8;
 // Same cap as getFile; larger pages are marked unsupported without a download.
 const MAX_RM_BYTES = 50 * 1024 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const RM_HEADER = /^reMarkable \.lines file, version=(\d+)/;
 
 type Stats = {
   processed: number;
@@ -232,10 +233,17 @@ async function indexPage(
   rmFile: FileEntry,
   deadline: number,
 ): Promise<Outcome> {
+  // One log line per page marked, so prod shows why: ids, hashes, sizes and codes only.
+  const marked = (outcome: "restricted" | "unsupported", reason: string, extra: object = {}) => {
+    console.warn(
+      JSON.stringify({ event: "index_page_marked", outcome, reason, assetId, entryHash: rmFile.hash, size: rmFile.size, ...extra }),
+    );
+    return outcome;
+  };
   if (rmFile.size > MAX_RM_BYTES) {
     const ref = { assetId, notebookId, sha256: rmFile.hash, entryHash: rmFile.hash };
     await failVersion(sql, ref, true);
-    return "unsupported";
+    return marked("unsupported", "oversize");
   }
   const rmBytes = await download(rmFile);
   const ref: VersionRef = {
@@ -248,13 +256,14 @@ async function indexPage(
   // Entry hash and bytes disagree but the bytes are known: record the entry
   // hash as an alias so the next pass skips the download.
   const known = versions.get(`${assetId}:${ref.sha256}`);
+  const ids = { sha256: ref.sha256, bytes: rmBytes.length };
   if (known?.restricted) {
     await restrictVersion(sql, ref);
-    return "restricted";
+    return marked("restricted", "known_restricted", ids);
   }
   if (known?.unsupported) {
     await failVersion(sql, ref, true);
-    return "unsupported";
+    return marked("unsupported", "known_unsupported", ids);
   }
   if (known?.hasOcr) {
     await putVersion(sql, ref, null);
@@ -268,11 +277,17 @@ async function indexPage(
     // Unparseable (e.g. pre-v6) or too large to render: fails the same way every time.
     if (!(err instanceof RmError)) throw err;
     await failVersion(sql, ref, true);
-    return "unsupported";
+    // Header version only, never page content: tells pre-v6 pages from parser gaps.
+    const header = RM_HEADER.exec(new TextDecoder().decode(rmBytes.subarray(0, 43)));
+    return marked("unsupported", "rm_error", {
+      ...ids,
+      error: err.message,
+      rmVersion: header ? Number(header[1]) : null,
+    });
   }
   if (!page) {
     await restrictVersion(sql, ref);
-    return "restricted";
+    return marked("restricted", "credentials", ids);
   }
 
   // Started before the soft deadline, so the page may use time up to the hard limit.
@@ -281,13 +296,15 @@ async function indexPage(
   try {
     ocr = await ocrPage(page.pngBytes, timeout(hardLimit, MODEL_TIMEOUT_MS));
   } catch (err) {
-    if (modelRejected(err) && (await failVersion(sql, ref, false))) return "unsupported";
+    if (modelRejected(err) && (await failVersion(sql, ref, false))) {
+      return marked("unsupported", "model_rejected", ids);
+    }
     throw err;
   }
   const layers = withOcr(page.layers, ocr);
   if (!layers) {
     await restrictVersion(sql, ref);
-    return "restricted";
+    return marked("restricted", "ocr_credentials", ids);
   }
 
   // Embeddings are computed before any transaction opens, with their own budget.

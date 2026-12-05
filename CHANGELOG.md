@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- `/api/index` logs one JSON `console.warn` line (ids, hashes, sizes, reason code, `.rm` header version; no page text) per page it marks unsupported or restricted; `scripts/reset-unsupported.sql` clears single-failure unsupported marks so those pages are retried.
 - `read_document` and `render_page` find notebook ink at `<documentUuid>/<pageUuid>.rm`, not only a bare `<pageUuid>.rm`.
 - Per-document file indexes use `rm-filename: <id>.docSchema`; the live API returns 400 for `index`.
 - CRDT text order expands runs to per-character ids and sorts with left and right ids.
