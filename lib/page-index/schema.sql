@@ -1,4 +1,6 @@
--- Page index for OCR and search of reMarkable page content
+-- Page index for OCR and search of reMarkable page content.
+-- Idempotent migration: apply with `psql "$DATABASE_URL" -f lib/page-index/schema.sql`.
+-- /api/index does not run DDL; it returns 503 until this has been applied.
 
 CREATE EXTENSION IF NOT EXISTS vector;
 
@@ -35,8 +37,7 @@ CREATE TABLE IF NOT EXISTS page_text_layers (
   provenance TEXT NOT NULL,
   text TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  CHECK(provenance IN ('native', 'ocr', 'vision', 'vision_summary')),
-  UNIQUE(version_id, provenance)
+  CHECK(provenance IN ('native', 'ocr', 'vision', 'vision_summary'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_page_text_layers_version ON page_text_layers(version_id);
@@ -48,12 +49,17 @@ CREATE TABLE IF NOT EXISTS page_chunks (
   layer_id TEXT NOT NULL REFERENCES page_text_layers(id),
   text TEXT NOT NULL,
   tsvector tsvector,
-  embedding vector(1536),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE(layer_id)
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX IF NOT EXISTS idx_page_chunks_version ON page_chunks(version_id);
 CREATE INDEX IF NOT EXISTS idx_page_chunks_layer ON page_chunks(layer_id);
 CREATE INDEX IF NOT EXISTS idx_page_chunks_tsvector ON page_chunks USING gin(tsvector);
+
+-- Upgrades for tables created by an earlier version of this file
+-- entry_hash: cloud entry hash the version was fetched under, if it differs from sha256
+ALTER TABLE page_versions ADD COLUMN IF NOT EXISTS entry_hash TEXT;
+ALTER TABLE page_chunks ADD COLUMN IF NOT EXISTS embedding vector(1536);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_page_text_layers_version_provenance ON page_text_layers(version_id, provenance);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_page_chunks_layer ON page_chunks(layer_id);
 CREATE INDEX IF NOT EXISTS idx_page_chunks_embedding ON page_chunks USING hnsw(embedding vector_cosine_ops);

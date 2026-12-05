@@ -1,14 +1,16 @@
-// Shared credential screening for native and OCR text
-// Patterns: Bearer tokens, passwords, AWS keys, GitHub tokens, Slack tokens, JWT, SSH keys, PINs
+// One screen for every stored text: native .rm text, OCR and vision summary.
 const CRED_PATTERNS = [
-  /Bearer\s+[A-Za-z0-9_\-+=.]+/i, // Bearer <space> token
-  /\b(?:password|passwd|pwd|pw|pin|passcode)\s*[:=is]\s*\S+/i, // password variants with word boundary
-  /\bAKIA[0-9A-Z]{16}\b/, // AWS access key
-  /\b(?:ghp|github_pat)_[A-Za-z0-9_]{10,}\b/, // GitHub tokens
-  /\bxox[bp]-[A-Za-z0-9_-]{10,}\b/, // Slack tokens
-  /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/, // JWT
-  /-----BEGIN[A-Z ]+PRIVATE KEY-----/, // PEM private keys
-  /(?:token|secret|api[_-]?key)\s*[:=]\s*\S+/i, // generic secrets
+  /\b(?:password|passwd|pwd|pw|pin|passcode)\s*(?:[:=]|\bis\b)\s*\S+/i,
+  /(?:token|secret|api[_-]?key)\s*[:=]\s*\S+/i,
+  /\bbearer\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{8,}/i,
+  /\bsk-[A-Za-z0-9_-]{20,}/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /\b(?:ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{20,}/,
+  /\bxox[abpr]-[A-Za-z0-9-]{10,}/,
+  /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/,
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
+  /\b[0-9]{13,19}\b/,
+  /\b[0-9]{3}[- ][0-9]{2}[- ][0-9]{4}\b/,
 ];
 
 export function hasCredentials(text: string): boolean {

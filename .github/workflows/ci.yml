@@ -31,6 +31,7 @@ jobs:
       - run: psql "$DATABASE_URL" -f lib/page-index/schema.sql
       - run: pnpm typecheck
       - run: pnpm lint
-      - run: pnpm test
+      - run: pnpm test:coverage
       - run: pnpm build
+      - run: grep -q index_bg.wasm .next/server/app/api/index/route.js.nft.json
       - run: pnpm smoke:render

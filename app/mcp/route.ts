@@ -1,7 +1,8 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import { createMcpHandler } from "mcp-handler";
 import { z } from "zod";
 import { version } from "../../package.json";
+import { authorize } from "../../lib/auth";
+import { searchPages } from "../../lib/page-index/search";
 import {
   RemarkableError,
   checkConnection,
@@ -176,34 +177,7 @@ const mcp = createMcpHandler(
         },
         async ({ query, limit }) => {
           try {
-            const { createPostgresStore } = await import("@/lib/page-index");
-            const { embedText } = await import("@/lib/page-index/models");
-            const store = createPostgresStore();
-            if (!store) {
-              return {
-                content: [{ type: "text" as const, text: JSON.stringify({ error: "unavailable" }) }],
-                isError: true,
-              };
-            }
-
-            let embedFn: ((text: string) => Promise<number[] | null>) | undefined;
-            try {
-              embedFn = embedText;
-            } catch {
-              // fall back to keyword search
-            }
-
-            const results = await store.searchText(query, limit ?? 10, embedFn);
-            const hits = results.map((hit) => {
-              const [notebookId, pageId] = hit.assetId.split("/");
-              return {
-                notebookId,
-                pageId,
-                provenance: hit.provenance,
-                snippet: hit.text.length > 300 ? `${hit.text.slice(0, 297)}...` : hit.text,
-              };
-            });
-
+            const hits = await searchPages(query, limit ?? 10);
             return toolResult(hits);
           } catch (err) {
             return toolError(err);
@@ -214,38 +188,6 @@ const mcp = createMcpHandler(
   },
   { serverInfo: { name: "remarkcp", version } },
 );
-
-function unauthorized(): Response {
-  return new Response("Unauthorized", {
-    status: 401,
-    headers: { "WWW-Authenticate": "Bearer" },
-  });
-}
-
-function tokensEqual(a: string, b: string): boolean {
-  const left = createHash("sha256").update(a).digest();
-  const right = createHash("sha256").update(b).digest();
-  return timingSafeEqual(left, right);
-}
-
-function authorize(request: Request): Response | null {
-  const secret = process.env.REMARKCP_AUTH_SECRET;
-  if (!secret) {
-    return new Response("Service Unavailable", { status: 503 });
-  }
-
-  const header = request.headers.get("authorization");
-  if (!header) return unauthorized();
-
-  const space = header.indexOf(" ");
-  const scheme = space === -1 ? header : header.slice(0, space);
-  const token = space === -1 ? "" : header.slice(space + 1);
-  if (scheme.toLowerCase() !== "bearer" || !token || !tokensEqual(token, secret)) {
-    return unauthorized();
-  }
-
-  return null;
-}
 
 async function handle(request: Request): Promise<Response> {
   return authorize(request) ?? mcp(request);

@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { RmError, parseRm, strokesToSvg, type RmStroke } from "../rm";
 
-export { parseRm, strokesToSvg };
-
 const AUTH_HOST = "https://webapp-prod.cloud.remarkable.engineering";
 const DEVICE_TOKEN_URL = `${AUTH_HOST}/token/json/2/device/new`;
 const USER_TOKEN_URL = `${AUTH_HOST}/token/json/2/user/new`;
@@ -185,7 +183,7 @@ export async function listDocumentFiles(
   return parseIndex(await res.text());
 }
 
-async function mapLimit<T, R>(
+export async function mapLimit<T, R>(
   items: T[],
   limit: number,
   fn: (item: T) => Promise<R>,
@@ -219,19 +217,35 @@ async function loadRootIndex(): Promise<FileEntry[]> {
 }
 
 export async function listDocuments(): Promise<Document[]> {
+  return (await listLibrary()).documents;
+}
+
+// complete is false when any root entry could not be read (404 or unparseable);
+// deleted entries do not count against it.
+export async function listLibrary(): Promise<{
+  documents: Document[];
+  complete: boolean;
+}> {
   const loaded = await mapLimit(
     await loadRootIndex(),
     LIST_CONCURRENCY,
     loadDocument,
   );
-  return loaded.filter((doc): doc is Document => doc !== null);
+  return {
+    documents: loaded.filter(
+      (doc): doc is Document => doc !== null && doc !== "deleted",
+    ),
+    complete: loaded.every((doc) => doc !== null),
+  };
 }
 
 function isNotFound(err: unknown): boolean {
   return err instanceof RemarkableError && err.status === 404;
 }
 
-async function loadDocument(entry: FileEntry): Promise<Document | null> {
+async function loadDocument(
+  entry: FileEntry,
+): Promise<Document | "deleted" | null> {
   let files: FileEntry[];
   try {
     const res = await storageGet(blobUrl(entry.hash), {
@@ -263,7 +277,7 @@ async function loadDocument(entry: FileEntry): Promise<Document | null> {
     if (isNotFound(err)) return null;
     throw err;
   }
-  if (metadata.deleted === true) return null;
+  if (metadata.deleted === true) return "deleted";
 
   const type =
     typeof metadata.type === "string" ? metadata.type : "DocumentType";

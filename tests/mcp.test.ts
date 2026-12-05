@@ -3,7 +3,10 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET, POST } from "@/app/mcp/route";
 import { resetRemarkableClient } from "@/lib/remarkable";
+import { searchPages } from "@/lib/page-index/search";
 import { writeLine, writeRm } from "./rm-write";
+
+vi.mock("@/lib/page-index/search", () => ({ searchPages: vi.fn() }));
 
 const SECRET = "test-secret";
 const URL = "http://localhost/mcp";
@@ -120,18 +123,47 @@ describe("/mcp", () => {
         tools: { name: string; annotations?: { readOnlyHint?: boolean } }[];
       }
     ).tools;
-    const toolNames = tools.map((tool) => tool.name).sort();
-    expect(toolNames).toContain("list_documents");
-    expect(toolNames).toContain("read_document");
-    expect(toolNames).toContain("render_page");
-    expect(toolNames).toContain("search_documents");
-    expect(toolNames).toContain("status");
-    // search_pages is included when DATABASE_URL is set
+    expect(tools.map((tool) => tool.name).sort()).toEqual([
+      "list_documents",
+      "read_document",
+      "render_page",
+      "search_documents",
+      ...(process.env.DATABASE_URL ? ["search_pages"] : []),
+      "status",
+    ]);
     const byName = Object.fromEntries(tools.map((tool) => [tool.name, tool]));
     expect(byName.list_documents.annotations?.readOnlyHint).toBe(true);
     expect(byName.read_document.annotations?.readOnlyHint).toBe(true);
     expect(byName.render_page.annotations?.readOnlyHint).toBe(true);
     expect(byName.search_documents.annotations?.readOnlyHint).toBe(true);
+  });
+
+  it("search_pages returns hits and maps failures to unavailable", async () => {
+    const saved = process.env.DATABASE_URL;
+    process.env.DATABASE_URL = "postgres://u:p@db.invalid:5432/app";
+    try {
+      const hit = { notebookId: "nb1", pageId: "p1", provenance: "ocr", snippet: "groceries" };
+      vi.mocked(searchPages).mockResolvedValueOnce([hit]);
+      const call = (id: number, args: Record<string, unknown>) =>
+        post(
+          { jsonrpc: "2.0", id, method: "tools/call", params: { name: "search_pages", arguments: args } },
+          { authorization: `Bearer ${SECRET}` },
+        );
+
+      const ok = parseRpc(await (await call(1, { query: "groceries" })).text());
+      const okContent = (ok.result as { content: { text: string }[] }).content;
+      expect(JSON.parse(okContent[0].text)).toEqual([hit]);
+      expect(searchPages).toHaveBeenCalledWith("groceries", 10);
+
+      vi.mocked(searchPages).mockRejectedValueOnce(new Error("connection refused postgres://secret"));
+      const bad = parseRpc(await (await call(2, { query: "x", limit: 3 })).text());
+      const badResult = bad.result as { isError: boolean; content: { text: string }[] };
+      expect(badResult.isError).toBe(true);
+      expect(JSON.parse(badResult.content[0].text)).toEqual({ error: "unavailable" });
+      expect(searchPages).toHaveBeenLastCalledWith("x", 3);
+    } finally {
+      process.env.DATABASE_URL = saved;
+    }
   });
 
   it("calls status without exposing the reMarkable token", async () => {
@@ -153,15 +185,15 @@ describe("/mcp", () => {
     const body = parseRpc(await res.text());
     const content = (body.result as { content: { type: string; text: string }[] }).content;
     const payload = JSON.parse(content[0].text) as Record<string, unknown>;
-    expect(payload).toMatchObject({
+    expect(payload).toEqual({
       name: "remarkcp",
       version: "0.1.0",
       readOnly: true,
       remarkableTokenConfigured: true,
       remarkableConnected: true,
       remarkableError: null,
+      pageSearchAvailable: Boolean(process.env.DATABASE_URL),
     });
-    expect(payload).toHaveProperty("pageSearchAvailable");
     expect(JSON.stringify(payload)).not.toContain("must-not-appear");
     expect(JSON.stringify(payload)).not.toContain("fixture-user-token");
   });

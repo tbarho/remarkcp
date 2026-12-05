@@ -38,6 +38,8 @@ The MCP endpoint is `http://localhost:3000/mcp`.
 | --- | --- | --- |
 | `REMARKCP_AUTH_SECRET` | Yes | Shared secret for bearer auth. If unset or empty, `/mcp` returns 503. |
 | `REMARKABLE_TOKEN` | No | Device token from `pnpm register`. `status` probes the cloud and returns `remarkableConnected` plus a short error class (`unconfigured`, `unauthorized`, or `unavailable`). Never a token or raw response. |
+| `DATABASE_URL` | No | Postgres with pgvector. Enables `search_pages` and `POST /api/index`. |
+| `BLOB_STORE_ID` | No | When set, `/api/index` stores a private PNG per page in Vercel Blob. |
 
 ## Tools
 
@@ -49,6 +51,14 @@ All tools are read only. Cloud errors return a short class (`unconfigured`, `una
 - `read_document`: required `id`. Optional `pages` (a range like `1-3`, max 20 pages per call). A cut range sets `truncated` and `nextPage`. Returns page count plus per-page text and highlights. Notebooks use typed text from `.rm` pages. PDFs add extracted text. EPUB text extraction is unsupported; highlights still return.
 - `render_page`: required `id` and `page` (1-based). Returns a PNG of the page (max 1200 px tall) as inline image content. Notebooks draw ink strokes. PDF and EPUB pages show annotation strokes on white; the PDF background is not included.
 - `search_pages`: search handwriting and typed text in notebook pages. Required `query`. Optional `limit` (default 10, max 20). Returns per hit: notebook id, page id, provenance (`native`, `ocr`, `vision_summary`), and a text snippet (max 300 chars). Does not return restricted content. Only available when `DATABASE_URL` is set.
+
+## Page index
+
+1. Apply the schema once, and again after upgrades: `psql "$DATABASE_URL" -f lib/page-index/schema.sql`. `/api/index` never runs DDL and returns 503 `schema_missing` until this is done.
+2. `POST /api/index` with `Authorization: Bearer <REMARKCP_AUTH_SECRET>` and an optional JSON body `{"limit": n}` (max pages to download). Each call walks the library, OCRs new or changed notebook pages with `google/gemini-2.5-flash` and embeds them with `openai/text-embedding-3-small` through Vercel AI Gateway, and returns `{processed, skipped, restricted, failed, documentsRemaining, done}`.
+3. Repeat the POST until `done` is `true`. Already indexed pages cost no download. A second concurrent call returns 409.
+
+Pages whose typed text, OCR or summary looks like a credential are stored as restricted: no text, no PNG, never sent to a model again. Page images are sent to the OCR model before the OCR text is screened. Pages of notebooks that were deleted or moved to the trash are hidden from search only after a walk that read every document without errors.
 
 ## Example
 

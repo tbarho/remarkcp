@@ -1,4 +1,4 @@
-import { generateObject } from "ai";
+import { embedMany, generateObject } from "ai";
 import { z } from "zod";
 
 const ocrSchema = z.object({
@@ -19,10 +19,7 @@ export async function ocrPage(
       {
         role: "user",
         content: [
-          {
-            type: "image",
-            image: pngBytes,
-          },
+          { type: "image", image: pngBytes },
           {
             type: "text",
             text: "Return ocr (verbatim handwriting transcription) and summary (one index line plus a short layout description when the page is a sketch/diagram).",
@@ -31,12 +28,14 @@ export async function ocrPage(
       },
     ],
   });
-
   return result.object;
 }
 
-export async function embedText(text: string, abortSignal?: AbortSignal): Promise<number[] | null> {
-  const { embedMany } = await import("ai");
+// Embedding failure is never fatal: callers store the chunk without a vector.
+export async function embedText(
+  text: string,
+  abortSignal?: AbortSignal,
+): Promise<number[] | null> {
   try {
     const result = await embedMany({
       model: "openai/text-embedding-3-small",

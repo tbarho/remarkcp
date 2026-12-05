@@ -7,5 +7,17 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // Postgres-backed suites share one database.
+    fileParallelism: false,
+    coverage: {
+      provider: "v8",
+      include: [
+        "app/api/index/route.ts",
+        "lib/auth.ts",
+        "lib/page-index/**/*.ts",
+      ],
+      reporter: [["text", { skipFull: false }]],
+      thresholds: { lines: 100, branches: 100, functions: 100, statements: 100 },
+    },
   },
 });

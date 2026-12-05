@@ -1,425 +1,184 @@
 import { createHash, randomUUID } from "node:crypto";
-import { parseRm, strokesToSvg } from "../rm";
-import { svgToPng } from "../rm/png";
+import { del, put } from "@vercel/blob";
 import postgres from "postgres";
+import type { TextLayer } from "./prepare";
 
-export class PageIndexError extends Error {
-  constructor(
-    readonly code: "unavailable" | "restricted" | "already_indexed" | "unconfigured",
-    message = code,
-  ) {
-    super(message);
-    this.name = "PageIndexError";
-  }
-}
+export type Sql = postgres.Sql;
 
-export type PageVersion = {
+export type VersionState = { restricted: boolean; hasOcr: boolean };
+
+export type VersionRef = {
   assetId: string;
+  notebookId: string;
   sha256: string;
-  pngBytes: Uint8Array | null;
-  nativeText: string;
-  restricted: boolean;
+  // Cloud entry hash the bytes were fetched under; normally equal to sha256.
+  entryHash: string;
 };
 
-export type TextLayer = {
-  provenance: "native" | "ocr" | "vision" | "vision_summary";
-  text: string;
-};
-
-export type IngestResult = {
-  version: PageVersion;
-  layers: TextLayer[];
-  needsModel: boolean;
-};
-
-export type PageStore = {
-  hasVersion(assetId: string, sha256: string): Promise<boolean>;
-  putAsset(assetId: string, notebookId: string): Promise<void>;
-  putVersion(
-    assetId: string,
-    sha256: string,
-    pngBytes: Uint8Array | null,
-    restricted: boolean,
-  ): Promise<string>;
-  putLayers(
-    versionId: string,
-    layers: TextLayer[],
-    embedFn?: (text: string) => Promise<number[] | null>,
-  ): Promise<void>;
-  hideAsset(assetId: string): Promise<void>;
-  searchText(
-    query: string,
-    limit: number,
-    embedFn?: (text: string) => Promise<number[] | null>,
-  ): Promise<
-    Array<{
-      assetId: string;
-      notebookId: string;
-      text: string;
-      provenance: string;
-    }>
-  >;
-  deleteBlob?(key: string): Promise<void>;
-};
-
-import { hasCredentials } from "./credentials";
+export type EmbeddedLayer = TextLayer & { embedding: number[] | null };
 
 export function hashRmBytes(rmBytes: Uint8Array): string {
   return createHash("sha256").update(rmBytes).digest("hex");
 }
 
-export async function ingestPage(
-  rmBytes: Uint8Array,
-  assetId: string,
-  notebookId: string,
-  store: PageStore,
-): Promise<IngestResult> {
-  const sha256 = hashRmBytes(rmBytes);
+let sqlInstance: Sql | null = null;
 
-  await store.putAsset(assetId, notebookId);
-
-  if (await store.hasVersion(assetId, sha256)) {
-    throw new PageIndexError("already_indexed");
+export function getSql(): Sql | null {
+  const url = process.env.DATABASE_URL;
+  if (!url) return null;
+  if (!sqlInstance) {
+    const host = new URL(url).hostname;
+    const local = host === "localhost" || host === "127.0.0.1" || host === "[::1]";
+    sqlInstance = postgres(url, {
+      max: 3,
+      prepare: false,
+      ssl: local ? false : "verify-full",
+    });
   }
-
-  const parsed = parseRm(rmBytes);
-  const nativeText = parsed.text;
-
-  if (hasCredentials(nativeText)) {
-    return {
-      version: { assetId, sha256, pngBytes: null, nativeText: "", restricted: true },
-      layers: [],
-      needsModel: false,
-    };
-  }
-
-  const svg = strokesToSvg(parsed.strokes);
-  const pngBytes = await svgToPng(svg);
-
-  return {
-    version: { assetId, sha256, pngBytes, nativeText, restricted: false },
-    layers: [{ provenance: "native", text: nativeText }],
-    needsModel: true,
-  };
-}
-
-export async function addOcrLayers(
-  result: IngestResult,
-  ocrFn: (pngBytes: Uint8Array) => Promise<{ ocr: string; summary?: string }>,
-): Promise<IngestResult> {
-  if (!result.needsModel || result.version.restricted || !result.version.pngBytes) {
-    return result;
-  }
-
-  try {
-    const { ocr, summary } = await ocrFn(result.version.pngBytes);
-
-    const allText = [ocr, summary].filter(Boolean).join(" ");
-    if (hasCredentials(allText)) {
-      return {
-        ...result,
-        version: { ...result.version, pngBytes: null, nativeText: "", restricted: true },
-        layers: [],
-        needsModel: false,
-      };
-    }
-
-    const layers: TextLayer[] = [
-      ...result.layers,
-      { provenance: "ocr", text: ocr },
-    ];
-
-    if (summary) {
-      layers.push({ provenance: "vision_summary", text: summary });
-    }
-
-    return { ...result, layers, needsModel: false };
-  } catch {
-    return { ...result, version: { ...result.version, pngBytes: null } };
-  }
-}
-
-export async function persistVersion(
-  result: IngestResult,
-  store: PageStore,
-  embedFn?: (text: string) => Promise<number[] | null>,
-): Promise<void> {
-  const pngBytes = result.needsModel ? null : result.version.pngBytes;
-  const versionId = await store.putVersion(
-    result.version.assetId,
-    result.version.sha256,
-    pngBytes,
-    result.version.restricted,
-  );
-
-  if (result.layers.length > 0) {
-    await store.putLayers(versionId, result.layers, embedFn);
-  }
-}
-
-let sqlInstance: ReturnType<typeof postgres> | null = null;
-
-export function getSqlInstance(): ReturnType<typeof postgres> | null {
   return sqlInstance;
 }
 
-export function createPostgresStore(): PageStore | null {
-  if (!process.env.DATABASE_URL) return null;
+function blobEnabled(): boolean {
+  return Boolean(process.env.BLOB_STORE_ID);
+}
 
-  if (!sqlInstance) {
-    const hostname = new URL(process.env.DATABASE_URL).hostname;
-    const isLocalhost = hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1";
+export async function schemaReady(sql: Sql): Promise<boolean> {
+  const [row] = await sql<{ ready: boolean }[]>`
+    SELECT EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = current_schema()
+        AND table_name = 'page_versions' AND column_name = 'entry_hash'
+    ) AS ready
+  `;
+  return row.ready;
+}
 
-    sqlInstance = postgres(process.env.DATABASE_URL, {
-      max: 3,
-      prepare: false,
-      ssl: isLocalhost ? false : "verify-full",
-    });
+// Keyed by `${assetId}:${hash}` for both sha256 and entry_hash.
+export async function loadVersions(sql: Sql): Promise<Map<string, VersionState>> {
+  const rows = await sql<
+    { asset_id: string; sha256: string; entry_hash: string | null; restricted: boolean; has_ocr: boolean }[]
+  >`
+    SELECT v.asset_id, v.sha256, v.entry_hash, v.restricted,
+      EXISTS (
+        SELECT 1 FROM page_text_layers l
+        WHERE l.version_id = v.id AND l.provenance = 'ocr'
+      ) AS has_ocr
+    FROM page_versions v
+  `;
+  const map = new Map<string, VersionState>();
+  for (const row of rows) {
+    const state = { restricted: row.restricted, hasOcr: row.has_ocr };
+    map.set(`${row.asset_id}:${row.sha256}`, state);
+    if (row.entry_hash) map.set(`${row.asset_id}:${row.entry_hash}`, state);
   }
+  return map;
+}
 
-  const sql = sqlInstance;
+async function putAsset(sql: Sql, assetId: string, notebookId: string): Promise<void> {
+  await sql`
+    INSERT INTO page_assets (id, source, notebook_id, hidden)
+    VALUES (${assetId}, 'remarkable', ${notebookId}, false)
+    ON CONFLICT (id) DO UPDATE SET notebook_id = ${notebookId}, hidden = false, updated_at = NOW()
+  `;
+}
 
-  const blob = process.env.BLOB_STORE_ID
-    ? // eslint-disable-next-line @typescript-eslint/no-require-imports
-      (require("@vercel/blob") as {
-        put: (key: string, data: Uint8Array, options: { access: string; addRandomSuffix?: boolean; allowOverwrite?: boolean }) => Promise<{ url: string }>;
-        del: (key: string) => Promise<void>;
-      })
-    : null;
+// Clean version. The PNG is uploaded after the row exists, so a lost race never orphans it.
+export async function putVersion(
+  sql: Sql,
+  ref: VersionRef,
+  pngBytes: Uint8Array | null,
+): Promise<string> {
+  await putAsset(sql, ref.assetId, ref.notebookId);
+  const [row] = await sql<{ id: string; blob_key: string | null }[]>`
+    INSERT INTO page_versions (id, asset_id, sha256, entry_hash)
+    VALUES (${randomUUID()}, ${ref.assetId}, ${ref.sha256}, ${ref.entryHash})
+    ON CONFLICT (asset_id, sha256) DO UPDATE SET entry_hash = EXCLUDED.entry_hash
+    RETURNING id, blob_key
+  `;
+  if (pngBytes && !row.blob_key && blobEnabled()) {
+    const key = `pages/${ref.assetId}/${ref.sha256}.png`;
+    await put(key, Buffer.from(pngBytes), {
+      access: "private",
+      addRandomSuffix: false,
+      allowOverwrite: true,
+    });
+    await sql`UPDATE page_versions SET blob_key = ${key} WHERE id = ${row.id}`;
+  }
+  return row.id;
+}
 
-  return {
-    async hasVersion(assetId: string, sha256: string): Promise<boolean> {
-      const result = await sql`
-        SELECT 1 FROM page_versions
-        WHERE asset_id = ${assetId} AND sha256 = ${sha256}
-        LIMIT 1
+// Restricted version: no text, layers, chunks or PNG. blob_key is cleared only
+// once the blob delete succeeds; otherwise retryBlobDeletes picks it up next pass.
+export async function restrictVersion(sql: Sql, ref: VersionRef): Promise<void> {
+  await putAsset(sql, ref.assetId, ref.notebookId);
+  const row = await sql.begin(async (tx) => {
+    const [version] = await tx<{ id: string; blob_key: string | null }[]>`
+      INSERT INTO page_versions (id, asset_id, sha256, entry_hash, restricted)
+      VALUES (${randomUUID()}, ${ref.assetId}, ${ref.sha256}, ${ref.entryHash}, true)
+      ON CONFLICT (asset_id, sha256) DO UPDATE SET restricted = true, entry_hash = EXCLUDED.entry_hash
+      RETURNING id, blob_key
+    `;
+    await tx`DELETE FROM page_chunks WHERE version_id = ${version.id}`;
+    await tx`DELETE FROM page_text_layers WHERE version_id = ${version.id}`;
+    return version;
+  });
+  if (row.blob_key) await deleteBlob(sql, row.id, row.blob_key);
+}
+
+async function deleteBlob(sql: Sql, versionId: string, key: string): Promise<void> {
+  try {
+    await del(key);
+  } catch {
+    return;
+  }
+  await sql`UPDATE page_versions SET blob_key = NULL WHERE id = ${versionId}`;
+}
+
+export async function retryBlobDeletes(sql: Sql): Promise<void> {
+  const rows = await sql<{ id: string; blob_key: string }[]>`
+    SELECT id, blob_key FROM page_versions WHERE restricted AND blob_key IS NOT NULL
+  `;
+  for (const row of rows) await deleteBlob(sql, row.id, row.blob_key);
+}
+
+// Adds only missing provenances; a chunk is written only with the layer that created it.
+export async function putLayers(
+  sql: Sql,
+  versionId: string,
+  layers: EmbeddedLayer[],
+): Promise<void> {
+  await sql.begin(async (tx) => {
+    for (const layer of layers) {
+      const [inserted] = await tx<{ id: string }[]>`
+        INSERT INTO page_text_layers (id, version_id, provenance, text)
+        VALUES (${randomUUID()}, ${versionId}, ${layer.provenance}, ${layer.text})
+        ON CONFLICT (version_id, provenance) DO NOTHING
+        RETURNING id
       `;
-      return result.length > 0;
-    },
-
-    async putAsset(assetId: string, notebookId: string): Promise<void> {
-      await sql`
-        INSERT INTO page_assets (id, source, notebook_id, hidden)
-        VALUES (${assetId}, 'remarkable', ${notebookId}, false)
-        ON CONFLICT (id) DO UPDATE SET notebook_id = ${notebookId}, hidden = false
+      if (!inserted || !layer.text.trim()) continue;
+      const embedding = layer.embedding ? JSON.stringify(layer.embedding) : null;
+      await tx`
+        INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector, embedding)
+        VALUES (${randomUUID()}, ${versionId}, ${inserted.id}, ${layer.text},
+          to_tsvector('english', ${layer.text}), ${embedding}::vector)
       `;
-    },
+    }
+  });
+}
 
-    async putVersion(
-      assetId: string,
-      sha256: string,
-      pngBytes: Uint8Array | null,
-      restricted: boolean,
-    ): Promise<string> {
-      return await sql.begin(async (tx) => {
-        const existing = await tx`
-          SELECT id, restricted, blob_key FROM page_versions
-          WHERE asset_id = ${assetId} AND sha256 = ${sha256}
-          LIMIT 1
-        `;
-
-        if (existing.length > 0) {
-          const versionId = String(existing[0].id);
-          const wasRestricted = Boolean(existing[0].restricted);
-
-          if (restricted && !wasRestricted) {
-            await tx`DELETE FROM page_chunks WHERE version_id = ${versionId}`;
-            await tx`DELETE FROM page_text_layers WHERE version_id = ${versionId}`;
-
-            const oldBlobKey = existing[0].blob_key;
-            let blobDeleted = false;
-            if (oldBlobKey && blob) {
-              try {
-                await blob.del(String(oldBlobKey));
-                blobDeleted = true;
-              } catch (err) {
-                console.error("Failed to delete blob:", err);
-              }
-            } else {
-              blobDeleted = true;
-            }
-
-            await tx`UPDATE page_versions SET restricted = true, blob_key = ${blobDeleted ? null : oldBlobKey} WHERE id = ${versionId}`;
-          }
-
-          return versionId;
-        }
-
-        let blobKey: string | null = null;
-        if (pngBytes && !restricted && blob) {
-          const key = `pages/${assetId}/${sha256}.png`;
-          await blob.put(key, pngBytes, { access: "private", addRandomSuffix: false, allowOverwrite: true });
-          blobKey = key;
-        }
-
-        const result = await tx`
-          INSERT INTO page_versions (id, asset_id, sha256, blob_key, restricted)
-          VALUES (${randomUUID()}, ${assetId}, ${sha256}, ${blobKey}, ${restricted})
-          RETURNING id
-        `;
-        return String(result[0]?.id ?? "");
-      });
-    },
-
-    async putLayers(
-      versionId: string,
-      layers: TextLayer[],
-      embedFn?: (text: string) => Promise<number[] | null>,
-    ): Promise<void> {
-      await sql.begin(async (tx) => {
-        const existing = await tx`
-          SELECT provenance FROM page_text_layers WHERE version_id = ${versionId}
-        `;
-        const existingProvenances = new Set(existing.map((r: Record<string, unknown>) => String(r.provenance)));
-
-        for (const layer of layers) {
-          if (existingProvenances.has(layer.provenance)) continue;
-
-          const layerId = randomUUID();
-          await tx`
-            INSERT INTO page_text_layers (id, version_id, provenance, text)
-            VALUES (${layerId}, ${versionId}, ${layer.provenance}, ${layer.text})
-          `;
-
-          const chunkId = randomUUID();
-          let embedding: number[] | null = null;
-          if (embedFn) {
-            try {
-              embedding = await embedFn(layer.text);
-            } catch {
-              // embedding failure is not fatal
-            }
-          }
-
-          if (embedding && embedding.length === 1536) {
-            await tx`
-              INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector, embedding)
-              VALUES (${chunkId}, ${versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}), ${JSON.stringify(embedding)}::vector)
-            `;
-          } else {
-            await tx`
-              INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector)
-              VALUES (${chunkId}, ${versionId}, ${layerId}, ${layer.text}, to_tsvector('english', ${layer.text}))
-            `;
-          }
-        }
-      });
-    },
-
-    async hideAsset(assetId: string): Promise<void> {
-      await sql`UPDATE page_assets SET hidden = true WHERE id = ${assetId}`;
-    },
-
-    async searchText(
-      query: string,
-      limit: number,
-      embedFn?: (text: string) => Promise<number[] | null>,
-    ): Promise<
-      Array<{
-        assetId: string;
-        notebookId: string;
-        text: string;
-        provenance: string;
-      }>
-    > {
-      const embedding = embedFn ? await embedFn(query) : null;
-
-      if (!embedding || embedding.length !== 1536) {
-        const result = await sql`
-          WITH latest_versions AS (
-            SELECT DISTINCT ON (v.asset_id)
-              v.id,
-              v.asset_id,
-              v.restricted
-            FROM page_versions v
-            ORDER BY v.asset_id, v.created_at DESC
-          )
-          SELECT
-            a.id as asset_id,
-            a.notebook_id,
-            l.text,
-            l.provenance,
-            ts_rank(c.tsvector, plainto_tsquery('english', ${query})) as rank
-          FROM page_chunks c
-          JOIN page_text_layers l ON l.id = c.layer_id
-          JOIN latest_versions v ON v.id = c.version_id
-          JOIN page_assets a ON a.id = v.asset_id
-          WHERE c.tsvector @@ plainto_tsquery('english', ${query})
-            AND NOT a.hidden
-            AND NOT v.restricted
-          ORDER BY rank DESC
-          LIMIT ${limit}
-        `;
-        return result.map((row: Record<string, unknown>) => ({
-          assetId: String(row.asset_id),
-          notebookId: String(row.notebook_id),
-          text: String(row.text),
-          provenance: String(row.provenance),
-        }));
-      }
-
-      // RRF: merge keyword and vector ranks with k=60
-      const result = await sql`
-        WITH latest_versions AS (
-          SELECT DISTINCT ON (v.asset_id)
-            v.id,
-            v.asset_id,
-            v.restricted
-          FROM page_versions v
-          ORDER BY v.asset_id, v.created_at DESC
-        ),
-        keyword_ranked AS (
-          SELECT
-            c.id as chunk_id,
-            ROW_NUMBER() OVER (ORDER BY ts_rank(c.tsvector, plainto_tsquery('english', ${query})) DESC) as rank
-          FROM page_chunks c
-          JOIN latest_versions v ON v.id = c.version_id
-          JOIN page_assets a ON a.id = v.asset_id
-          WHERE c.tsvector @@ plainto_tsquery('english', ${query})
-            AND NOT a.hidden
-            AND NOT v.restricted
-        ),
-        vector_ranked AS (
-          SELECT
-            c.id as chunk_id,
-            ROW_NUMBER() OVER (ORDER BY c.embedding <=> ${JSON.stringify(embedding)}::vector) as rank
-          FROM page_chunks c
-          JOIN latest_versions v ON v.id = c.version_id
-          JOIN page_assets a ON a.id = v.asset_id
-          WHERE c.embedding IS NOT NULL
-            AND NOT a.hidden
-            AND NOT v.restricted
-        )
-        SELECT
-          a.id as asset_id,
-          a.notebook_id,
-          l.text,
-          l.provenance,
-          COALESCE(1.0 / (60 + k.rank), 0) + COALESCE(1.0 / (60 + v.rank), 0) as rrf_score
-        FROM page_chunks c
-        JOIN page_text_layers l ON l.id = c.layer_id
-        JOIN latest_versions lv ON lv.id = c.version_id
-        JOIN page_assets a ON a.id = lv.asset_id
-        LEFT JOIN keyword_ranked k ON k.chunk_id = c.id
-        LEFT JOIN vector_ranked v ON v.chunk_id = c.id
-        WHERE (k.rank IS NOT NULL OR v.rank IS NOT NULL)
-          AND NOT a.hidden
-          AND NOT lv.restricted
-        ORDER BY rrf_score DESC
-        LIMIT ${limit}
-      `;
-      return result.map((row: Record<string, unknown>) => ({
-        assetId: String(row.asset_id),
-        notebookId: String(row.notebook_id),
-        text: String(row.text),
-        provenance: String(row.provenance),
-      }));
-    },
-
-    async deleteBlob(key: string): Promise<void> {
-      if (blob) {
-        await blob.del(key);
-      }
-    },
-  };
+// Seen assets are always made visible. Unseen ones are hidden only after a
+// complete, error-free walk.
+export async function syncVisibility(
+  sql: Sql,
+  seen: string[],
+  hideUnseen: boolean,
+): Promise<void> {
+  if (seen.length === 0) return;
+  await sql`UPDATE page_assets SET hidden = false WHERE hidden AND id = ANY(${seen})`;
+  if (hideUnseen) {
+    await sql`
+      UPDATE page_assets SET hidden = true, updated_at = NOW()
+      WHERE source = 'remarkable' AND NOT hidden AND id <> ALL(${seen})
+    `;
+  }
 }

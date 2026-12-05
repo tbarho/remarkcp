@@ -1,45 +1,33 @@
-import { parseRm, strokesToSvg } from "../remarkable";
+import { parseRm, strokesToSvg } from "../rm";
 import { svgToPng } from "../rm/png";
-import type { TextLayer } from "./index";
 import { hasCredentials } from "./credentials";
 
-export type PreparedPage = {
-  assetId: string;
-  sha256: string;
-  pngBytes: Uint8Array | null;
-  nativeText: string;
-  restricted: boolean;
-  layers: TextLayer[];
+export type TextLayer = {
+  provenance: "native" | "ocr" | "vision_summary";
+  text: string;
 };
 
-export async function preparePage(
-  rmBytes: Uint8Array,
-  assetId: string,
-  sha256: string,
-): Promise<PreparedPage> {
+export type PreparedPage = { pngBytes: Uint8Array; layers: TextLayer[] };
+
+// null means the page is restricted: nothing from it may be stored or sent to a model.
+export async function preparePage(rmBytes: Uint8Array): Promise<PreparedPage | null> {
   const parsed = parseRm(rmBytes);
-  const nativeText = parsed.text;
+  if (hasCredentials(parsed.text)) return null;
+  const pngBytes = await svgToPng(strokesToSvg(parsed.strokes));
+  const layers: TextLayer[] = parsed.text.trim()
+    ? [{ provenance: "native", text: parsed.text }]
+    : [];
+  return { pngBytes, layers };
+}
 
-  if (hasCredentials(nativeText)) {
-    return {
-      assetId,
-      sha256,
-      pngBytes: null,
-      nativeText: "",
-      restricted: true,
-      layers: [],
-    };
+// The ocr layer is always kept, even when empty: it marks the version as OCR'd.
+export function withOcr(
+  layers: TextLayer[],
+  result: { ocr: string; summary?: string },
+): TextLayer[] | null {
+  const out: TextLayer[] = [...layers, { provenance: "ocr", text: result.ocr }];
+  if (result.summary?.trim()) {
+    out.push({ provenance: "vision_summary", text: result.summary });
   }
-
-  const svg = strokesToSvg(parsed.strokes);
-  const pngBytes = await svgToPng(svg);
-
-  return {
-    assetId,
-    sha256,
-    pngBytes,
-    nativeText,
-    restricted: false,
-    layers: [{ provenance: "native", text: nativeText }],
-  };
+  return hasCredentials(out.map((layer) => layer.text).join("\n")) ? null : out;
 }
