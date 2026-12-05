@@ -6,7 +6,9 @@
 
 - `create_folder`, `upload_document` (markdown, HTML, PDF, EPUB), and `move_document` write tools, off unless `REMARKCP_ENABLE_WRITES=true`; `status` reports `writesEnabled`. Writes fail closed on any index line they cannot parse strictly and refuse targets inside trash.
 - Write tools accept per-document v4 indexes (`0:<id>:N:S` header) and keep a moved document's index schema.
-- Page index for OCR and search of handwritten content. Not live until the Postgres schema is applied and pages are indexed. Includes SQL migration, ingest module with Postgres and Vercel Blob storage, keyword search over stored text, tighter credential screening, and tests with fake store.
+- `search_pages` MCP tool: keyword plus vector (RRF) search over OCR and typed page text, one hit per page; `status` reports `pageSearchAvailable` once the schema is applied.
+- `POST /api/index`: resumable OCR and embedding ingest of notebook pages into Postgres and Vercel Blob; apply `lib/page-index/schema.sql` first. Pages whose text looks like a credential (passwords, PINs, wifi keys, tokens, card numbers) are never stored.
+- `/api/index` marks pages that always fail (unparseable, oversize, or rejected by the model 3 times) as unsupported, retries missing embeddings, and uses a self-expiring lease.
 
 ### Fixed
 

@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:16
+        image: pgvector/pgvector:pg16
         env:
           POSTGRES_PASSWORD: postgres
         options: >-
@@ -28,9 +28,10 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: psql "$DATABASE_URL" -f lib/page-index/schema.sql
+      - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 -f lib/page-index/schema.sql
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test:coverage
       - run: pnpm build
+      - run: grep -q index_bg.wasm .next/server/app/api/index/route.js.nft.json
       - run: pnpm smoke:render

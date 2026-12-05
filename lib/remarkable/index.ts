@@ -37,6 +37,7 @@ export type Document = {
   parent: string;
   lastModified: string | null;
   fileType: string;
+  files: FileEntry[];
 };
 
 export type ListedItem = {
@@ -182,7 +183,7 @@ export async function listDocumentFiles(
   return parseIndex(await res.text());
 }
 
-async function mapLimit<T, R>(
+export async function mapLimit<T, R>(
   items: T[],
   limit: number,
   fn: (item: T) => Promise<R>,
@@ -216,19 +217,35 @@ async function loadRootIndex(): Promise<FileEntry[]> {
 }
 
 export async function listDocuments(): Promise<Document[]> {
+  return (await listLibrary()).documents;
+}
+
+// complete is false when any root entry could not be read (404 or unparseable);
+// deleted entries do not count against it.
+export async function listLibrary(): Promise<{
+  documents: Document[];
+  complete: boolean;
+}> {
   const loaded = await mapLimit(
     await loadRootIndex(),
     LIST_CONCURRENCY,
     loadDocument,
   );
-  return loaded.filter((doc): doc is Document => doc !== null);
+  return {
+    documents: loaded.filter(
+      (doc): doc is Document => doc !== null && doc !== "deleted",
+    ),
+    complete: loaded.every((doc) => doc !== null),
+  };
 }
 
 function isNotFound(err: unknown): boolean {
   return err instanceof RemarkableError && err.status === 404;
 }
 
-async function loadDocument(entry: FileEntry): Promise<Document | null> {
+async function loadDocument(
+  entry: FileEntry,
+): Promise<Document | "deleted" | null> {
   let files: FileEntry[];
   try {
     const res = await storageGet(blobUrl(entry.hash), {
@@ -260,7 +277,7 @@ async function loadDocument(entry: FileEntry): Promise<Document | null> {
     if (isNotFound(err)) return null;
     throw err;
   }
-  if (metadata.deleted === true) return null;
+  if (metadata.deleted === true) return "deleted";
 
   const type =
     typeof metadata.type === "string" ? metadata.type : "DocumentType";
@@ -276,6 +293,7 @@ async function loadDocument(entry: FileEntry): Promise<Document | null> {
     lastModified: parseLastModified(metadata.lastModified),
     // shortcut: infer fileType from blob names only, fetch .content if a new source type appears
     fileType: inferFileType(type, files),
+    files,
   };
 }
 
@@ -302,7 +320,7 @@ function indexById(docs: Document[]): Map<string, Document> {
 }
 
 // shortcut: deleted items never leave listDocuments; includeTrash only covers parent=trash
-function isTrashed(doc: Document, byId: Map<string, Document>): boolean {
+export function isTrashed(doc: Document, byId: Map<string, Document>): boolean {
   const seen = new Set<string>();
   let current: Document | undefined = doc;
   while (current) {
@@ -481,7 +499,7 @@ export type ReadDocument = {
   message?: string;
 };
 
-async function getFile(file: FileEntry): Promise<Uint8Array> {
+export async function getFile(file: FileEntry): Promise<Uint8Array> {
   if (Number.isFinite(file.size) && file.size > MAX_BLOB) {
     throw new RemarkableError("unavailable");
   }
@@ -535,7 +553,7 @@ function pageDeleted(row: object): boolean {
   return Boolean(d);
 }
 
-function pageIdsFromContent(
+export function pageIdsFromContent(
   content: Record<string, unknown>,
   files: FileEntry[],
 ): PageRef[] {
@@ -613,7 +631,7 @@ function combineText(
   return rmText;
 }
 
-function findRmFile(files: FileEntry[], pageId: string): FileEntry | undefined {
+export function findRmFile(files: FileEntry[], pageId: string): FileEntry | undefined {
   return (
     files.find((file) => file.id === `${pageId}.rm`) ??
     files.find((file) => file.id.endsWith(`/${pageId}.rm`))

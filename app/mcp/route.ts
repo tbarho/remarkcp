@@ -1,7 +1,9 @@
-import { createHash, timingSafeEqual } from "node:crypto";
 import { createMcpHandler } from "mcp-handler";
 import { z } from "zod";
 import { version } from "../../package.json";
+import { authorize } from "../../lib/auth";
+import { getSql, schemaReady } from "../../lib/page-index";
+import { searchPages } from "../../lib/page-index/search";
 import {
   checkConnection,
   listDocuments,
@@ -19,7 +21,7 @@ const mcp = createMcpHandler(
       "status",
       {
         description:
-          "Server name, version, read-only and writesEnabled flags, whether a reMarkable token is configured, and whether the cloud accepted a token exchange. Connection errors are a short class only.",
+          "Server name, version, read-only and writesEnabled flags, whether a reMarkable token is configured, whether the cloud accepted a token exchange, and whether page search is available (DATABASE_URL is set and the schema is applied). Connection errors are a short class only.",
       },
       async () => {
         const remarkable = await checkConnection();
@@ -35,6 +37,7 @@ const mcp = createMcpHandler(
                 remarkableTokenConfigured: Boolean(process.env.REMARKABLE_TOKEN),
                 remarkableConnected: remarkable.connected,
                 remarkableError: remarkable.error,
+                pageSearchAvailable: await pageSearchReady(),
               }),
             },
           ],
@@ -140,41 +143,41 @@ const mcp = createMcpHandler(
       },
     );
 
+    if (process.env.DATABASE_URL) {
+      server.registerTool(
+        "search_pages",
+        {
+          description:
+            "Search handwriting and typed text in notebook pages. query is required. Optional limit (default 10, max 20). Returns per hit: notebook id, page id, provenance (native, ocr, vision_summary), and a text snippet (max 300 chars). Does not return restricted content.",
+          inputSchema: z.object({
+            query: z.string().min(1).max(500),
+            limit: z.number().int().min(1).max(20).optional(),
+          }),
+          annotations: { readOnlyHint: true },
+        },
+        async ({ query, limit }) => {
+          try {
+            const hits = await searchPages(query, limit ?? 10);
+            return toolResult(hits);
+          } catch (err) {
+            return toolError(err);
+          }
+        },
+      );
+    }
     if (writesEnabled()) registerWriteTools(server);
   },
   { serverInfo: { name: "remarkcp", version } },
 );
 
-function unauthorized(): Response {
-  return new Response("Unauthorized", {
-    status: 401,
-    headers: { "WWW-Authenticate": "Bearer" },
-  });
-}
-
-function tokensEqual(a: string, b: string): boolean {
-  const left = createHash("sha256").update(a).digest();
-  const right = createHash("sha256").update(b).digest();
-  return timingSafeEqual(left, right);
-}
-
-function authorize(request: Request): Response | null {
-  const secret = process.env.REMARKCP_AUTH_SECRET;
-  if (!secret) {
-    return new Response("Service Unavailable", { status: 503 });
+// Any database error reads as unavailable, like search_pages itself.
+async function pageSearchReady(): Promise<boolean> {
+  try {
+    const sql = getSql();
+    return sql ? await schemaReady(sql) : false;
+  } catch {
+    return false;
   }
-
-  const header = request.headers.get("authorization");
-  if (!header) return unauthorized();
-
-  const space = header.indexOf(" ");
-  const scheme = space === -1 ? header : header.slice(0, space);
-  const token = space === -1 ? "" : header.slice(space + 1);
-  if (scheme.toLowerCase() !== "bearer" || !token || !tokensEqual(token, secret)) {
-    return unauthorized();
-  }
-
-  return null;
 }
 
 async function handle(request: Request): Promise<Response> {

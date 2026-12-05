@@ -15,9 +15,11 @@
     "register": "tsx scripts/register.ts"
   },
   "dependencies": {
+    "@ai-sdk/gateway": "4.0.163",
     "@modelcontextprotocol/server": "^2.0.0",
     "@resvg/resvg-wasm": "^2.6.2",
     "@vercel/blob": "^2.9.0",
+    "ai": "^7.1.1",
     "marked": "^18.4.0",
     "mcp-handler": "^2.0.0",
     "next": "16.5.0",

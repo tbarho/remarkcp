@@ -7,6 +7,7 @@ import {
   listDocumentFiles,
   listDocuments,
   listFolder,
+  listLibrary,
   readDocument,
   registerDevice,
   renderPage,
@@ -114,6 +115,7 @@ describe("reMarkable client", () => {
         parent: "",
         lastModified: "2023-11-14T22:13:20.000Z",
         fileType: "pdf",
+        files: expect.any(Array),
       },
       {
         id: FOLDER_ID,
@@ -123,6 +125,7 @@ describe("reMarkable client", () => {
         parent: "",
         lastModified: "2023-11-14T22:13:21.000Z",
         fileType: "",
+        files: expect.any(Array),
       },
     ]);
 
@@ -144,6 +147,37 @@ describe("reMarkable client", () => {
       if (String(url).startsWith("https://internal.cloud.remarkable.com")) {
         expect(method).toBe("GET");
       }
+    }
+  });
+
+  it("listLibrary reports incomplete when an entry cannot be read, but not when it is deleted", async () => {
+    const cases: Array<[string, (url: string) => Response | undefined, number, boolean]> = [
+      ["all readable", () => undefined, 2, true],
+      ["folder deleted", (url) => (url === `${FILES_URL}/${FOLDER_META_HASH}` ? json(JSON.stringify({ deleted: true })) : undefined), 1, true],
+      ["folder docSchema 404", (url) => (url === `${FILES_URL}/${FOLDER_HASH}` ? json("", 404) : undefined), 1, false],
+      ["folder metadata 404", (url) => (url === `${FILES_URL}/${FOLDER_META_HASH}` ? json("", 404) : undefined), 1, false],
+      ["folder metadata garbled", (url) => (url === `${FILES_URL}/${FOLDER_META_HASH}` ? json("{oops") : undefined), 1, false],
+    ];
+    for (const [name, override, count, complete] of cases) {
+      resetRemarkableClient();
+      mockFetch((url, init) => {
+        if (url === USER_TOKEN_URL) return json(USER_TOKEN);
+        const special = override(url);
+        if (special) return special;
+        if (url === ROOT_URL) return json(ROOT_JSON);
+        if (url === `${FILES_URL}/${ROOT_HASH}`) return json(ROOT_INDEX);
+        const filename = new Headers(init?.headers).get("rm-filename");
+        if (url === `${FILES_URL}/${DOC_HASH}` && filename === `${DOC_ID}.docSchema`) return json(DOC_INDEX);
+        if (url === `${FILES_URL}/${FOLDER_HASH}` && filename === `${FOLDER_ID}.docSchema`) return json(FOLDER_INDEX);
+        if (url === `${FILES_URL}/${DOC_META_HASH}`) return json(DOC_METADATA);
+        if (url === `${FILES_URL}/${FOLDER_META_HASH}`) return json(FOLDER_METADATA);
+        throw new Error(`unexpected url ${url}`);
+      });
+      const library = await listLibrary();
+      expect(library.documents.map((doc) => doc.id), name).toEqual(
+        count === 2 ? [DOC_ID, FOLDER_ID] : [DOC_ID],
+      );
+      expect(library.complete, name).toBe(complete);
     }
   });
 
@@ -357,6 +391,7 @@ function item(partial: Partial<Document> & Pick<Document, "id" | "name">): Docum
     lastModified: null,
     fileType: "notebook",
     hash: "",
+    files: [],
     ...partial,
   };
 }

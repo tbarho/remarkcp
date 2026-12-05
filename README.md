@@ -38,17 +38,28 @@ The MCP endpoint is `http://localhost:3000/mcp`.
 | --- | --- | --- |
 | `REMARKCP_AUTH_SECRET` | Yes | Shared secret for bearer auth. If unset or empty, `/mcp` returns 503. |
 | `REMARKABLE_TOKEN` | No | Device token from `pnpm register`. `status` probes the cloud and returns `remarkableConnected` plus a short error class (`unconfigured`, `unauthorized`, or `unavailable`). Never a token or raw response. |
+| `DATABASE_URL` | No | Postgres with pgvector. Enables `search_pages` and `POST /api/index`. |
+| `BLOB_STORE_ID` | No | When set, `/api/index` stores a private PNG per page in Vercel Blob. |
 | `REMARKCP_ENABLE_WRITES` | No | Set to exactly `true` to register the write tools. Off by default. See [Write tools](#write-tools). |
 
 ## Tools
 
 Tools are read only unless `REMARKCP_ENABLE_WRITES=true`. Cloud errors return a short class (`unconfigured`, `unauthorized`, `unavailable`, `not_found`, `ambiguous`, or `invalid_input`), never a token or raw response. `ambiguous` lists colliding folder ids in the message.
 
-- `status`: server name, version, `readOnly`, `writesEnabled`, whether `REMARKABLE_TOKEN` is set, and whether the cloud accepted a token exchange.
+- `status`: server name, version, `readOnly`, `writesEnabled`, whether `REMARKABLE_TOKEN` is set, whether the cloud accepted a token exchange, and whether page search is available (`DATABASE_URL` is set and the schema is applied).
 - `list_documents`: direct children of a folder. Optional `folder` (a path like `/Work/Meetings` or a folder id; default is the root) and `includeTrash` (default false). Each item has id, name, type (`folder` or `document`), file type (`notebook`, `pdf`, or `epub`), path, and last modified. Folders first, then name.
 - `search_documents`: required `query`, matched as a case-insensitive substring of the name. Optional `type` (`folder` or `document`) and `limit` (default 25, max 100). Does not search document content.
 - `read_document`: required `id`. Optional `pages` (a range like `1-3`, max 20 pages per call). A cut range sets `truncated` and `nextPage`. Returns page count plus per-page text and highlights. Notebooks use typed text from `.rm` pages. PDFs add extracted text. EPUB text extraction is unsupported; highlights still return.
 - `render_page`: required `id` and `page` (1-based). Returns a PNG of the page (max 1200 px tall) as inline image content. Notebooks draw ink strokes. PDF and EPUB pages show annotation strokes on white; the PDF background is not included.
+- `search_pages`: search handwriting and typed text in notebook pages. Required `query`. Optional `limit` (default 10, max 20). Returns one hit per page (its best-matching text): notebook id, page id, provenance (`native`, `ocr`, `vision_summary`), and a text snippet (max 300 chars). Does not return restricted content. Only available when `DATABASE_URL` is set.
+
+## Page index
+
+1. Apply the schema once, and again after upgrades: `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 -f lib/page-index/schema.sql`. `/api/index` never runs DDL and returns 503 `schema_missing` until this is done.
+2. `POST /api/index` with `Authorization: Bearer <REMARKCP_AUTH_SECRET>` and an optional JSON body `{"limit": n}` (max pages to download, a positive integer; anything else returns 400). Each call walks the library, OCRs new or changed notebook pages with `google/gemini-2.5-flash` and embeds them with `openai/text-embedding-3-small` through Vercel AI Gateway, and returns `{processed, skipped, restricted, unsupported, failed, unembedded, documentsRemaining, done}`. Chunks of current, visible pages whose embedding failed (`unembedded`) are retried at the start of later calls.
+3. Repeat the POST until `done` is `true`. Already indexed pages cost no download. A second concurrent call returns 409; the lease expires after 6 minutes if a call is killed.
+
+Pages whose typed text, OCR or summary looks like a credential are stored as restricted: no text, no PNG, never sent to a model again. Page images are sent to the OCR model before the OCR text is screened. Pages that fail every time (pre-firmware-3 `.rm`, too large to render or download, or rejected by the model 3 times: unusable output or a gateway 400/422, never auth, quota, rate-limit or 5xx errors) are stored as unsupported: no text, no PNG, not retried, and they do not block hiding. Pages of notebooks that were deleted or moved to the trash are hidden from search only after a walk that read every document without errors. Hidden is not deleted: their text, chunks and PNGs stay in Postgres and Blob.
 
 ## Write tools
 

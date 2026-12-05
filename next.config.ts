@@ -7,6 +7,10 @@ const nextConfig: NextConfig = {
       "./node_modules/@resvg/resvg-wasm/index_bg.wasm",
       "./node_modules/.pnpm/@resvg+resvg-wasm@*/node_modules/@resvg/resvg-wasm/index_bg.wasm",
     ],
+    "/api/index": [
+      "./node_modules/@resvg/resvg-wasm/index_bg.wasm",
+      "./node_modules/.pnpm/@resvg+resvg-wasm@*/node_modules/@resvg/resvg-wasm/index_bg.wasm",
+    ],
   },
 };
 

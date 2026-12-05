@@ -7,12 +7,17 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    // Postgres-backed suites share one database.
+    fileParallelism: false,
     coverage: {
       provider: "v8",
       include: [
+        "app/api/index/route.ts",
         "app/mcp/route.ts",
         "app/mcp/results.ts",
         "app/mcp/write-tools.ts",
+        "lib/auth.ts",
+        "lib/page-index/**/*.ts",
         "lib/remarkable/pdf.ts",
         "lib/remarkable/write.ts",
       ],
