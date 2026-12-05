@@ -157,6 +157,7 @@ describe("/mcp", () => {
       name: "remarkcp",
       version: "0.1.0",
       readOnly: true,
+      writesEnabled: false,
       remarkableTokenConfigured: true,
       remarkableConnected: true,
       remarkableError: null,
@@ -217,6 +218,13 @@ describe("/mcp", () => {
       remarkableConnected: false,
       remarkableError: "unconfigured",
     });
+  });
+
+  it("returns 401 for a bare scheme without a token", async () => {
+    for (const header of ["Bearer", `Basic ${SECRET}`]) {
+      const res = await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { authorization: header });
+      expect(res.status).toBe(401);
+    }
   });
 
   it("returns 405 for GET", async () => {
@@ -550,5 +558,14 @@ describe("/mcp list and search tools", () => {
     expect(serialized).not.toContain("must-not-appear");
     expect(serialized).not.toContain("raw-forbidden-body");
     expect(serialized).not.toContain("www-authenticate");
+  });
+
+  it("returns an error class when search cannot reach the cloud", async () => {
+    process.env.REMARKABLE_TOKEN = "fixture-device-token";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 503 })));
+    const res = await callTool("search_documents", { query: "weekly" }, 14);
+    const payload = await toolPayload(res);
+    expect(payload.isError).toBe(true);
+    expect(payload.data).toEqual({ error: "unavailable" });
   });
 });

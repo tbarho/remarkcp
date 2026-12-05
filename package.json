@@ -10,6 +10,7 @@
     "typecheck": "next typegen && tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "smoke:render": "node scripts/smoke-render-page.mjs",
     "register": "tsx scripts/register.ts"
   },

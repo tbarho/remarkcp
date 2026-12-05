@@ -302,7 +302,6 @@ function decodeBase64(content: string, fileType: "pdf" | "epub"): Buffer {
     throw invalid("content is not base64");
   }
   const bytes = Buffer.from(compact, "base64");
-  if (bytes.length > MAX_UPLOAD_BYTES) throw invalid("content is larger than 20 MB");
   if (bytes.subarray(0, MAGIC[fileType].length).toString("latin1") !== MAGIC[fileType]) {
     throw invalid(`content is not a ${fileType} file`);
   }
@@ -322,11 +321,11 @@ export async function uploadDocument(input: {
     if (content.length > MAX_UPLOAD_BYTES) throw invalid("content is larger than 20 MB");
     fileType = "pdf";
     bytes = Buffer.from(await renderPdf(title, format, content));
-    if (bytes.length > MAX_UPLOAD_BYTES) throw invalid("content is larger than 20 MB");
   } else {
     fileType = format;
     bytes = decodeBase64(content, format);
   }
+  if (bytes.length > MAX_UPLOAD_BYTES) throw invalid("content is larger than 20 MB");
   return createItem(title, input.parent ?? "", "DocumentType", [
     [fileType, bytes],
     ["content", documentContent(fileType)],

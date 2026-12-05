@@ -46,11 +46,12 @@ export function htmlBlocks(html: string): Block[] {
     .replace(/<(script|style|head|title)\b[\s\S]*?<\/\1\s*>/gi, "");
   const blocks: Block[] = [];
   let current: Block = { kind: "text", level: 0, text: "" };
-  let inPre = false;
 
   const flush = (next: Block) => {
     const text =
-      current.kind === "code" ? current.text.replace(/^\n|\n$/g, "") : current.text.trim();
+      current.kind === "code"
+        ? current.text.replace(/^\n|\n$/g, "")
+        : current.text.replace(/\s+/g, " ").trim();
     if (text) blocks.push({ ...current, text });
     current = next;
   };
@@ -59,15 +60,13 @@ export function htmlBlocks(html: string): Block[] {
   for (const match of cleaned.matchAll(/<(\/?)([a-z][a-z0-9]*)[^>]*>|([^<]+|<)/gi)) {
     const [, closing, rawTag, text] = match;
     if (text !== undefined) {
-      const decoded = decodeEntities(text);
-      current.text += inPre ? decoded : decoded.replace(/\s+/g, " ");
+      current.text += decodeEntities(text);
       continue;
     }
     const tag = rawTag.toLowerCase();
     const heading = /^h([1-6])$/.exec(tag);
     if (tag === "pre") {
-      inPre = !closing;
-      flush(inPre ? { kind: "code", level: 0, text: "" } : body());
+      flush(closing ? body() : { kind: "code", level: 0, text: "" });
     } else if (heading) {
       flush(closing ? body() : { kind: "heading", level: Number(heading[1]), text: "" });
     } else if (tag === "li") {
