@@ -361,7 +361,7 @@ function penStyle(stroke: RmStroke): {
 } | null {
   const tool = stroke.tool;
   if (tool === 8) return null;
-  let width = ((stroke.points[0]?.width ?? 8) / 4) * stroke.thickness;
+  let width = (stroke.points[0].width / 4) * stroke.thickness;
   let opacity = 1;
   let color = stroke.color;
   if (tool === 4 || tool === 17) width *= 1.8;
@@ -515,7 +515,7 @@ function order(items: Item[]): Item[] {
     const list = graph.get(from);
     if (list) list.push(to);
     else graph.set(from, [to]);
-    inDegree.set(to, (inDegree.get(to) ?? 0) + 1);
+    inDegree.set(to, inDegree.get(to)! + 1);
   };
   for (const item of chars) {
     const k = key(item.id);
@@ -542,7 +542,7 @@ function order(items: Item[]): Item[] {
     if (!deps) continue;
     for (let i = 0; i < deps.length; i++) {
       const dep = deps[i];
-      const n = (inDegree.get(dep) ?? 0) - 1;
+      const n = inDegree.get(dep)! - 1;
       inDegree.set(dep, n);
       if (n === 0) insertReady(ready, q, dep);
     }

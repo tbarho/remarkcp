@@ -8,6 +8,7 @@
 - Write tools accept per-document v4 indexes (`0:<id>:N:S` header) and keep a moved document's index schema.
 - `search_pages` MCP tool: keyword plus vector (RRF) search over OCR and typed page text, one hit per page; `status` reports `pageSearchAvailable` once the schema is applied.
 - `POST /api/index`: resumable OCR and embedding ingest of notebook pages into Postgres and Vercel Blob; apply `lib/page-index/schema.sql` first. Pages whose text looks like a credential (passwords, PINs, wifi keys, tokens, card numbers) are never stored.
+- `read_document`, `render_page` and `/api/index` read handwriting from firmware 2 notebooks (`.lines` v3 and v5 pages); v5 strokes render at their drawn position.
 - `/api/index` marks pages that always fail (unparseable, oversize, or rejected by the model 3 times) as unsupported, retries missing embeddings, and uses a self-expiring lease.
 
 ### Fixed
