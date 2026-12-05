@@ -22,6 +22,9 @@ export type Seed = {
   id: string;
   meta: Record<string, unknown> | string;
   files?: Record<string, string>;
+  // Schema of this item's docSchema. "4" is the rmapi-js shape: header
+  // 0:<id>:N:S, root line type 0, hash = sha256 of the body.
+  schema?: "3" | "4";
 };
 
 type Line = { hash: string; type: string; id: string; files: number; size: number };
@@ -29,19 +32,20 @@ type Line = { hash: string; type: string; id: string; files: number; size: numbe
 const LINE = /^([0-9a-f]{64}):(\d+):([^:]+):(\d+):(\d+)$/;
 
 // Strict like rmapi: exactly 5 fields, numeric counts, unique ids, v4 count matches.
-export function parseIndex(body: string): Line[] {
+// owner is the v4 header id: "." for the root, the item id for a docSchema.
+export function parseIndex(body: string, owner = "."): Line[] {
   const [schema, ...rest] = body.replace(/\n$/, "").split("\n");
   if (schema !== "3" && schema !== "4") throw new Error(`bad schema ${schema}`);
-  const header = schema === "4" ? /^0:\.:(\d+):(\d+)$/.exec(rest.shift() ?? "") : null;
-  if (schema === "4" && !header) throw new Error("bad v4 header");
+  const header = schema === "4" ? /^0:([^:]+):(\d+):(\d+)$/.exec(rest.shift() ?? "") : null;
+  if (schema === "4" && header?.[1] !== owner) throw new Error("bad v4 header");
   const lines = rest.map((line) => {
     const m = LINE.exec(line);
     if (!m) throw new Error(`bad line ${line}`);
     return { hash: m[1], type: m[2], id: m[3], files: Number(m[4]), size: Number(m[5]) };
   });
   if (new Set(lines.map((l) => l.id)).size !== lines.length) throw new Error("duplicate id");
-  if (header && Number(header[1]) !== lines.length) throw new Error("count mismatch");
-  if (header && Number(header[2]) !== lines.reduce((s, l) => s + l.size, 0)) {
+  if (header && Number(header[2]) !== lines.length) throw new Error("count mismatch");
+  if (header && Number(header[3]) !== lines.reduce((s, l) => s + l.size, 0)) {
     throw new Error("size mismatch");
   }
   return lines;
@@ -73,11 +77,15 @@ export function fakeCloud(seeds: Seed[], options: { rootSchema?: "3" | "4" } = {
     const rows = Object.entries(files)
       .map(([name, body]) => ({ name, ...put(body) }))
       .sort((a, b) => (a.name < b.name ? -1 : 1));
-    const index = `3\n${rows.map((r) => `${r.hash}:0:${r.name}:0:${r.size}`).join("\n")}\n`;
-    const hash = sha256(Buffer.concat(rows.map((r) => Buffer.from(r.hash, "hex"))));
-    blobs.set(hash, Buffer.from(index));
     const size = rows.reduce((sum, r) => sum + r.size, 0);
-    return { line: `${hash}:80000000:${seed.id}:${rows.length}:${size}`, size };
+    const v4 = seed.schema === "4";
+    const header = v4 ? [`4\n0:${seed.id}:${rows.length}:${size}`] : ["3"];
+    const index = `${[...header, ...rows.map((r) => `${r.hash}:0:${r.name}:0:${r.size}`)].join("\n")}\n`;
+    const hash = v4
+      ? sha256(index)
+      : sha256(Buffer.concat(rows.map((r) => Buffer.from(r.hash, "hex"))));
+    blobs.set(hash, Buffer.from(index));
+    return { line: `${hash}:${v4 ? 0 : 80000000}:${seed.id}:${rows.length}:${size}`, size };
   });
   if (seeds.length > 0) {
     const schema = options.rootSchema ?? "3";
@@ -101,14 +109,17 @@ export function fakeCloud(seeds: Seed[], options: { rootSchema?: "3" | "4" } = {
   };
 
   // Returns a reason the cloud would refuse this docSchema, or null.
-  const badDocSchema = (hash: string, body: Buffer): string | null => {
-    const lines = parseIndex(body.toString());
+  const badDocSchema = (hash: string, name: string, body: Buffer): string | null => {
+    const text = body.toString();
+    const lines = parseIndex(text, name.replace(/\.docSchema$/, ""));
     if (!sorted(lines)) return "unsorted docSchema";
     for (const line of lines) {
       const blob = blobs.get(line.hash);
       if (!blob || blob.length !== line.size) return `missing file ${line.id}`;
     }
-    const expected = sha256(Buffer.concat(lines.map((l) => Buffer.from(l.hash, "hex"))));
+    const expected = text.startsWith("4\n")
+      ? sha256(body)
+      : sha256(Buffer.concat(lines.map((l) => Buffer.from(l.hash, "hex"))));
     return expected === hash ? null : "docSchema hash mismatch";
   };
 
@@ -120,7 +131,7 @@ export function fakeCloud(seeds: Seed[], options: { rootSchema?: "3" | "4" } = {
     for (const line of lines) {
       const doc = blobs.get(line.hash);
       if (!doc) return `missing docSchema ${line.id}`;
-      const files = parseIndex(doc.toString());
+      const files = parseIndex(doc.toString(), line.id);
       const size = files.reduce((s, f) => s + f.size, 0);
       if (files.length !== line.files || size !== line.size) return `bad entry ${line.id}`;
     }
@@ -162,7 +173,7 @@ export function fakeCloud(seeds: Seed[], options: { rootSchema?: "3" | "4" } = {
         const name = headers.get("rm-filename") ?? "";
         const bad =
           name.endsWith(".docSchema") && name !== "root.docSchema"
-            ? guard(() => badDocSchema(hash, body))
+            ? guard(() => badDocSchema(hash, name, body))
             : sha256(body) === hash
               ? null
               : "blob hash mismatch";
@@ -189,11 +200,11 @@ export function fakeCloud(seeds: Seed[], options: { rootSchema?: "3" | "4" } = {
     root: () => parseIndex(text(state.hash)),
     docFiles: (id: string) => {
       const entry = parseIndex(text(state.hash)).find((row) => row.id === id)!;
-      return parseIndex(text(entry.hash));
+      return parseIndex(text(entry.hash), id);
     },
     file: (id: string, name: string) => {
       const entry = parseIndex(text(state.hash)).find((row) => row.id === id)!;
-      const file = parseIndex(text(entry.hash)).find((row) => row.id === name)!;
+      const file = parseIndex(text(entry.hash), id).find((row) => row.id === name)!;
       return blobs.get(file.hash)!;
     },
     puts: () => requests.filter((r) => r.method === "PUT"),

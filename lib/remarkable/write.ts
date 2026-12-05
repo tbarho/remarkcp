@@ -15,7 +15,7 @@ const ROOT_PUT_URL = `${STORAGE_ORIGIN}/sync/v3/root`;
 const FILES_URL = `${STORAGE_ORIGIN}/sync/v3/files`;
 const BLOB_HASH = /^[0-9a-f]{64}$/;
 const INDEX_LINE = /^([0-9a-f]{64}):(\d+):([^:]+):(\d+):(\d+)$/;
-const V4_HEADER = /^0:\.:(\d+):(\d+)$/;
+const V4_HEADER = /^0:([^:]+):(\d+):(\d+)$/;
 const MAX_ATTEMPTS = 5;
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
@@ -23,7 +23,10 @@ export type UploadFormat = "markdown" | "html" | "pdf" | "epub";
 
 type RootEntry = { hash: string; id: string; files: number; size: number };
 
+type Schema = "3" | "4";
+
 type Item = {
+  schema: Schema;
   files: FileEntry[];
   meta: Record<string, unknown>;
   type: string | undefined;
@@ -135,15 +138,16 @@ function byId<T extends { id: string }>(a: T, b: T): number {
 
 // Strict v3/v4 index parse. The write path rewrites what it reads, so any line
 // it does not fully understand must stop the write instead of being dropped.
-function parseIndex(text: string, name: string): RootEntry[] {
+// A v4 header names "." for the root and the document id for a docSchema.
+function parseIndex(text: string, name: string, owner: string): { schema: Schema; entries: RootEntry[] } {
   const malformed = () => new RemarkableError("unavailable", 0, `malformed index ${name}`);
   const [schema, ...lines] = text.split("\n");
   if (schema !== "3" && schema !== "4") throw malformed();
   let expected: number | undefined;
   if (schema === "4") {
     const header = V4_HEADER.exec(lines.shift() ?? "");
-    if (!header) throw malformed();
-    expected = Number(header[1]);
+    if (!header || header[1] !== owner) throw malformed();
+    expected = Number(header[2]);
   }
   const entries = lines.map((line) => {
     const parts = INDEX_LINE.exec(line);
@@ -152,7 +156,7 @@ function parseIndex(text: string, name: string): RootEntry[] {
   });
   if (new Set(entries.map((e) => e.id)).size !== entries.length) throw malformed();
   if (expected !== undefined && expected !== entries.length) throw malformed();
-  return entries;
+  return { schema, entries };
 }
 
 async function loadRoot(): Promise<{ generation: number; entries: RootEntry[] }> {
@@ -161,12 +165,13 @@ async function loadRoot(): Promise<{ generation: number; entries: RootEntry[] }>
   if (!root.success) throw new RemarkableError("unavailable");
   const { hash, generation } = root.data;
   if (!hash) return { generation, entries: [] };
-  return { generation, entries: parseIndex(await getBlob(hash, "root.docSchema"), "root.docSchema") };
+  return { generation, entries: parseIndex(await getBlob(hash, "root.docSchema"), "root.docSchema", ".").entries };
 }
 
-async function documentFiles(entry: RootEntry): Promise<FileEntry[]> {
+async function documentFiles(entry: RootEntry): Promise<{ schema: Schema; files: FileEntry[] }> {
   const name = `${entry.id}.docSchema`;
-  return parseIndex(await getBlob(entry.hash, name), name).map(({ hash, id, size }) => ({ hash, id, size }));
+  const { schema, entries } = parseIndex(await getBlob(entry.hash, name), name, entry.id);
+  return { schema, files: entries.map(({ hash, id, size }) => ({ hash, id, size })) };
 }
 
 function rootIndex(entries: RootEntry[]): Buffer {
@@ -180,18 +185,18 @@ function rootIndex(entries: RootEntry[]): Buffer {
   return Buffer.from(`${lines.join("\n")}\n`);
 }
 
-// Uploads a v3 docSchema. Its hash is sha256 of the sorted binary file hashes.
-async function putDocument(id: string, files: FileEntry[]): Promise<RootEntry> {
+// Uploads a docSchema in the given schema, like rmapi-js putEntries. A v3 hash
+// is sha256 of the sorted binary file hashes; a v4 hash is sha256 of the body.
+async function putDocument(id: string, files: FileEntry[], schema: Schema = "3"): Promise<RootEntry> {
   const sorted = [...files].sort(byId);
-  const lines = ["3", ...sorted.map((f) => `${f.hash}:0:${f.id}:0:${f.size}`)];
-  const hash = sha256(Buffer.concat(sorted.map((f) => Buffer.from(f.hash, "hex"))));
-  await putBlob(`${id}.docSchema`, Buffer.from(`${lines.join("\n")}\n`), hash);
-  return {
-    hash,
-    id,
-    files: sorted.length,
-    size: sorted.reduce((sum, f) => sum + f.size, 0),
-  };
+  const size = sorted.reduce((sum, f) => sum + f.size, 0);
+  const header = schema === "4" ? [`0:${id}:${sorted.length}:${size}`] : [];
+  const lines = [schema, ...header, ...sorted.map((f) => `${f.hash}:0:${f.id}:0:${f.size}`)];
+  const body = Buffer.from(`${lines.join("\n")}\n`);
+  const hash =
+    schema === "4" ? sha256(body) : sha256(Buffer.concat(sorted.map((f) => Buffer.from(f.hash, "hex"))));
+  await putBlob(`${id}.docSchema`, body, hash);
+  return { hash, id, files: sorted.length, size };
 }
 
 // Reads the root, applies mutate, then swaps the root with a generation check.
@@ -214,7 +219,7 @@ async function commit(mutate: (entries: RootEntry[]) => Promise<RootEntry[]>): P
       // Like rmapi, a 200 that echoes another root hash did not commit ours.
       const root = rootResponse.safeParse(json(await check(res).text()));
       if (!root.success || root.data.hash !== hash) {
-        throw new RemarkableError("unavailable", res.status, "root hash mismatch");
+        throw new RemarkableError("unavailable", res.status, "root hash mismatch; the write may have been applied, list before retrying");
       }
       return;
     }
@@ -228,7 +233,7 @@ async function commit(mutate: (entries: RootEntry[]) => Promise<RootEntry[]>): P
 async function readItem(entries: RootEntry[], id: string): Promise<Item> {
   const entry = entries.find((row) => row.id === id);
   if (!entry) throw new RemarkableError("not_found");
-  const files = await documentFiles(entry);
+  const { schema, files } = await documentFiles(entry);
   const metaFile = files.find((file) => file.id.endsWith(".metadata"));
   if (!metaFile) throw new RemarkableError("not_found");
   const text = await getBlob(metaFile.hash, metaFile.id);
@@ -242,6 +247,7 @@ async function readItem(entries: RootEntry[], id: string): Promise<Item> {
   if (!parsed.success) throw new RemarkableError("unavailable");
   if (parsed.data.deleted) throw new RemarkableError("not_found");
   return {
+    schema,
     files,
     meta,
     type: parsed.data.type,
@@ -409,7 +415,7 @@ export async function moveDocument(input: {
     const doc = await putDocument(id, [
       ...item.files.filter((file) => !file.id.endsWith(".metadata")),
       metaFile,
-    ]);
+    ], item.schema);
     return entries.map((entry) => (entry.id === id ? doc : entry));
   });
   return { id };

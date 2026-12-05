@@ -62,7 +62,7 @@ Safety rules:
 
 - Writes only add new content-addressed blobs and swap the root with a generation check; on a conflict they reload and retry (up to 5 times). They follow the rmapi sync v3/v4 format and notify devices with `broadcast: true`.
 - Nothing is ever deleted or overwritten. Uploads always create a new document id.
-- Writes refuse to commit unless every line of the root index and of the touched document's index parses strictly (5 fields, 64-hex hash, integer counts, unique ids, v4 header count matches), so an unexpected format is an error, never a dropped entry.
+- Writes refuse to commit unless every line of the root index and of the touched document's index parses strictly (5 fields, 64-hex hash, integer counts, unique ids, a v4 header of `0:.:N:S` for the root or `0:<id>:N:S` for a document with a matching count), so an unexpected format is an error, never a dropped entry. A moved document keeps its index schema (v3 or v4).
 - `move_document` changes only `parent` and/or `visibleName` in `.metadata`, and bumps `version`, sets `metadatamodified` and refreshes `lastModified` as rmapi does. Other files, including `.rm` pages, keep their hashes.
 - `parent` must be an existing folder outside trash: `trash` and any folder inside trash are rejected, and a folder cannot move into itself or its descendants. An item already in trash can be renamed, or restored by moving it to a folder outside trash.
 - Names are trimmed, non-empty, and at most 200 characters.
