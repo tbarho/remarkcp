@@ -304,3 +304,32 @@ export function writeRm(
   parts.push(...(opts.extra ?? []));
   return new Uint8Array(Buffer.concat(parts));
 }
+
+export type WriteLegacyStroke = {
+  tool: number;
+  color: number;
+  width?: number;
+  points: WritePoint[];
+  // claimed point count, defaults to points.length
+  count?: number;
+};
+
+// Pre-v6 page: x in WritePoint is from the left page edge, as on the device.
+export function writeLegacyRm(
+  version: 3 | 5,
+  layers: WriteLegacyStroke[][],
+): Uint8Array {
+  const parts: Buffer[] = [
+    Buffer.from(`reMarkable .lines file, version=${version}          `),
+    u32(layers.length),
+  ];
+  for (const strokes of layers) {
+    parts.push(u32(strokes.length));
+    for (const s of strokes) {
+      parts.push(u32(s.tool), u32(s.color), u32(0), f32(s.width ?? 2));
+      if (version === 5) parts.push(u32(0));
+      parts.push(u32(s.count ?? s.points.length), ...s.points.map(pointV1));
+    }
+  }
+  return new Uint8Array(Buffer.concat(parts));
+}

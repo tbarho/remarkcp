@@ -1,7 +1,15 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { RmError, parseRm, strokesToSvg } from "@/lib/rm";
-import { skipBlock, writeLine, writeLineClaimedPoints, writeRm } from "./rm-write";
+import { svgToPng } from "@/lib/rm/png";
+import { pngPixels } from "./png-pixels";
+import {
+  skipBlock,
+  writeLegacyRm,
+  writeLine,
+  writeLineClaimedPoints,
+  writeRm,
+} from "./rm-write";
 
 describe("parseRm", () => {
   it("extracts typed text with heading, bold, empty, and bullet styles", () => {
@@ -255,5 +263,101 @@ describe("parseRm", () => {
       if (buf.toString("utf8").startsWith("reMarkable")) continue;
       expect(() => parseRm(buf)).toThrow(RmError);
     }
+  });
+});
+
+describe("parseRm v3/v5", () => {
+  const box = [
+    { x: 100, y: 100, speed: 4, direction: 0, width: 8, pressure: 255 },
+    { x: 300, y: 100, width: 8 },
+    { x: 300, y: 300, width: 8 },
+    { x: 100, y: 300, width: 8 },
+    { x: 100, y: 100, width: 8 },
+  ];
+
+  it.each([3, 5] as const)("parses v%i layers and strokes into v6 x space", (version) => {
+    const page = parseRm(
+      writeLegacyRm(version, [
+        [
+          { tool: 15, color: 1, width: 2, points: box.slice(0, 2) },
+          { tool: 6, color: 0, points: [{ x: 702, y: 5 }] },
+        ],
+        [
+          { tool: 8, color: 0, points: [{ x: 0, y: 0 }] },
+          { tool: 17, color: 42, width: 1.5, points: [] },
+        ],
+      ]),
+    );
+    expect(page).toEqual({
+      text: "",
+      highlights: [],
+      strokes: [
+        {
+          tool: 15,
+          color: "grey",
+          thickness: 2,
+          points: [
+            { x: -602, y: 100, speed: 4, direction: 0, width: 8, pressure: 255 },
+            { x: -402, y: 100, speed: 0, direction: 0, width: 8, pressure: 0 },
+          ],
+        },
+        {
+          tool: 6,
+          color: "white",
+          thickness: 2,
+          points: [{ x: 0, y: 5, speed: 0, direction: 0, width: 8, pressure: 0 }],
+        },
+        { tool: 17, color: "unknown", thickness: 1.5, points: [] },
+      ],
+    });
+  });
+
+  it("parses a v5 page with no layers as empty", () => {
+    expect(parseRm(writeLegacyRm(5, []))).toEqual({ text: "", highlights: [], strokes: [] });
+  });
+
+  it("renders v5 ink where it was drawn, not shifted half a page", async () => {
+    const strokes = parseRm(writeLegacyRm(5, [[{ tool: 2, color: 0, width: 2, points: box }]])).strokes;
+    const img = pngPixels(await svgToPng(strokesToSvg(strokes)));
+    expect([img.width, img.height]).toEqual([900, 1200]);
+    // device (100..300, 100..300) scales by 1200/1872 to about (64..192, 64..192)
+    expect(img.dark(60, 60, 70, 200)).toBeGreaterThan(50);
+    expect(img.dark(185, 60, 200, 200)).toBeGreaterThan(50);
+    expect(img.dark(200, 0, 900, 1200)).toBe(0);
+    expect(img.dark(0, 200, 900, 1200)).toBe(0);
+  });
+
+  it.each([
+    ["header only", (b: Uint8Array) => b.subarray(0, 43)],
+    ["truncated stroke header", (b: Uint8Array) => b.subarray(0, 43 + 4 + 4 + 10)],
+    ["truncated points", (b: Uint8Array) => b.subarray(0, b.length - 1)],
+    ["trailing bytes", (b: Uint8Array) => Buffer.concat([b, Buffer.from([0])])],
+  ])("rejects malformed v5: %s", (_, cut) => {
+    const good = writeLegacyRm(5, [[{ tool: 2, color: 0, points: box }]]);
+    expect(() => parseRm(cut(good))).toThrow(RmError);
+  });
+
+  it("rejects a v5 point count that overruns the buffer without allocating", () => {
+    expect(() =>
+      parseRm(writeLegacyRm(5, [[{ tool: 2, color: 0, points: box, count: 0x0fffffff / 24 }]])),
+    ).toThrow(RmError);
+  });
+
+  it("rejects v5 strokes whose total points exceed the cap", () => {
+    expect(() =>
+      parseRm(writeLegacyRm(5, [[{ tool: 2, color: 0, points: [], count: 2_000_001 }]])),
+    ).toThrow("too-many-points");
+  });
+
+  it("rejects v3/v5 bodies read with the other layout and unknown versions", () => {
+    const v5 = Buffer.from(writeLegacyRm(5, [[{ tool: 2, color: 0, points: box }]]));
+    v5.write("3", 32);
+    expect(() => parseRm(v5)).toThrow(RmError);
+    const v4 = Buffer.from(writeLegacyRm(5, []));
+    v4.write("4", 32);
+    expect(() => parseRm(v4)).toThrow(RmError);
+    const unpadded = Buffer.from(writeLegacyRm(5, []));
+    unpadded.write("x", 42);
+    expect(() => parseRm(unpadded)).toThrow(RmError);
   });
 });
