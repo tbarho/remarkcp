@@ -2,6 +2,7 @@ import { createMcpHandler } from "mcp-handler";
 import { z } from "zod";
 import { version } from "../../package.json";
 import { authorize } from "../../lib/auth";
+import { getSql, schemaReady } from "../../lib/page-index";
 import { searchPages } from "../../lib/page-index/search";
 import {
   checkConnection,
@@ -20,7 +21,7 @@ const mcp = createMcpHandler(
       "status",
       {
         description:
-          "Server name, version, read-only and writesEnabled flags, whether a reMarkable token is configured, whether the cloud accepted a token exchange, and whether page search is available (DATABASE_URL is set). Connection errors are a short class only.",
+          "Server name, version, read-only and writesEnabled flags, whether a reMarkable token is configured, whether the cloud accepted a token exchange, and whether page search is available (DATABASE_URL is set and the schema is applied). Connection errors are a short class only.",
       },
       async () => {
         const remarkable = await checkConnection();
@@ -36,7 +37,7 @@ const mcp = createMcpHandler(
                 remarkableTokenConfigured: Boolean(process.env.REMARKABLE_TOKEN),
                 remarkableConnected: remarkable.connected,
                 remarkableError: remarkable.error,
-                pageSearchAvailable: Boolean(process.env.DATABASE_URL),
+                pageSearchAvailable: await pageSearchReady(),
               }),
             },
           ],
@@ -168,6 +169,16 @@ const mcp = createMcpHandler(
   },
   { serverInfo: { name: "remarkcp", version } },
 );
+
+// Any database error reads as unavailable, like search_pages itself.
+async function pageSearchReady(): Promise<boolean> {
+  try {
+    const sql = getSql();
+    return sql ? await schemaReady(sql) : false;
+  } catch {
+    return false;
+  }
+}
 
 async function handle(request: Request): Promise<Response> {
   return authorize(request) ?? mcp(request);

@@ -3,10 +3,15 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { GET, POST } from "@/app/mcp/route";
 import { resetRemarkableClient } from "@/lib/remarkable";
+import { schemaReady } from "@/lib/page-index";
 import { searchPages } from "@/lib/page-index/search";
 import { writeLine, writeRm } from "./rm-write";
 
 vi.mock("@/lib/page-index/search", () => ({ searchPages: vi.fn() }));
+vi.mock("@/lib/page-index", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/page-index")>("@/lib/page-index");
+  return { ...actual, schemaReady: vi.fn(async () => true) };
+});
 
 const SECRET = "test-secret";
 const URL = "http://localhost/mcp";
@@ -21,6 +26,7 @@ afterEach(() => {
   delete process.env.REMARKABLE_TOKEN;
   resetRemarkableClient();
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -142,50 +148,40 @@ describe("/mcp", () => {
     ["registers", "postgres://u:p@db.invalid:5432/app", ["search_pages"]],
     ["does not register", undefined, []],
   ])("%s search_pages by DATABASE_URL", async (_name, url, expected) => {
-    const saved = process.env.DATABASE_URL;
-    if (url) process.env.DATABASE_URL = url;
-    else delete process.env.DATABASE_URL;
-    try {
-      const list = await post(
-        { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
-        { authorization: `Bearer ${SECRET}` },
-      );
-      const tools = (parseRpc(await list.text()).result as { tools: { name: string }[] }).tools;
-      expect(tools.map((tool) => tool.name).filter((name) => name === "search_pages")).toEqual(expected);
-    } finally {
-      process.env.DATABASE_URL = saved;
-    }
+    vi.stubEnv("DATABASE_URL", url ?? "");
+    const list = await post(
+      { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+      { authorization: `Bearer ${SECRET}` },
+    );
+    const tools = (parseRpc(await list.text()).result as { tools: { name: string }[] }).tools;
+    expect(tools.map((tool) => tool.name).filter((name) => name === "search_pages")).toEqual(expected);
   });
 
   it("search_pages returns hits and maps failures to unavailable", async () => {
-    const saved = process.env.DATABASE_URL;
-    process.env.DATABASE_URL = "postgres://u:p@db.invalid:5432/app";
-    try {
-      const hit = { notebookId: "nb1", pageId: "p1", provenance: "ocr", snippet: "groceries" };
-      vi.mocked(searchPages).mockResolvedValueOnce([hit]);
-      const call = (id: number, args: Record<string, unknown>) =>
-        post(
-          { jsonrpc: "2.0", id, method: "tools/call", params: { name: "search_pages", arguments: args } },
-          { authorization: `Bearer ${SECRET}` },
-        );
+    vi.stubEnv("DATABASE_URL", "postgres://u:p@db.invalid:5432/app");
+    const hit = { notebookId: "nb1", pageId: "p1", provenance: "ocr", snippet: "groceries" };
+    vi.mocked(searchPages).mockResolvedValueOnce([hit]);
+    const call = (id: number, args: Record<string, unknown>) =>
+      post(
+        { jsonrpc: "2.0", id, method: "tools/call", params: { name: "search_pages", arguments: args } },
+        { authorization: `Bearer ${SECRET}` },
+      );
 
-      const ok = parseRpc(await (await call(1, { query: "groceries" })).text());
-      const okContent = (ok.result as { content: { text: string }[] }).content;
-      expect(JSON.parse(okContent[0].text)).toEqual([hit]);
-      expect(searchPages).toHaveBeenCalledWith("groceries", 10);
+    const ok = parseRpc(await (await call(1, { query: "groceries" })).text());
+    const okContent = (ok.result as { content: { text: string }[] }).content;
+    expect(JSON.parse(okContent[0].text)).toEqual([hit]);
+    expect(searchPages).toHaveBeenCalledWith("groceries", 10);
 
-      vi.mocked(searchPages).mockRejectedValueOnce(new Error("connection refused postgres://secret"));
-      const bad = parseRpc(await (await call(2, { query: "x", limit: 3 })).text());
-      const badResult = bad.result as { isError: boolean; content: { text: string }[] };
-      expect(badResult.isError).toBe(true);
-      expect(JSON.parse(badResult.content[0].text)).toEqual({ error: "unavailable" });
-      expect(searchPages).toHaveBeenLastCalledWith("x", 3);
-    } finally {
-      process.env.DATABASE_URL = saved;
-    }
+    vi.mocked(searchPages).mockRejectedValueOnce(new Error("connection refused postgres://secret"));
+    const bad = parseRpc(await (await call(2, { query: "x", limit: 3 })).text());
+    const badResult = bad.result as { isError: boolean; content: { text: string }[] };
+    expect(badResult.isError).toBe(true);
+    expect(JSON.parse(badResult.content[0].text)).toEqual({ error: "unavailable" });
+    expect(searchPages).toHaveBeenLastCalledWith("x", 3);
   });
 
   it("calls status without exposing the reMarkable token", async () => {
+    vi.mocked(schemaReady).mockClear();
     process.env.REMARKABLE_TOKEN = "must-not-appear";
     vi.stubGlobal(
       "fetch",
@@ -214,8 +210,27 @@ describe("/mcp", () => {
       remarkableError: null,
       pageSearchAvailable: Boolean(process.env.DATABASE_URL),
     });
+    expect(schemaReady).toHaveBeenCalledTimes(process.env.DATABASE_URL ? 1 : 0);
     expect(JSON.stringify(payload)).not.toContain("must-not-appear");
     expect(JSON.stringify(payload)).not.toContain("fixture-user-token");
+  });
+
+  it.each([
+    ["no DATABASE_URL", undefined, async () => true, false],
+    ["schema applied", "postgres://u:p@db.invalid:5432/app", async () => true, true],
+    ["schema missing", "postgres://u:p@db.invalid:5432/app", async () => false, false],
+    ["database unreachable", "postgres://u:p@db.invalid:5432/app", async () => Promise.reject(new Error("ENOTFOUND")), false],
+  ])("status reports pageSearchAvailable with %s", async (_name, url, ready, expected) => {
+    vi.stubEnv("DATABASE_URL", url ?? "");
+    vi.mocked(schemaReady).mockReset().mockImplementation(ready);
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 500 })));
+    const res = await post(
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "status", arguments: {} } },
+      { authorization: `Bearer ${SECRET}` },
+    );
+    const content = (parseRpc(await res.text()).result as { content: { text: string }[] }).content;
+    expect(JSON.parse(content[0].text).pageSearchAvailable).toBe(expected);
+    expect(schemaReady).toHaveBeenCalledTimes(url ? 1 : 0);
   });
 
   it("reports remarkableConnected false with a short error class", async () => {
