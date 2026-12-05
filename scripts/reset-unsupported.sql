@@ -1,0 +1,20 @@
+-- Lets /api/index retry pages marked unsupported by a single permanent failure
+-- (unparseable or oversize; failures = 1). Pages rejected by the model 3 times
+-- (failures >= 3) stay unsupported. Run by hand, after reviewing the SELECT:
+--   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 -f scripts/reset-unsupported.sql
+-- A page whose bytes still fail to parse is marked unsupported again on the next pass.
+
+SELECT id, asset_id, sha256, entry_hash, failures FROM page_versions
+WHERE unsupported AND failures <= 1;
+
+-- page_assets.current_version_id references page_versions; the next pass sets it again.
+UPDATE page_assets SET current_version_id = NULL
+WHERE current_version_id IN (SELECT id FROM page_versions WHERE unsupported AND failures <= 1);
+
+-- Unsupported versions keep no text, but clear any so the version delete cannot fail.
+DELETE FROM page_chunks
+WHERE version_id IN (SELECT id FROM page_versions WHERE unsupported AND failures <= 1);
+DELETE FROM page_text_layers
+WHERE version_id IN (SELECT id FROM page_versions WHERE unsupported AND failures <= 1);
+
+DELETE FROM page_versions WHERE unsupported AND failures <= 1;

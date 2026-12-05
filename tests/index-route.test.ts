@@ -178,6 +178,11 @@ async function pass(body?: unknown) {
   };
 }
 
+// Parsed console.warn lines; beforeEach silences them.
+function warned(): Record<string, unknown>[] {
+  return vi.mocked(console.warn).mock.calls.map(([line]) => JSON.parse(line as string));
+}
+
 function rmDownloads(): string[] {
   return vi
     .mocked(getFile)
@@ -260,6 +265,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     vi.mocked(embedText).mockResolvedValue(null);
     vi.mocked(put).mockResolvedValue({ url: "https://blob.invalid/x" } as Awaited<ReturnType<typeof put>>);
     vi.mocked(del).mockResolvedValue(undefined);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
   });
 
   it("rejects requests without the bearer secret", async () => {
@@ -882,6 +888,77 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     vi.clearAllMocks();
     expect(await pass()).toMatchObject({ unsupported: 1 });
     expect(rmDownloads()).toEqual([]);
+  });
+
+  it("logs one line per page marked unsupported or restricted, with ids, hashes, sizes and codes only", async () => {
+    const pages = {
+      v5: v5(),
+      junk: new TextEncoder().encode("password: hunter22 is not an rm file"),
+      big: ink(3),
+      cred: typed("wifi password: hunter22"),
+      ocrCred: ink(5),
+      rejected: ink(6),
+    };
+    // Two earlier model rejections: the next one marks the page unsupported.
+    const sixth = asset("nb1/p6");
+    await sql`INSERT INTO page_assets (id, notebook_id) VALUES (${sixth}, 'nb1')`;
+    await sql`INSERT INTO page_versions (id, asset_id, sha256, failures) VALUES ('v6', ${sixth}, ${sha(pages.rejected)}, 2)`;
+    vi.mocked(ocrPage)
+      .mockResolvedValueOnce({ ocr: "handwritten password: hunter22" })
+      .mockRejectedValueOnce(rejected());
+    const library = (aliases: boolean) =>
+      notebook("nb1", [
+        { id: "p1", bytes: pages.v5, ...(aliases ? { entryHash: "alias-v5" } : {}) },
+        { id: "p2", bytes: pages.junk },
+        { id: "p3", bytes: pages.big, entryHash: "big-entry", size: 50 * 1024 * 1024 + 1 },
+        { id: "p4", bytes: pages.cred, ...(aliases ? { entryHash: "alias-cred" } : {}) },
+        { id: "p5", bytes: pages.ocrCred },
+        { id: "p6", bytes: pages.rejected },
+      ]);
+    setLibrary([library(false)]);
+
+    expect(await pass()).toMatchObject({ unsupported: 4, restricted: 2, processed: 0, failed: 0 });
+    const line = (page: string, outcome: string, reason: string, bytes: Uint8Array, extra = {}) => ({
+      event: "index_page_marked",
+      outcome,
+      reason,
+      assetId: asset(`nb1/${page}`),
+      entryHash: sha(bytes),
+      size: bytes.length,
+      sha256: sha(bytes),
+      bytes: bytes.length,
+      ...extra,
+    });
+    expect(warned()).toEqual([
+      line("p1", "unsupported", "rm_error", pages.v5, { error: "unavailable", rmVersion: 5 }),
+      line("p2", "unsupported", "rm_error", pages.junk, { error: "unavailable", rmVersion: null }),
+      {
+        event: "index_page_marked",
+        outcome: "unsupported",
+        reason: "oversize",
+        assetId: asset("nb1/p3"),
+        entryHash: "big-entry",
+        size: 50 * 1024 * 1024 + 1,
+      },
+      line("p4", "restricted", "credentials", pages.cred),
+      line("p5", "restricted", "ocr_credentials", pages.ocrCred),
+      line("p6", "unsupported", "model_rejected", pages.rejected),
+    ]);
+
+    // Known bytes under a new entry hash: alias recorded and logged again.
+    vi.mocked(console.warn).mockClear();
+    setLibrary([library(true)]);
+    expect(await pass()).toMatchObject({ unsupported: 4, restricted: 2, failed: 0 });
+    expect(warned()).toEqual([
+      { ...line("p1", "unsupported", "known_unsupported", pages.v5), entryHash: "alias-v5" },
+      { ...line("p4", "restricted", "known_restricted", pages.cred), entryHash: "alias-cred" },
+    ]);
+    expect(vi.mocked(console.warn).mock.calls.flat().join("\n")).not.toMatch(/hunter22|password/);
+
+    // Nothing new is marked once every version is known.
+    vi.mocked(console.warn).mockClear();
+    expect(await pass()).toMatchObject({ unsupported: 4, restricted: 2 });
+    expect(console.warn).not.toHaveBeenCalled();
   });
 
   it("skips page ids that are not UUIDs", async () => {
