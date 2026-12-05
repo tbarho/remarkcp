@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { APICallError, NoObjectGeneratedError } from "ai";
 import { authorize } from "@/lib/auth";
 import {
   type Sql,
@@ -22,7 +21,7 @@ import {
   syncVisibility,
   unembeddedChunks,
 } from "@/lib/page-index";
-import { embedText, ocrPage } from "@/lib/page-index/models";
+import { embedText, modelRejected, ocrPage } from "@/lib/page-index/models";
 import { preparePage, withOcr } from "@/lib/page-index/prepare";
 import {
   type Document,
@@ -118,15 +117,6 @@ async function download(entry: FileEntry): Promise<Uint8Array> {
   } finally {
     clearTimeout(timer);
   }
-}
-
-// Schema-invalid output and non-retryable 4xx repeat on retry; network, 5xx and
-// timeouts do not count.
-function modelRejected(err: unknown): boolean {
-  return (
-    NoObjectGeneratedError.isInstance(err) ||
-    (APICallError.isInstance(err) && !err.isRetryable)
-  );
 }
 
 async function readContent(doc: Document): Promise<Record<string, unknown> | null> {

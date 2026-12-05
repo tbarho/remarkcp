@@ -26,10 +26,10 @@ vi.mock("@/lib/remarkable", async () => {
   };
 });
 
-vi.mock("@/lib/page-index/models", () => ({
-  ocrPage: vi.fn(),
-  embedText: vi.fn(),
-}));
+vi.mock("@/lib/page-index/models", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/page-index/models")>("@/lib/page-index/models");
+  return { ...actual, ocrPage: vi.fn(), embedText: vi.fn() };
+});
 
 vi.mock("@/lib/rm/png", async () => {
   const actual = await vi.importActual<typeof import("@/lib/rm/png")>("@/lib/rm/png");
@@ -47,7 +47,9 @@ const { getFile, listLibrary } = await import("@/lib/remarkable");
 const { ocrPage, embedText } = await import("@/lib/page-index/models");
 const { put, del } = await import("@vercel/blob");
 const { svgToPng } = await import("@/lib/rm/png");
-const { APICallError, NoObjectGeneratedError } = await import("ai");
+const { NoObjectGeneratedError } = await import("ai");
+const { GatewayAuthenticationError, GatewayInternalServerError, GatewayInvalidRequestError, GatewayRateLimitError } =
+  await import("@ai-sdk/gateway");
 
 const SECRET = "test-secret";
 
@@ -85,7 +87,7 @@ function v5(): Uint8Array {
 }
 
 function rejected(): Error {
-  return new APICallError({ message: "bad image", url: "u", requestBodyValues: {}, statusCode: 400 });
+  return new GatewayInvalidRequestError({ message: "bad image", statusCode: 400 });
 }
 
 function ink(seed: number): Uint8Array {
@@ -766,8 +768,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
   });
 
   it("transient model and render errors are never counted toward unsupported", async () => {
-    const retryable = new APICallError({ message: "busy", url: "u", requestBodyValues: {}, statusCode: 503 });
-    vi.mocked(ocrPage).mockRejectedValue(retryable);
+    vi.mocked(ocrPage).mockRejectedValue(new GatewayInternalServerError({ statusCode: 503 }));
     setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
     for (let i = 0; i < 4; i++) expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
     expect(await versions("nb1/p1")).toEqual([]);
@@ -775,6 +776,22 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     vi.mocked(svgToPng).mockRejectedValueOnce(new Error("wasm failed"));
     expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
     expect(await versions("nb1/p1")).toEqual([]);
+  });
+
+  it("gateway auth and rate-limit errors never mark pages unsupported or block a later index", async () => {
+    vi.mocked(ocrPage)
+      .mockRejectedValueOnce(new GatewayAuthenticationError())
+      .mockRejectedValueOnce(new GatewayAuthenticationError())
+      .mockRejectedValueOnce(new GatewayRateLimitError())
+      .mockRejectedValueOnce(new GatewayAuthenticationError());
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+    for (let i = 0; i < 4; i++) expect(await pass()).toMatchObject({ failed: 1, unsupported: 0, done: true });
+    expect(await versions("nb1/p1")).toEqual([]);
+
+    expect(await pass()).toMatchObject({ processed: 1, failed: 0 });
+    expect(await layers("nb1/p1")).toEqual([
+      { provenance: "ocr", text: "handwritten groceries", chunks: 1, embedded: 0 },
+    ]);
   });
 
   it("known unsupported bytes under a new entry hash are recorded as an alias", async () => {

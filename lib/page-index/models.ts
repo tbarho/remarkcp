@@ -1,4 +1,5 @@
-import { embedMany, generateObject } from "ai";
+import { GatewayInvalidRequestError, GatewayResponseError } from "@ai-sdk/gateway";
+import { NoObjectGeneratedError, RetryError, embedMany, generateObject } from "ai";
 import { z } from "zod";
 
 const ocrSchema = z.object({
@@ -29,6 +30,18 @@ export async function ocrPage(
     ],
   });
   return result.object;
+}
+
+// Errors that repeat for the same page: unusable output, or the gateway
+// rejecting the request (400/422). Auth, quota, rate limit, model-name, 5xx
+// and timeouts are not about the page and never count.
+export function modelRejected(err: unknown): boolean {
+  const last = RetryError.isInstance(err) ? err.lastError : err;
+  return (
+    NoObjectGeneratedError.isInstance(last) ||
+    ((GatewayInvalidRequestError.isInstance(last) || GatewayResponseError.isInstance(last)) &&
+      (last.statusCode === 400 || last.statusCode === 422))
+  );
 }
 
 // Embedding failure is never fatal: callers store the chunk without a vector.
