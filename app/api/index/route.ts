@@ -1,17 +1,26 @@
+import { randomUUID } from "node:crypto";
+import { APICallError, NoObjectGeneratedError } from "ai";
 import { authorize } from "@/lib/auth";
 import {
   type Sql,
   type VersionRef,
   type VersionState,
+  acquireLease,
+  countUnembedded,
+  failVersion,
   getSql,
   hashRmBytes,
   loadVersions,
   putLayers,
   putVersion,
+  releaseLease,
   restrictVersion,
   retryBlobDeletes,
   schemaReady,
+  setCurrent,
+  setEmbedding,
   syncVisibility,
+  unembeddedChunks,
 } from "@/lib/page-index";
 import { embedText, ocrPage } from "@/lib/page-index/models";
 import { preparePage, withOcr } from "@/lib/page-index/prepare";
@@ -25,6 +34,7 @@ import {
   mapLimit,
   pageIdsFromContent,
 } from "@/lib/remarkable";
+import { RmError } from "@/lib/rm";
 
 export const maxDuration = 300;
 
@@ -32,19 +42,27 @@ export const maxDuration = 300;
 // render, OCR, embeddings) must fit in it.
 const DEADLINE_MARGIN_MS = 60_000;
 const MODEL_TIMEOUT_MS = 45_000;
+const EMBED_TIMEOUT_MS = 20_000;
+const DOWNLOAD_TIMEOUT_MS = 30_000;
+const BACKFILL_MS = 20_000;
+const BACKFILL_LIMIT = 50;
 const CONTENT_CONCURRENCY = 8;
-const LOCK_KEY = 0x72656d61; // "rema"
+// Same cap as getFile; larger pages are marked unsupported without a download.
+const MAX_RM_BYTES = 50 * 1024 * 1024;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type Stats = {
   processed: number;
   skipped: number;
   restricted: number;
+  unsupported: number;
   failed: number;
+  unembedded: number;
   documentsRemaining: number;
   done: boolean;
 };
 
-type Outcome = "processed" | "skipped" | "restricted";
+type Outcome = "processed" | "skipped" | "restricted" | "unsupported";
 
 export async function POST(request: Request): Promise<Response> {
   const denied = authorize(request);
@@ -57,41 +75,65 @@ export async function POST(request: Request): Promise<Response> {
     return Response.json({ error: "schema_missing" }, { status: 503 });
   }
   const limit = await readLimit(request);
+  if (limit === null) return Response.json({ error: "invalid_limit" }, { status: 400 });
 
-  // Session-level lock: lock and unlock must run on the same connection.
-  const conn = await sql.reserve();
+  const holder = randomUUID();
+  if (!(await acquireLease(sql, holder))) {
+    return Response.json({ error: "busy" }, { status: 409 });
+  }
   try {
-    const [{ locked }] = await conn<{ locked: boolean }[]>`
-      SELECT pg_try_advisory_lock(${LOCK_KEY}) AS locked
-    `;
-    if (!locked) return Response.json({ error: "busy" }, { status: 409 });
-    try {
-      return Response.json(await indexPass(sql, limit, deadline));
-    } finally {
-      await conn`SELECT pg_advisory_unlock(${LOCK_KEY})`;
-    }
+    return Response.json(await indexPass(sql, limit, deadline));
   } finally {
-    conn.release();
+    await releaseLease(sql, holder);
   }
 }
 
-async function readLimit(request: Request): Promise<number> {
+// No body or no limit: unlimited. Anything but a positive integer: null.
+async function readLimit(request: Request): Promise<number | null> {
+  let body: unknown;
   try {
-    const body = (await request.json()) as { limit?: unknown };
-    if (typeof body.limit === "number" && body.limit >= 1) {
-      return Math.floor(body.limit);
-    }
+    body = await request.json();
   } catch {
-    // no body
+    return Infinity;
   }
-  return Infinity;
+  const limit = (body as { limit?: unknown } | null)?.limit;
+  if (limit === undefined) return Infinity;
+  return Number.isInteger(limit) && (limit as number) >= 1 ? (limit as number) : null;
+}
+
+function timeout(deadline: number, ms: number): AbortSignal {
+  return AbortSignal.timeout(Math.max(1, Math.min(deadline - Date.now(), ms)));
+}
+
+// getFile takes no signal, so a hung download is abandoned rather than aborted.
+async function download(entry: FileEntry): Promise<Uint8Array> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      getFile(entry),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("download timeout")), DOWNLOAD_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// Schema-invalid output and non-retryable 4xx repeat on retry; network, 5xx and
+// timeouts do not count.
+function modelRejected(err: unknown): boolean {
+  return (
+    NoObjectGeneratedError.isInstance(err) ||
+    (APICallError.isInstance(err) && !err.isRetryable)
+  );
 }
 
 async function readContent(doc: Document): Promise<Record<string, unknown> | null> {
   const entry = doc.files.find((file) => file.id.endsWith(".content"));
   if (!entry) return null;
   try {
-    const content: unknown = JSON.parse(new TextDecoder().decode(await getFile(entry)));
+    const content: unknown = JSON.parse(new TextDecoder().decode(await download(entry)));
     return content && typeof content === "object" ? (content as Record<string, unknown>) : null;
   } catch {
     return null;
@@ -103,11 +145,14 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
     processed: 0,
     skipped: 0,
     restricted: 0,
+    unsupported: 0,
     failed: 0,
+    unembedded: 0,
     documentsRemaining: 0,
     done: false,
   };
   await retryBlobDeletes(sql);
+  await backfillEmbeddings(sql, deadline);
 
   const library = await listLibrary();
   const byId = new Map(library.documents.map((doc) => [doc.id, doc]));
@@ -120,6 +165,13 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
   let clean = library.complete;
   let attempts = 0;
   const seen: string[] = [];
+  const current: [string, string][] = [];
+  const finish = async (hideUnseen: boolean) => {
+    await setCurrent(sql, current);
+    await syncVisibility(sql, seen, hideUnseen);
+    stats.unembedded = await countUnembedded(sql);
+    return stats;
+  };
 
   for (let i = 0; i < notebooks.length; i++) {
     const doc = notebooks[i];
@@ -129,22 +181,24 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
       continue;
     }
     for (const { id: pageId } of pageIdsFromContent(content, doc.files)) {
+      // pageId becomes part of asset ids and blob keys.
+      if (!UUID.test(pageId)) continue;
       const rmFile = findRmFile(doc.files, pageId);
       if (!rmFile) continue;
       const assetId = `${doc.id}/${pageId}`;
 
       // Known versions cost no download, so they never count against the deadline.
       const known = versions.get(`${assetId}:${rmFile.hash}`);
-      if (known?.restricted || known?.hasOcr) {
-        stats[known.restricted ? "restricted" : "skipped"]++;
+      if (known && (known.restricted || known.unsupported || known.hasOcr)) {
+        stats[known.restricted ? "restricted" : known.unsupported ? "unsupported" : "skipped"]++;
         seen.push(assetId);
+        current.push([assetId, known.id]);
         continue;
       }
 
       if (Date.now() >= deadline || attempts >= limit) {
         stats.documentsRemaining = notebooks.length - i;
-        await syncVisibility(sql, seen, false);
-        return stats;
+        return finish(false);
       }
       attempts++;
       seen.push(assetId);
@@ -158,8 +212,17 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
   }
 
   stats.done = true;
-  await syncVisibility(sql, seen, clean);
-  return stats;
+  return finish(clean);
+}
+
+// Retries chunks whose embedding failed in an earlier pass, in its own time budget.
+async function backfillEmbeddings(sql: Sql, deadline: number): Promise<void> {
+  const signal = timeout(deadline, BACKFILL_MS);
+  for (const chunk of await unembeddedChunks(sql, BACKFILL_LIMIT)) {
+    if (signal.aborted) return;
+    const embedding = await embedText(chunk.text, signal);
+    if (embedding) await setEmbedding(sql, chunk.id, embedding);
+  }
 }
 
 async function indexPage(
@@ -170,7 +233,12 @@ async function indexPage(
   rmFile: FileEntry,
   deadline: number,
 ): Promise<Outcome> {
-  const rmBytes = await getFile(rmFile);
+  if (rmFile.size > MAX_RM_BYTES) {
+    const ref = { assetId, notebookId, sha256: rmFile.hash, entryHash: rmFile.hash };
+    await failVersion(sql, ref, true);
+    return "unsupported";
+  }
+  const rmBytes = await download(rmFile);
   const ref: VersionRef = {
     assetId,
     notebookId,
@@ -185,27 +253,44 @@ async function indexPage(
     await restrictVersion(sql, ref);
     return "restricted";
   }
+  if (known?.unsupported) {
+    await failVersion(sql, ref, true);
+    return "unsupported";
+  }
   if (known?.hasOcr) {
     await putVersion(sql, ref, null);
     return "skipped";
   }
 
-  const page = await preparePage(rmBytes);
+  let page;
+  try {
+    page = await preparePage(rmBytes);
+  } catch (err) {
+    // Unparseable (e.g. pre-v6) or too large to render: fails the same way every time.
+    if (!(err instanceof RmError)) throw err;
+    await failVersion(sql, ref, true);
+    return "unsupported";
+  }
   if (!page) {
     await restrictVersion(sql, ref);
     return "restricted";
   }
 
-  const signal = AbortSignal.timeout(
-    Math.max(1, Math.min(deadline - Date.now(), MODEL_TIMEOUT_MS)),
-  );
-  const layers = withOcr(page.layers, await ocrPage(page.pngBytes, signal));
+  let ocr;
+  try {
+    ocr = await ocrPage(page.pngBytes, timeout(deadline, MODEL_TIMEOUT_MS));
+  } catch (err) {
+    if (modelRejected(err) && (await failVersion(sql, ref, false))) return "unsupported";
+    throw err;
+  }
+  const layers = withOcr(page.layers, ocr);
   if (!layers) {
     await restrictVersion(sql, ref);
     return "restricted";
   }
 
-  // Embeddings are computed before any transaction opens.
+  // Embeddings are computed before any transaction opens, with their own budget.
+  const signal = timeout(deadline, EMBED_TIMEOUT_MS);
   const embedded = await Promise.all(
     layers.map(async (layer) => ({
       ...layer,

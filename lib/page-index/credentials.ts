@@ -1,8 +1,12 @@
 // One screen for every stored text: native .rm text, OCR and vision summary.
 const CRED_PATTERNS = [
-  /\b(?:password|passwd|pwd|pw|pin|passcode)\s*(?:[:=]|\bis\b)\s*\S+/i,
-  /(?:token|secret|api[_-]?key)\s*[:=]\s*\S+/i,
+  /\b(?:password|passwd|pwd|pw|pin|passcode)\b(?:\s*[:=]|\s+-|\s+is\b)\s*\S+/i,
+  // No separator ("password hunter2"): only a value with a digit or symbol.
+  /\b(?:password|passwd|pwd|passcode)\s+(?=\S*[\d!@#$%^&*])\S{4,}/i,
+  /(?:token|secret|api[_ -]?key)\s*[:=]\s*\S+/i,
   /\bbearer\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{8,}/i,
+  // Bearer token without digits: mixed case or a token symbol, unlike prose.
+  /\b(?:Bearer|bearer|BEARER)\s+(?=[A-Za-z._~+/=-]*(?:[a-z][A-Z]|[._~+/=]))[A-Za-z._~+/=-]{12,}/,
   /\bsk-[A-Za-z0-9_-]{20,}/,
   /\bAKIA[0-9A-Z]{16}\b/,
   /\b(?:ghp|gho|ghs|github_pat)_[A-Za-z0-9_]{20,}/,
@@ -10,6 +14,9 @@ const CRED_PATTERNS = [
   /\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/,
   /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
   /\b[0-9]{13,19}\b/,
+  // Card numbers written in groups: 4-4-4-4(-3) and Amex 4-6-5.
+  /\b[0-9]{4}(?:[ -][0-9]{4}){3}(?:[ -]?[0-9]{1,3})?\b/,
+  /\b[0-9]{4}[ -][0-9]{6}[ -][0-9]{5}\b/,
   /\b[0-9]{3}[- ][0-9]{2}[- ][0-9]{4}\b/,
 ];
 

@@ -5,7 +5,16 @@ import type { TextLayer } from "./prepare";
 
 export type Sql = postgres.Sql;
 
-export type VersionState = { restricted: boolean; hasOcr: boolean };
+export type VersionState = {
+  id: string;
+  restricted: boolean;
+  unsupported: boolean;
+  hasOcr: boolean;
+};
+
+// Model rejections of one version before it is marked unsupported.
+export const MAX_FAILURES = 3;
+const LEASE = "6 minutes";
 
 export type VersionRef = {
   assetId: string;
@@ -42,23 +51,50 @@ function blobEnabled(): boolean {
   return Boolean(process.env.BLOB_STORE_ID);
 }
 
+// Checks objects from the end of schema.sql, so a partly applied file reads as missing.
 export async function schemaReady(sql: Sql): Promise<boolean> {
   const [row] = await sql<{ ready: boolean }[]>`
-    SELECT EXISTS (
-      SELECT 1 FROM information_schema.columns
-      WHERE table_schema = current_schema()
-        AND table_name = 'page_versions' AND column_name = 'entry_hash'
-    ) AS ready
+    SELECT to_regclass('uq_page_chunks_layer') IS NOT NULL
+      AND to_regclass('index_lease') IS NOT NULL
+      AND EXISTS (
+        SELECT 1 FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'page_assets' AND column_name = 'current_version_id'
+      ) AS ready
   `;
   return row.ready;
+}
+
+// One pass at a time. Returns false while another unexpired lease is held.
+export async function acquireLease(sql: Sql, holder: string): Promise<boolean> {
+  const rows = await sql`
+    INSERT INTO index_lease (id, holder, expires_at)
+    VALUES (1, ${holder}, NOW() + ${LEASE}::interval)
+    ON CONFLICT (id) DO UPDATE SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at
+    WHERE index_lease.expires_at < NOW()
+    RETURNING holder
+  `;
+  return rows.length === 1;
+}
+
+export async function releaseLease(sql: Sql, holder: string): Promise<void> {
+  await sql`DELETE FROM index_lease WHERE holder = ${holder}`;
 }
 
 // Keyed by `${assetId}:${hash}` for both sha256 and entry_hash.
 export async function loadVersions(sql: Sql): Promise<Map<string, VersionState>> {
   const rows = await sql<
-    { asset_id: string; sha256: string; entry_hash: string | null; restricted: boolean; has_ocr: boolean }[]
+    {
+      id: string;
+      asset_id: string;
+      sha256: string;
+      entry_hash: string | null;
+      restricted: boolean;
+      unsupported: boolean;
+      has_ocr: boolean;
+    }[]
   >`
-    SELECT v.asset_id, v.sha256, v.entry_hash, v.restricted,
+    SELECT v.id, v.asset_id, v.sha256, v.entry_hash, v.restricted, v.unsupported,
       EXISTS (
         SELECT 1 FROM page_text_layers l
         WHERE l.version_id = v.id AND l.provenance = 'ocr'
@@ -67,7 +103,12 @@ export async function loadVersions(sql: Sql): Promise<Map<string, VersionState>>
   `;
   const map = new Map<string, VersionState>();
   for (const row of rows) {
-    const state = { restricted: row.restricted, hasOcr: row.has_ocr };
+    const state = {
+      id: row.id,
+      restricted: row.restricted,
+      unsupported: row.unsupported,
+      hasOcr: row.has_ocr,
+    };
     map.set(`${row.asset_id}:${row.sha256}`, state);
     if (row.entry_hash) map.set(`${row.asset_id}:${row.entry_hash}`, state);
   }
@@ -95,6 +136,7 @@ export async function putVersion(
     ON CONFLICT (asset_id, sha256) DO UPDATE SET entry_hash = EXCLUDED.entry_hash
     RETURNING id, blob_key
   `;
+  await setCurrent(sql, [[ref.assetId, row.id]]);
   if (pngBytes && !row.blob_key && blobEnabled()) {
     const key = `pages/${ref.assetId}/${ref.sha256}.png`;
     await put(key, Buffer.from(pngBytes), {
@@ -118,11 +160,57 @@ export async function restrictVersion(sql: Sql, ref: VersionRef): Promise<void> 
       ON CONFLICT (asset_id, sha256) DO UPDATE SET restricted = true, entry_hash = EXCLUDED.entry_hash
       RETURNING id, blob_key
     `;
-    await tx`DELETE FROM page_chunks WHERE version_id = ${version.id}`;
-    await tx`DELETE FROM page_text_layers WHERE version_id = ${version.id}`;
+    await dropText(tx, version.id);
     return version;
   });
+  await setCurrent(sql, [[ref.assetId, row.id]]);
   if (row.blob_key) await deleteBlob(sql, row.id, row.blob_key);
+}
+
+// Records a failure of a version that will fail again. permanent (unparseable or
+// too large) marks it unsupported at once; a model rejection only after
+// MAX_FAILURES. Unsupported versions keep no text or PNG and are never retried.
+// Returns whether the version is now unsupported.
+export async function failVersion(
+  sql: Sql,
+  ref: VersionRef,
+  permanent: boolean,
+): Promise<boolean> {
+  await putAsset(sql, ref.assetId, ref.notebookId);
+  const row = await sql.begin(async (tx) => {
+    const [version] = await tx<{ id: string; blob_key: string | null; unsupported: boolean }[]>`
+      INSERT INTO page_versions (id, asset_id, sha256, entry_hash, failures, unsupported)
+      VALUES (${randomUUID()}, ${ref.assetId}, ${ref.sha256}, ${ref.entryHash}, 1, ${permanent})
+      ON CONFLICT (asset_id, sha256) DO UPDATE SET
+        failures = page_versions.failures + 1,
+        unsupported = page_versions.unsupported OR EXCLUDED.unsupported
+          OR page_versions.failures + 1 >= ${MAX_FAILURES},
+        entry_hash = EXCLUDED.entry_hash
+      RETURNING id, blob_key, unsupported
+    `;
+    if (version.unsupported) await dropText(tx, version.id);
+    return version;
+  });
+  await setCurrent(sql, [[ref.assetId, row.id]]);
+  if (row.unsupported && row.blob_key) await deleteBlob(sql, row.id, row.blob_key);
+  return row.unsupported;
+}
+
+async function dropText(tx: postgres.TransactionSql, versionId: string): Promise<void> {
+  await tx`DELETE FROM page_chunks WHERE version_id = ${versionId}`;
+  await tx`DELETE FROM page_text_layers WHERE version_id = ${versionId}`;
+}
+
+// Points each asset at the version the cloud lists now, so an A->B->A edit
+// serves A again. pairs: [assetId, versionId].
+export async function setCurrent(sql: Sql, pairs: [string, string][]): Promise<void> {
+  if (pairs.length === 0) return;
+  await sql`
+    UPDATE page_assets a SET current_version_id = p.version_id
+    FROM (SELECT * FROM unnest(${pairs.map((p) => p[0])}::text[], ${pairs.map((p) => p[1])}::text[])
+      AS t(asset_id, version_id)) p
+    WHERE a.id = p.asset_id AND a.current_version_id IS DISTINCT FROM p.version_id
+  `;
 }
 
 async function deleteBlob(sql: Sql, versionId: string, key: string): Promise<void> {
@@ -136,7 +224,8 @@ async function deleteBlob(sql: Sql, versionId: string, key: string): Promise<voi
 
 export async function retryBlobDeletes(sql: Sql): Promise<void> {
   const rows = await sql<{ id: string; blob_key: string }[]>`
-    SELECT id, blob_key FROM page_versions WHERE restricted AND blob_key IS NOT NULL
+    SELECT id, blob_key FROM page_versions
+    WHERE (restricted OR unsupported) AND blob_key IS NOT NULL
   `;
   for (const row of rows) await deleteBlob(sql, row.id, row.blob_key);
 }
@@ -164,6 +253,27 @@ export async function putLayers(
       `;
     }
   });
+}
+
+// Chunks stored without a vector because embedding failed or timed out.
+export async function unembeddedChunks(
+  sql: Sql,
+  limit: number,
+): Promise<{ id: string; text: string }[]> {
+  return sql<{ id: string; text: string }[]>`
+    SELECT id, text FROM page_chunks WHERE embedding IS NULL ORDER BY created_at, id LIMIT ${limit}
+  `;
+}
+
+export async function setEmbedding(sql: Sql, chunkId: string, embedding: number[]): Promise<void> {
+  await sql`UPDATE page_chunks SET embedding = ${JSON.stringify(embedding)}::vector WHERE id = ${chunkId}`;
+}
+
+export async function countUnembedded(sql: Sql): Promise<number> {
+  const [row] = await sql<{ n: number }[]>`
+    SELECT COUNT(*)::int AS n FROM page_chunks WHERE embedding IS NULL
+  `;
+  return row.n;
 }
 
 // Seen assets are always made visible. Unseen ones are hidden only after a

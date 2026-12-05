@@ -48,6 +48,24 @@ function sha(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+// Page ids must be UUIDs; tests name pages "p1" and map them both ways.
+const names = new Map<string, string>();
+function uid(name: string): string {
+  const id = `00000000-0000-4000-8000-${Buffer.from(name).toString("hex").padStart(12, "0")}`;
+  names.set(id, name);
+  return id;
+}
+
+// "nb1/p1" -> "nb1/<uuid of p1>", and back.
+function asset(short: string): string {
+  const [nb, page] = short.split("/");
+  return `${nb}/${uid(page)}`;
+}
+function short(assetId: string): string {
+  const [nb, page] = assetId.split("/");
+  return `${nb}/${names.get(page) ?? page}`;
+}
+
 function typed(text: string): Uint8Array {
   return writeRm({ paragraphs: [{ text }] });
 }
@@ -59,7 +77,8 @@ function ink(seed: number): Uint8Array {
 }
 
 // blank: listed in .content but never drawn, so the cloud has no .rm for it
-type Page = { id: string; bytes: Uint8Array; entryHash?: string; deleted?: boolean; blank?: boolean };
+// size overrides the listed entry size.
+type Page = { id: string; bytes: Uint8Array; entryHash?: string; deleted?: boolean; blank?: boolean; size?: number };
 
 function notebook(
   id: string,
@@ -74,11 +93,11 @@ function notebook(
       opts.content ??
       JSON.stringify(
         opts.format === "pages"
-          ? { pages: pages.map((p) => p.id) }
+          ? { pages: pages.map((p) => uid(p.id)) }
           : {
               cPages: {
                 pages: pages.map((p, i) => ({
-                  id: p.id,
+                  id: uid(p.id),
                   idx: { value: `a${i}` },
                   ...(p.deleted ? { deleted: { value: 1 } } : {}),
                 })),
@@ -91,7 +110,7 @@ function notebook(
     if (page.blank) continue;
     const hash = page.entryHash ?? sha(page.bytes);
     cloud.blobs.set(hash, page.bytes);
-    files.push({ id: `${id}/${page.id}.rm`, hash, size: page.bytes.length });
+    files.push({ id: `${id}/${uid(page.id)}.rm`, hash, size: page.size ?? page.bytes.length });
   }
   return {
     id,
@@ -130,7 +149,9 @@ async function pass(body?: unknown) {
     processed: number;
     skipped: number;
     restricted: number;
+    unsupported: number;
     failed: number;
+    unembedded: number;
     documentsRemaining: number;
     done: boolean;
   };
@@ -140,7 +161,8 @@ function rmDownloads(): string[] {
   return vi
     .mocked(getFile)
     .mock.calls.map(([entry]) => entry.id)
-    .filter((id) => id.endsWith(".rm"));
+    .filter((id) => id.endsWith(".rm"))
+    .map((id) => `${short(id.slice(0, -3))}.rm`);
 }
 
 describe.skipIf(!hasDatabase)("POST /api/index", () => {
@@ -149,7 +171,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
   async function versions(assetId: string) {
     return sql<{ id: string; sha256: string; entry_hash: string | null; restricted: boolean; blob_key: string | null }[]>`
       SELECT id, sha256, entry_hash, restricted, blob_key FROM page_versions
-      WHERE asset_id = ${assetId} ORDER BY created_at
+      WHERE asset_id = ${asset(assetId)} ORDER BY created_at
     `;
   }
 
@@ -159,27 +181,29 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
         (SELECT COUNT(*)::int FROM page_chunks c WHERE c.layer_id = l.id) AS chunks,
         (SELECT COUNT(*)::int FROM page_chunks c WHERE c.layer_id = l.id AND c.embedding IS NOT NULL) AS embedded
       FROM page_text_layers l JOIN page_versions v ON v.id = l.version_id
-      WHERE v.asset_id = ${assetId} ORDER BY l.provenance
+      WHERE v.asset_id = ${asset(assetId)} ORDER BY l.provenance
     `;
   }
 
   async function chunkCount(assetId: string): Promise<number> {
     const [row] = await sql<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM page_chunks c JOIN page_versions v ON v.id = c.version_id
-      WHERE v.asset_id = ${assetId}
+      WHERE v.asset_id = ${asset(assetId)}
     `;
     return row.n;
   }
 
   async function hidden(): Promise<Record<string, boolean>> {
     const rows = await sql<{ id: string; hidden: boolean }[]>`SELECT id, hidden FROM page_assets`;
-    return Object.fromEntries(rows.map((r) => [r.id, r.hidden]));
+    return Object.fromEntries(rows.map((r) => [short(r.id), r.hidden]));
   }
 
   // A clean version from an earlier run: native layer and PNG, but no OCR layer.
-  async function seedWithoutOcr(assetId: string, bytes: Uint8Array, blobKey: string | null) {
+  async function seedWithoutOcr(shortId: string, bytes: Uint8Array, blobKey: string | null) {
+    const assetId = asset(shortId);
     await sql`INSERT INTO page_assets (id, notebook_id) VALUES (${assetId}, ${assetId.split("/")[0]})`;
     await sql`INSERT INTO page_versions (id, asset_id, sha256, blob_key) VALUES ('v-seed', ${assetId}, ${sha(bytes)}, ${blobKey})`;
+    await sql`UPDATE page_assets SET current_version_id = 'v-seed' WHERE id = ${assetId}`;
     await sql`INSERT INTO page_text_layers (id, version_id, provenance, text) VALUES ('l-seed', 'v-seed', 'native', 'meeting notes')`;
     await sql`INSERT INTO page_chunks (id, version_id, layer_id, text, tsvector) VALUES ('c-seed', 'v-seed', 'l-seed', 'meeting notes', to_tsvector('english', 'meeting notes'))`;
   }
@@ -193,7 +217,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
   });
 
   beforeEach(async () => {
-    await sql`TRUNCATE page_chunks, page_text_layers, page_versions, page_assets`;
+    await sql`TRUNCATE page_chunks, page_text_layers, page_versions, page_assets, index_lease`;
     process.env.REMARKCP_AUTH_SECRET = SECRET;
     process.env.DATABASE_URL = DATABASE_URL;
     process.env.BLOB_STORE_ID = "store_test";
@@ -222,40 +246,80 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     expect(listLibrary).not.toHaveBeenCalled();
   });
 
-  it("returns 503 and runs no DDL when the schema is not migrated", async () => {
-    await sql`ALTER TABLE page_versions RENAME COLUMN entry_hash TO entry_hash_old`;
+  // Each case undoes one late step of schema.sql, as a partly applied file would.
+  it.each([
+    [
+      "uq_page_chunks_layer",
+      "ALTER INDEX uq_page_chunks_layer RENAME TO uq_page_chunks_layer_old",
+      "ALTER INDEX uq_page_chunks_layer_old RENAME TO uq_page_chunks_layer",
+    ],
+    [
+      "index_lease",
+      "ALTER TABLE index_lease RENAME TO index_lease_old",
+      "ALTER TABLE index_lease_old RENAME TO index_lease",
+    ],
+    [
+      "current_version_id",
+      "ALTER TABLE page_assets RENAME COLUMN current_version_id TO current_version_id_old",
+      "ALTER TABLE page_assets RENAME COLUMN current_version_id_old TO current_version_id",
+    ],
+  ])("returns 503 and runs no DDL without %s", async (_name, undo, redo) => {
+    await sql.unsafe(undo);
     try {
       const res = await post();
       expect(res.status).toBe(503);
       expect(await res.json()).toEqual({ error: "schema_missing" });
-      const [col] = await sql`
-        SELECT COUNT(*)::int AS n FROM information_schema.columns
-        WHERE table_name = 'page_versions' AND column_name = 'entry_hash'
-      `;
-      expect(col.n).toBe(0);
-    } finally {
-      await sql`ALTER TABLE page_versions RENAME COLUMN entry_hash_old TO entry_hash`;
-    }
-  });
-
-  it("returns 409 while another pass holds the advisory lock", async () => {
-    const holder = await sql.reserve();
-    try {
-      await holder`SELECT pg_advisory_lock(${0x72656d61})`;
-      const res = await post();
-      expect(res.status).toBe(409);
       expect(listLibrary).not.toHaveBeenCalled();
     } finally {
-      await holder`SELECT pg_advisory_unlock(${0x72656d61})`;
-      holder.release();
+      await sql.unsafe(redo);
     }
+  });
+
+  it("returns 409 while another pass holds an unexpired lease and takes over an expired one", async () => {
+    await sql`INSERT INTO index_lease (id, holder, expires_at) VALUES (1, 'other', NOW() + interval '1 minute')`;
+    const res = await post();
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: "busy" });
+    expect(listLibrary).not.toHaveBeenCalled();
+
+    // A killed pass never releases; its lease lapses on its own.
+    await sql`UPDATE index_lease SET expires_at = NOW() - interval '1 second'`;
+    expect((await post()).status).toBe(200);
+    expect(await sql`SELECT * FROM index_lease`).toEqual([]);
+  });
+
+  it("holds a 6 minute lease during the pass", async () => {
+    let lease: { holder: string; minutes: number }[] = [];
+    vi.mocked(listLibrary).mockImplementationOnce(async () => {
+      lease = await sql`
+        SELECT holder, ROUND(EXTRACT(EPOCH FROM expires_at - NOW()) / 60)::int AS minutes FROM index_lease
+      `;
+      return cloud.library;
+    });
+    expect((await post()).status).toBe(200);
+    expect(lease).toEqual([{ holder: expect.stringMatching(/^[0-9a-f-]{36}$/), minutes: 6 }]);
+  });
+
+  it("releases the lease when the cloud listing throws", async () => {
+    vi.mocked(listLibrary).mockRejectedValueOnce(new Error("cloud down"));
+    await expect(post()).rejects.toThrow("cloud down");
+    expect(await sql`SELECT * FROM index_lease`).toEqual([]);
     expect((await post()).status).toBe(200);
   });
 
-  it("releases the lock when the cloud listing throws", async () => {
-    vi.mocked(listLibrary).mockRejectedValueOnce(new Error("cloud down"));
-    await expect(post()).rejects.toThrow("cloud down");
-    expect((await post()).status).toBe(200);
+  it.each([[{ limit: 0 }], [{ limit: -1 }], [{ limit: 1.5 }], [{ limit: "2" }]])(
+    "returns 400 for %j",
+    async (body) => {
+      const res = await post(body);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: "invalid_limit" });
+      expect(listLibrary).not.toHaveBeenCalled();
+    },
+  );
+
+  it("treats a null JSON body as no limit", async () => {
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }, { id: "p2", bytes: ink(2) }])]);
+    expect(await pass(null)).toMatchObject({ processed: 2, done: true });
   });
 
   it("indexes firmware 3 cPages and legacy pages notebooks, skipping deleted pages, trash and non-notebooks", async () => {
@@ -275,7 +339,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
 
     const stats = await pass();
 
-    expect(stats).toEqual({ processed: 2, skipped: 0, restricted: 0, failed: 0, documentsRemaining: 0, done: true });
+    expect(stats).toEqual({ processed: 2, skipped: 0, restricted: 0, unsupported: 0, failed: 0, unembedded: 3, documentsRemaining: 0, done: true });
     expect(Object.keys(await hidden()).sort()).toEqual(["nb1/p1", "nb2/q1"]);
     expect(await layers("nb1/p1")).toEqual([
       { provenance: "native", text: "project kickoff", chunks: 1, embedded: 0 },
@@ -285,8 +349,8 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
       { provenance: "ocr", text: "handwritten groceries", chunks: 1, embedded: 0 },
     ]);
     const [v1] = await versions("nb1/p1");
-    expect(v1).toMatchObject({ sha256: sha(page1), entry_hash: sha(page1), restricted: false, blob_key: `pages/nb1/p1/${sha(page1)}.png` });
-    expect(put).toHaveBeenCalledWith(`pages/nb1/p1/${sha(page1)}.png`, expect.any(Buffer), {
+    expect(v1).toMatchObject({ sha256: sha(page1), entry_hash: sha(page1), restricted: false, blob_key: `pages/${asset("nb1/p1")}/${sha(page1)}.png` });
+    expect(put).toHaveBeenCalledWith(`pages/${asset("nb1/p1")}/${sha(page1)}.png`, expect.any(Buffer), {
       access: "private",
       addRandomSuffix: false,
       allowOverwrite: true,
@@ -372,7 +436,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     expect(await pass()).toMatchObject({ processed: 1 });
 
     expect(await versions("nb1/p1")).toEqual([
-      expect.objectContaining({ id: "v-seed", restricted: false, blob_key: `pages/nb1/p1/${sha(bytes)}.png` }),
+      expect.objectContaining({ id: "v-seed", restricted: false, blob_key: `pages/${asset("nb1/p1")}/${sha(bytes)}.png` }),
     ]);
     expect(await layers("nb1/p1")).toEqual([
       { provenance: "native", text: "meeting notes", chunks: 1, embedded: 0 },
@@ -382,29 +446,30 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
 
   it("re-OCR keeps an existing PNG instead of uploading it again", async () => {
     const bytes = typed("meeting notes");
-    await seedWithoutOcr("nb1/p1", bytes, "pages/nb1/p1/old.png");
+    await seedWithoutOcr("nb1/p1", bytes, `pages/${asset("nb1/p1")}/old.png`);
     setLibrary([notebook("nb1", [{ id: "p1", bytes }])]);
 
     expect(await pass()).toMatchObject({ processed: 1 });
     expect(put).not.toHaveBeenCalled();
-    expect((await versions("nb1/p1"))[0].blob_key).toBe("pages/nb1/p1/old.png");
+    expect((await versions("nb1/p1"))[0].blob_key).toBe(`pages/${asset("nb1/p1")}/old.png`);
   });
 
   it("OCR that finds a credential on re-OCR restricts the version, deletes text and the blob", async () => {
     const bytes = typed("meeting notes");
-    await seedWithoutOcr("nb1/p1", bytes, "pages/nb1/p1/old.png");
+    await seedWithoutOcr("nb1/p1", bytes, `pages/${asset("nb1/p1")}/old.png`);
     vi.mocked(ocrPage).mockResolvedValue({ ocr: "wifi password: hunter22" });
     setLibrary([notebook("nb1", [{ id: "p1", bytes }])]);
 
     expect(await pass()).toMatchObject({ processed: 0, restricted: 1, failed: 0 });
 
-    expect(del).toHaveBeenCalledWith("pages/nb1/p1/old.png");
+    expect(del).toHaveBeenCalledWith(`pages/${asset("nb1/p1")}/old.png`);
     expect(await versions("nb1/p1")).toEqual([
       expect.objectContaining({ id: "v-seed", restricted: true, blob_key: null }),
     ]);
     expect(await layers("nb1/p1")).toEqual([]);
     expect(await chunkCount("nb1/p1")).toBe(0);
-    expect(embedText).not.toHaveBeenCalled();
+    // Only the pass-start backfill of the seeded chunk, before it was restricted.
+    expect(vi.mocked(embedText).mock.calls.map(([text]) => text)).toEqual(["meeting notes"]);
     expect(put).not.toHaveBeenCalled();
 
     vi.clearAllMocks();
@@ -415,20 +480,20 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
 
   it("keeps blob_key when the blob delete fails and retries the delete on the next pass", async () => {
     const bytes = typed("meeting notes");
-    await seedWithoutOcr("nb1/p1", bytes, "pages/nb1/p1/old.png");
+    await seedWithoutOcr("nb1/p1", bytes, `pages/${asset("nb1/p1")}/old.png`);
     vi.mocked(ocrPage).mockResolvedValue({ ocr: "PIN: 4821" });
     vi.mocked(del).mockRejectedValueOnce(new Error("blob unavailable"));
     setLibrary([notebook("nb1", [{ id: "p1", bytes }])]);
 
     expect(await pass()).toMatchObject({ restricted: 1, failed: 0 });
     expect(await versions("nb1/p1")).toEqual([
-      expect.objectContaining({ restricted: true, blob_key: "pages/nb1/p1/old.png" }),
+      expect.objectContaining({ restricted: true, blob_key: `pages/${asset("nb1/p1")}/old.png` }),
     ]);
     expect(await layers("nb1/p1")).toEqual([]);
 
     vi.mocked(del).mockClear();
     expect(await pass()).toMatchObject({ restricted: 1 });
-    expect(del).toHaveBeenCalledWith("pages/nb1/p1/old.png");
+    expect(del).toHaveBeenCalledWith(`pages/${asset("nb1/p1")}/old.png`);
     expect((await versions("nb1/p1"))[0].blob_key).toBeNull();
   });
 
@@ -456,7 +521,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     expect(await pass()).toMatchObject({ done: true, skipped: 1 });
     expect(await hidden()).toEqual({ "nb1/p1": false, "nb2/p1": true });
     expect(await searchPages("groceries", 10)).toEqual([
-      { notebookId: "nb1", pageId: "p1", provenance: "ocr", snippet: "handwritten groceries" },
+      { notebookId: "nb1", pageId: uid("p1"), provenance: "ocr", snippet: "handwritten groceries" },
     ]);
 
     vi.clearAllMocks();
@@ -525,7 +590,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
       notebook("nb2", [{ id: "p1", bytes: ink(3) }]),
     ]);
 
-    expect(await pass()).toEqual({ processed: 1, skipped: 0, restricted: 0, failed: 0, documentsRemaining: 1, done: false });
+    expect(await pass()).toEqual({ processed: 1, skipped: 0, restricted: 0, unsupported: 0, failed: 0, unembedded: 2, documentsRemaining: 1, done: false });
     expect(await hidden()).toEqual({ "old/p1": false, "nb1/p1": false });
 
     offset = 0;
@@ -538,7 +603,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
 
     expect(await pass({ limit: 2 })).toMatchObject({ processed: 2, documentsRemaining: 1, done: false });
     expect(await pass({ limit: 2 })).toMatchObject({ processed: 1, skipped: 2, done: true });
-    expect(await pass({ limit: 0 })).toMatchObject({ skipped: 3, done: true });
+    expect(await pass({})).toMatchObject({ skipped: 3, done: true });
   });
 
   it("stores a hash mismatch under the computed hash and does not re-download it", async () => {
@@ -594,7 +659,7 @@ describe.skipIf(!hasDatabase)("searchPages", () => {
   });
 
   beforeEach(async () => {
-    await sql`TRUNCATE page_chunks, page_text_layers, page_versions, page_assets`;
+    await sql`TRUNCATE page_chunks, page_text_layers, page_versions, page_assets, index_lease`;
     process.env.REMARKCP_AUTH_SECRET = SECRET;
     process.env.DATABASE_URL = DATABASE_URL;
     delete process.env.BLOB_STORE_ID;
@@ -610,7 +675,7 @@ describe.skipIf(!hasDatabase)("searchPages", () => {
 
   it("returns keyword hits with a 300-character snippet and never restricted pages", async () => {
     const long = `kanban ${"x".repeat(400)}`;
-    vi.mocked(ocrPage).mockImplementation(async () => ({ ocr: "kanban board sketch" }));
+    vi.mocked(ocrPage).mockImplementation(async () => ({ ocr: "board sketch" }));
     setLibrary([
       notebook("nb1", [
         { id: "p1", bytes: typed(long) },
@@ -620,13 +685,28 @@ describe.skipIf(!hasDatabase)("searchPages", () => {
     await pass();
 
     const hits = await searchPages("kanban", 10);
-    expect(hits).toHaveLength(2);
-    expect(hits.every((h) => h.notebookId === "nb1" && h.pageId === "p1")).toBe(true);
-    expect(hits.map((h) => h.provenance).sort()).toEqual(["native", "ocr"]);
-    const native = hits.find((h) => h.provenance === "native")!;
-    expect(native.snippet).toHaveLength(300);
-    expect(native.snippet.endsWith("...")).toBe(true);
-    expect(await searchPages("kanban", 1)).toHaveLength(1);
+    expect(hits).toHaveLength(1);
+    expect(hits[0]).toMatchObject({ notebookId: "nb1", pageId: uid("p1"), provenance: "native" });
+    expect(hits[0].snippet).toHaveLength(300);
+    expect(hits[0].snippet.endsWith("...")).toBe(true);
+  });
+
+  it("returns one hit per page, ranks ties by page id and honours the limit", async () => {
+    vi.mocked(ocrPage).mockResolvedValue({ ocr: "kanban board", summary: "kanban sketch" });
+    setLibrary([
+      notebook("nb2", [{ id: "p1", bytes: typed("kanban") }]),
+      notebook("nb1", [{ id: "p1", bytes: typed("kanban") }]),
+    ]);
+    await pass();
+
+    const hits = await searchPages("kanban", 10);
+    expect(hits.map((h) => h.notebookId)).toEqual(["nb1", "nb2"]);
+    expect((await searchPages("kanban", 1)).map((h) => h.notebookId)).toEqual(["nb1"]);
+  });
+
+  it("passes a timeout signal when embedding the query", async () => {
+    await searchPages("anything", 5);
+    expect(embedText).toHaveBeenCalledWith("anything", expect.any(AbortSignal));
   });
 
   it("returns only the latest version of a page", async () => {

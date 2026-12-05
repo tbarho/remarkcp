@@ -23,6 +23,14 @@ describe("hasCredentials", () => {
     ["PEM private key", "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAI"],
     ["PEM PKCS8 key", "-----BEGIN PRIVATE KEY-----"],
     ["card number", "Card 4111111111111111"],
+    ["grouped card number", "visa 4111 1111 1111 1111"],
+    ["dashed card number", "4111-1111-1111-1111"],
+    ["Amex grouped", "amex 3782 822463 10005"],
+    ["api key with a space", "api key: x"],
+    ["password with no colon", "Password hunter2"],
+    ["password dash", "password - x"],
+    ["Bearer mixed-case token without digits", "Authorization: Bearer abcDEFghiJKLmno"],
+    ["Bearer token with symbols and no digits", "Bearer abc.def_ghi-jkl"],
     ["SSN", "SSN 123-45-6789"],
   ])("detects %s", (_name, text) => {
     expect(hasCredentials(text)).toBe(true);
@@ -38,6 +46,15 @@ describe("hasCredentials", () => {
     "shopping list: milk, eggs, bread",
     "call me at 555 1234",
     "meet john@example.com",
+    "password-protected file",
+    "password reset tomorrow",
+    "the bearer of bad news, again",
+    "Bearer Responsibilities",
+    "bearer instruments",
+    "pin 2 in the doc",
+    "scores 12 15 18 21",
+    "call 555 123 4567",
+    "date 2026 12 04",
   ])("ignores %j", (text) => {
     expect(hasCredentials(text)).toBe(false);
   });
