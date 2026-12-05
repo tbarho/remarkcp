@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Document, FileEntry } from "@/lib/remarkable";
-import { writeLine, writeRm } from "./rm-write";
+import { writeLegacyRm, writeLine, writeRm } from "./rm-write";
 
 // Writes and truncates page_* tables: never run against a hosted database.
 const DATABASE_URL = process.env.DATABASE_URL ?? "";
@@ -80,10 +80,10 @@ function typed(text: string): Uint8Array {
   return writeRm({ paragraphs: [{ text }] });
 }
 
-// Firmware < 3 page: parseRm rejects the version=5 header.
-function v5(): Uint8Array {
+// No such .lines version: parseRm rejects the header.
+function v4(): Uint8Array {
   const bytes = Buffer.from(ink(1));
-  bytes.write("version=5", bytes.indexOf("version=6"));
+  bytes.write("version=4", bytes.indexOf("version=6"));
   return bytes;
 }
 
@@ -440,6 +440,20 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     expect(ocrPage).not.toHaveBeenCalled();
   });
 
+  it("OCRs a firmware 2 (.lines v5) page instead of marking it unsupported", async () => {
+    const bytes = writeLegacyRm(5, [[{ tool: 2, color: 0, points: [{ x: 100, y: 100 }, { x: 300, y: 300 }] }]]);
+    setLibrary([notebook("nb1", [{ id: "p1", bytes }])]);
+
+    expect(await pass()).toMatchObject({ processed: 1, unsupported: 0, failed: 0 });
+    expect(ocrPage).toHaveBeenCalledTimes(1);
+    expect(await versions("nb1/p1")).toEqual([
+      expect.objectContaining({ sha256: sha(bytes), unsupported: false, restricted: false }),
+    ]);
+    expect(await layers("nb1/p1")).toEqual([
+      { provenance: "ocr", text: "handwritten groceries", chunks: 1, embedded: 0 },
+    ]);
+  });
+
   it("does not upload a PNG when Blob is not configured", async () => {
     delete process.env.BLOB_STORE_ID;
     setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(4) }])]);
@@ -758,12 +772,12 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     expect(rmDownloads()).toEqual([]);
   });
 
-  it("limit 1 marks a pre-v6 page unsupported and moves on to the next page", async () => {
-    setLibrary([notebook("nb1", [{ id: "p1", bytes: v5() }, { id: "p2", bytes: ink(2) }])]);
+  it("limit 1 marks an unparseable page unsupported and moves on to the next page", async () => {
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: v4() }, { id: "p2", bytes: ink(2) }])]);
 
     expect(await pass({ limit: 1 })).toMatchObject({ unsupported: 1, processed: 0, failed: 0, done: false });
     expect(await versions("nb1/p1")).toEqual([
-      expect.objectContaining({ sha256: sha(v5()), unsupported: true, restricted: false, blob_key: null }),
+      expect.objectContaining({ sha256: sha(v4()), unsupported: true, restricted: false, blob_key: null }),
     ]);
     expect(await layers("nb1/p1")).toEqual([]);
     expect(ocrPage).not.toHaveBeenCalled();
@@ -777,7 +791,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
 
   it("hides a removed notebook despite a permanently failing page elsewhere", async () => {
     const gone = notebook("gone", [{ id: "p", bytes: ink(1) }]);
-    const bad = notebook("bad", [{ id: "p", bytes: v5() }]);
+    const bad = notebook("bad", [{ id: "p", bytes: v4() }]);
     setLibrary([gone, bad]);
     expect(await pass()).toMatchObject({ processed: 1, unsupported: 1, failed: 0, done: true });
 
@@ -877,7 +891,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
   });
 
   it("known unsupported bytes under a new entry hash are recorded as an alias", async () => {
-    const bytes = v5();
+    const bytes = v4();
     setLibrary([notebook("nb1", [{ id: "p1", bytes }])]);
     await pass();
 
@@ -892,7 +906,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
 
   it("logs one line per page marked unsupported or restricted, with ids, hashes, sizes and codes only", async () => {
     const pages = {
-      v5: v5(),
+      v4: v4(),
       junk: new TextEncoder().encode("password: hunter22 is not an rm file"),
       big: ink(3),
       cred: typed("wifi password: hunter22"),
@@ -908,7 +922,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
       .mockRejectedValueOnce(rejected());
     const library = (aliases: boolean) =>
       notebook("nb1", [
-        { id: "p1", bytes: pages.v5, ...(aliases ? { entryHash: "alias-v5" } : {}) },
+        { id: "p1", bytes: pages.v4, ...(aliases ? { entryHash: "alias-v4" } : {}) },
         { id: "p2", bytes: pages.junk },
         { id: "p3", bytes: pages.big, entryHash: "big-entry", size: 50 * 1024 * 1024 + 1 },
         { id: "p4", bytes: pages.cred, ...(aliases ? { entryHash: "alias-cred" } : {}) },
@@ -930,7 +944,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
       ...extra,
     });
     expect(warned()).toEqual([
-      line("p1", "unsupported", "rm_error", pages.v5, { error: "unavailable", rmVersion: 5 }),
+      line("p1", "unsupported", "rm_error", pages.v4, { error: "unavailable", rmVersion: 4 }),
       line("p2", "unsupported", "rm_error", pages.junk, { error: "unavailable", rmVersion: null }),
       {
         event: "index_page_marked",
@@ -950,7 +964,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     setLibrary([library(true)]);
     expect(await pass()).toMatchObject({ unsupported: 4, restricted: 2, failed: 0 });
     expect(warned()).toEqual([
-      { ...line("p1", "unsupported", "known_unsupported", pages.v5), entryHash: "alias-v5" },
+      { ...line("p1", "unsupported", "known_unsupported", pages.v4), entryHash: "alias-v4" },
       { ...line("p4", "restricted", "known_restricted", pages.cred), entryHash: "alias-cred" },
     ]);
     expect(vi.mocked(console.warn).mock.calls.flat().join("\n")).not.toMatch(/hunter22|password/);

@@ -1,7 +1,19 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { RmError, parseRm, strokesToSvg } from "@/lib/rm";
-import { skipBlock, writeLine, writeLineClaimedPoints, writeRm } from "./rm-write";
+import { svgToPng } from "@/lib/rm/png";
+import { pngPixels } from "./png-pixels";
+import {
+  badTagLine,
+  emptyRootText,
+  longVaruintLine,
+  skipBlock,
+  writeGlyph,
+  writeLegacyRm,
+  writeLine,
+  writeLineClaimedPoints,
+  writeRm,
+} from "./rm-write";
 
 describe("parseRm", () => {
   it("extracts typed text with heading, bold, empty, and bullet styles", () => {
@@ -255,5 +267,244 @@ describe("parseRm", () => {
       if (buf.toString("utf8").startsWith("reMarkable")) continue;
       expect(() => parseRm(buf)).toThrow(RmError);
     }
+  });
+});
+
+describe("parseRm v3/v5", () => {
+  const box = [
+    { x: 100, y: 100, speed: 4, direction: 0, width: 8, pressure: 255 },
+    { x: 300, y: 100, width: 8 },
+    { x: 300, y: 300, width: 8 },
+    { x: 100, y: 300, width: 8 },
+    { x: 100, y: 100, width: 8 },
+  ];
+
+  it.each([3, 5] as const)("parses v%i layers and strokes into v6 x space", (version) => {
+    const page = parseRm(
+      writeLegacyRm(version, [
+        [
+          { tool: 15, color: 1, width: 2, points: box.slice(0, 2) },
+          { tool: 6, color: 0, points: [{ x: 702, y: 5 }] },
+        ],
+        [
+          { tool: 8, color: 0, points: [{ x: 0, y: 0 }] },
+          { tool: 17, color: 42, width: 1.5, points: [] },
+        ],
+      ]),
+    );
+    expect(page).toEqual({
+      text: "",
+      highlights: [],
+      strokes: [
+        {
+          tool: 15,
+          color: "grey",
+          thickness: 2,
+          points: [
+            { x: -602, y: 100, speed: 4, direction: 0, width: 8, pressure: 255 },
+            { x: -402, y: 100, speed: 0, direction: 0, width: 8, pressure: 0 },
+          ],
+        },
+        {
+          tool: 6,
+          color: "white",
+          thickness: 2,
+          points: [{ x: 0, y: 5, speed: 0, direction: 0, width: 8, pressure: 0 }],
+        },
+        { tool: 17, color: "unknown", thickness: 1.5, points: [] },
+      ],
+    });
+  });
+
+  it("parses a v5 page with no layers as empty", () => {
+    expect(parseRm(writeLegacyRm(5, []))).toEqual({ text: "", highlights: [], strokes: [] });
+  });
+
+  it("renders v5 ink where it was drawn, not shifted half a page", async () => {
+    const strokes = parseRm(writeLegacyRm(5, [[{ tool: 2, color: 0, width: 2, points: box }]])).strokes;
+    const img = pngPixels(await svgToPng(strokesToSvg(strokes)));
+    expect([img.width, img.height]).toEqual([900, 1200]);
+    // device (100..300, 100..300) scales by 1200/1872 to about (64..192, 64..192)
+    expect(img.dark(60, 60, 70, 200)).toBeGreaterThan(50);
+    expect(img.dark(185, 60, 200, 200)).toBeGreaterThan(50);
+    expect(img.dark(200, 0, 900, 1200)).toBe(0);
+    expect(img.dark(0, 200, 900, 1200)).toBe(0);
+  });
+
+  it.each([
+    ["header only", (b: Uint8Array) => b.subarray(0, 43)],
+    ["truncated stroke header", (b: Uint8Array) => b.subarray(0, 43 + 4 + 4 + 10)],
+    ["truncated points", (b: Uint8Array) => b.subarray(0, b.length - 1)],
+    ["trailing bytes", (b: Uint8Array) => Buffer.concat([b, Buffer.from([0])])],
+  ])("rejects malformed v5: %s", (_, cut) => {
+    const good = writeLegacyRm(5, [[{ tool: 2, color: 0, points: box }]]);
+    expect(() => parseRm(cut(good))).toThrow(RmError);
+  });
+
+  it("rejects a v5 point count that overruns the buffer without allocating", () => {
+    expect(() =>
+      parseRm(writeLegacyRm(5, [[{ tool: 2, color: 0, points: box, count: 0x0fffffff / 24 }]])),
+    ).toThrow(RmError);
+  });
+
+  it("rejects v5 strokes whose total points exceed the cap", () => {
+    expect(() =>
+      parseRm(writeLegacyRm(5, [[{ tool: 2, color: 0, points: [], count: 2_000_001 }]])),
+    ).toThrow("too-many-points");
+  });
+
+  it("rejects v3/v5 bodies read with the other layout and unknown versions", () => {
+    const v5 = Buffer.from(writeLegacyRm(5, [[{ tool: 2, color: 0, points: box }]]));
+    v5.write("3", 32);
+    expect(() => parseRm(v5)).toThrow(RmError);
+    const v4 = Buffer.from(writeLegacyRm(5, []));
+    v4.write("4", 32);
+    expect(() => parseRm(v4)).toThrow(RmError);
+    const unpadded = Buffer.from(writeLegacyRm(5, []));
+    unpadded.write("x", 42);
+    expect(() => parseRm(unpadded)).toThrow(RmError);
+  });
+});
+
+describe("parseRm v6 edge cases", () => {
+  const end: [number, number] = [0, 0];
+
+  it("keeps only complete highlights and maps unknown colors", () => {
+    const buf = writeRm({
+      extra: [
+        writeGlyph({ text: "gone", deleted: true }),
+        writeGlyph({ text: "novalue", noValue: true }),
+        writeGlyph({ text: "kind", kind: 2 }),
+        writeGlyph({ text: "nocolor", noColor: true }),
+        writeGlyph({ text: "notext", noText: true }),
+        writeGlyph({ text: "" }),
+        writeGlyph({ text: "odd", color: 42 }),
+      ],
+    });
+    expect(parseRm(buf).highlights).toEqual([{ text: "odd", color: "unknown" }]);
+  });
+
+  it("maps line colors, optional ids, and skips non-line values", () => {
+    const pt = { x: 1, y: 2, width: 8 };
+    const buf = writeRm({
+      extra: [
+        writeLine({ tool: 2, color: 0, kind: 4, points: [pt] }),
+        writeLine({ tool: 2, color: 42, ids: [], points: [pt] }),
+        writeLine({ tool: 2, color: 9, ids: [6, 7], rgba: 0xff123456, points: [pt] }),
+        writeLine({ tool: 2, color: 9, ids: [7], points: [pt] }),
+      ],
+    });
+    expect(parseRm(buf).strokes.map((s) => s.color)).toEqual(["unknown", "#123456", "yellow"]);
+  });
+
+  it.each([
+    ["an unknown point version", writeLine({ tool: 2, color: 0, version: 3, points: [{ x: 1, y: 2 }] })],
+    ["a partial point", writeLine({ tool: 2, color: 0, pad: 1, points: [{ x: 1, y: 2 }] })],
+    ["an unexpected tag", badTagLine()],
+    ["a varuint longer than 8 bytes", longVaruintLine()],
+  ])("rejects a line block with %s", (_, line) => {
+    expect(() => parseRm(writeRm({ extra: [line] }))).toThrow(RmError);
+  });
+
+  it("renders checkbox and numbered styles and joins text blocks", () => {
+    const first = writeRm({
+      paragraphs: [
+        { text: "todo", style: 6 },
+        { text: "done", style: 7 },
+        { text: "n", style: 10 },
+      ],
+    });
+    const second = writeRm({ paragraphs: [{ text: "two" }] }).subarray(43);
+    expect(parseRm(Buffer.concat([first, second])).text).toBe("- [ ] todo\n- [x] done\n1. n\ntwo");
+  });
+
+  it("parses a text block with no items as empty text", () => {
+    expect(parseRm(writeRm({ extra: [emptyRootText()] })).text).toBe("");
+  });
+
+  it("expands multi-character deletions and skips empty and formatted items", () => {
+    const a: [number, number] = [1, 1];
+    expect(
+      parseRm(
+        writeRm({
+          items: [
+            { id: a, left: end, right: end, text: "A" },
+            { id: [1, 2], left: a, right: end, deleted: 2 },
+            { id: [1, 4], left: [1, 3], right: end },
+            { id: [1, 5], left: [1, 4], right: end, text: "fmt", fmt: 5 },
+            { id: [1, 9], left: [1, 5], right: end, text: "C" },
+          ],
+        }),
+      ).text,
+    ).toBe("AC");
+  });
+
+  it("orders concurrent inserts from one author by sequence", () => {
+    expect(
+      parseRm(
+        writeRm({
+          items: [
+            { id: [1, 1], left: end, right: end, text: "A" },
+            { id: [1, 5], left: end, right: end, text: "B" },
+            { id: [1, 3], left: end, right: end, text: "C" },
+          ],
+        }),
+      ).text,
+    ).toBe("ACB");
+  });
+
+  it("unstyled paragraphs and a trailing newline render as plain lines", () => {
+    expect(parseRm(writeRm({ items: [{ id: [1, 1], left: end, right: end, text: "A\nB\n" }] })).text).toBe(
+      "A\nB",
+    );
+  });
+
+  it("rejects cyclic text anchors and text over the expansion cap", () => {
+    expect(() =>
+      parseRm(
+        writeRm({
+          items: [
+            { id: [1, 1], left: [1, 2], right: end, text: "A" },
+            { id: [1, 2], left: [1, 1], right: end, text: "B" },
+          ],
+        }),
+      ),
+    ).toThrow(RmError);
+    expect(() =>
+      parseRm(writeRm({ items: [{ id: [1, 1], left: end, right: end, text: "a".repeat(1_000_001) }] })),
+    ).toThrow(RmError);
+  });
+});
+
+describe("strokesToSvg pen styles", () => {
+  const p = { x: 0, y: 0, speed: 0, direction: 0, width: 8, pressure: 0 };
+  const style = (tool: number, thickness = 1, points = [p]) =>
+    strokesToSvg([{ tool, color: "black", thickness, points }]).match(
+      /stroke="([^"]+)" stroke-width="([^"]+)" stroke-opacity="([^"]+)"/,
+    )?.slice(1) ?? null;
+
+  it.each([
+    [4, ["black", "3.6", "1"]],
+    [17, ["black", "3.6", "1"]],
+    [5, ["black", "15", "0.3"]],
+    [18, ["black", "15", "0.3"]],
+    [1, ["black", "2", "0.7"]],
+    [14, ["black", "2", "0.7"]],
+    [7, ["black", "2", "0.7"]],
+    [13, ["black", "2", "0.7"]],
+    [3, ["black", "2", "0.9"]],
+    [16, ["black", "2", "0.9"]],
+    [6, ["white", "4", "1"]],
+    [23, ["black", "2", "0.1"]],
+    [2, ["black", "2", "1"]],
+  ])("tool %i draws as [color, width, opacity] %j", (tool, want) => {
+    expect(style(tool)).toEqual(want);
+  });
+
+  it("floors zero width to 1 and skips erase-area, non-finite widths and points", () => {
+    expect(style(2, 0)).toEqual(["black", "1", "1"]);
+    expect(style(8)).toBeNull();
+    expect(style(2, Number.NaN)).toBeNull();
+    expect(style(2, 1, [{ ...p, x: Number.NaN }])).toBeNull();
   });
 });

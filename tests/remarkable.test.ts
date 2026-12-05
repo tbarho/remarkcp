@@ -15,7 +15,8 @@ import {
   searchDocuments,
   type Document,
 } from "@/lib/remarkable";
-import { writeLine, writeRm } from "./rm-write";
+import { pngPixels } from "./png-pixels";
+import { writeLegacyRm, writeLine, writeRm } from "./rm-write";
 
 const USER_TOKEN_URL =
   "https://webapp-prod.cloud.remarkable.engineering/token/json/2/user/new";
@@ -1035,6 +1036,51 @@ describe("nested .rm paths", () => {
     const inked = await renderPage(id, 1);
     const blank = await renderPage(id, 2);
     expect(inked.png).not.toEqual(blank.png);
+  }, 20000);
+
+  it("reads and renders a firmware 2 notebook with .lines v5 pages", async () => {
+    const id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaab5";
+    const pageId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb5";
+    const docHash = hex(0x330);
+    const rm = writeLegacyRm(5, [
+      [{ tool: 2, color: 0, points: [{ x: 1200, y: 1600 }, { x: 1300, y: 1700 }] }],
+    ]);
+    mockFetch((url) => {
+      if (url === USER_TOKEN_URL) return json(USER_TOKEN);
+      if (url === ROOT_URL) return json(JSON.stringify({ hash: hex(0x302) }));
+      if (url === `${FILES_URL}/${hex(0x302)}`) {
+        return json(indexLines([{ hash: docHash, id }]));
+      }
+      if (url === `${FILES_URL}/${docHash}`) {
+        return json(
+          indexLines([
+            { hash: hex(0x331), id: `${id}.metadata` },
+            { hash: hex(0x332), id: `${id}.content` },
+            { hash: hex(0x333), id: `${id}/${pageId}.rm` },
+          ]),
+        );
+      }
+      if (url === `${FILES_URL}/${hex(0x331)}`) return json(metaJson("Old"));
+      if (url === `${FILES_URL}/${hex(0x332)}`) {
+        return json(JSON.stringify({ fileType: "notebook", pageCount: 1, pages: [pageId] }));
+      }
+      if (url === `${FILES_URL}/${hex(0x333)}`) return new Response(Buffer.from(rm));
+      throw new Error(`unexpected url ${url}`);
+    });
+    await expect(readDocument(id)).resolves.toEqual({
+      id,
+      name: "Old",
+      fileType: "notebook",
+      pageCount: 1,
+      pages: [{ page: 1, text: "", highlights: [] }],
+    });
+    const { png, text } = await renderPage(id, 1);
+    expect(text).toBe("Old page 1");
+    // device (1200..1300, 1600..1700) scales by 1200/1872 to about (769..833, 1026..1090)
+    const img = pngPixels(png);
+    expect(img.dark(760, 1020, 840, 1100)).toBeGreaterThan(50);
+    expect(img.dark(0, 0, 900, 1000)).toBe(0);
+    expect(img.dark(0, 0, 750, 1200)).toBe(0);
   }, 20000);
 
   it("prefers a bare pageUuid.rm over a nested path", async () => {

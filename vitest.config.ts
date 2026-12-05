@@ -20,6 +20,7 @@ export default defineConfig({
         "lib/page-index/**/*.ts",
         "lib/remarkable/pdf.ts",
         "lib/remarkable/write.ts",
+        "lib/rm/index.ts",
       ],
       reporter: [["text", { skipFull: false }]],
       thresholds: { lines: 100, branches: 100, functions: 100, statements: 100 },

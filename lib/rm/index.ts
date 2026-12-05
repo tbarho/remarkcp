@@ -30,7 +30,8 @@ export type RmPage = {
   strokes: RmStroke[];
 };
 
-const HEADER = "reMarkable .lines file, version=6";
+// v3/v5 per sources: rmrl lines.py, ax3l/lines-are-beautiful; 10 space padding.
+const HEADER = /^reMarkable \.lines file, version=([356]) {10}$/;
 const HEADER_LEN = 43;
 const END = "0:0";
 const COLORS = [
@@ -360,7 +361,7 @@ function penStyle(stroke: RmStroke): {
 } | null {
   const tool = stroke.tool;
   if (tool === 8) return null;
-  let width = ((stroke.points[0]?.width ?? 8) / 4) * stroke.thickness;
+  let width = (stroke.points[0].width / 4) * stroke.thickness;
   let opacity = 1;
   let color = stroke.color;
   if (tool === 4 || tool === 17) width *= 1.8;
@@ -514,7 +515,7 @@ function order(items: Item[]): Item[] {
     const list = graph.get(from);
     if (list) list.push(to);
     else graph.set(from, [to]);
-    inDegree.set(to, (inDegree.get(to) ?? 0) + 1);
+    inDegree.set(to, inDegree.get(to)! + 1);
   };
   for (const item of chars) {
     const k = key(item.id);
@@ -541,7 +542,7 @@ function order(items: Item[]): Item[] {
     if (!deps) continue;
     for (let i = 0; i < deps.length; i++) {
       const dep = deps[i];
-      const n = (inDegree.get(dep) ?? 0) - 1;
+      const n = inDegree.get(dep)! - 1;
       inDegree.set(dep, n);
       if (n === 0) insertReady(ready, q, dep);
     }
@@ -588,13 +589,48 @@ function renderText(items: Item[], styles: Map<string, number>): string {
   return paras.join("\n");
 }
 
+// v3/v5: u32 layers; per layer u32 strokes; per stroke u32 pen, u32 color,
+// u32 unknown, f32 width, (v5: 4 unknown bytes), u32 points; 6 f32 per point.
+function readLegacy(cur: Cur, version: number): RmStroke[] {
+  const strokes: RmStroke[] = [];
+  let total = 0;
+  const layers = cur.u32();
+  for (let l = 0; l < layers; l++) {
+    const count = cur.u32();
+    for (let s = 0; s < count; s++) {
+      const tool = cur.u32();
+      const colorId = cur.u32();
+      cur.u32();
+      const thickness = cur.f32();
+      if (version === 5) cur.u32();
+      const n = cur.u32();
+      total += n;
+      if (total > MAX_POINTS) throw new RmError("too-many-points");
+      if (n * 24 > cur.left) fail();
+      const points: RmPoint[] = [];
+      for (let i = 0; i < n; i++) {
+        const p = readPoint(cur, 1);
+        // legacy x starts at the left page edge; v6 is centered on x=0
+        points.push({ ...p, x: p.x - RM_WIDTH / 2 });
+      }
+      if (tool === 8) continue;
+      const color = tool === 6 ? "white" : (COLORS[colorId] ?? "unknown");
+      strokes.push({ tool, color, thickness, points });
+    }
+  }
+  if (cur.left) fail();
+  return strokes;
+}
+
 export function parseRm(buf: Uint8Array): RmPage {
   if (buf.length < HEADER_LEN) fail();
   const head = new TextDecoder().decode(buf.subarray(0, HEADER_LEN));
-  if (!head.startsWith(HEADER) || /[^\u0020]/.test(head.slice(HEADER.length))) {
-    fail();
-  }
+  const version = Number(HEADER.exec(head)?.[1]);
+  if (!version) fail();
   const cur = new Cur(buf, HEADER_LEN);
+  if (version !== 6) {
+    return { text: "", highlights: [], strokes: readLegacy(cur, version) };
+  }
   let text = "";
   const highlights: RmHighlight[] = [];
   const strokes: RmStroke[] = [];

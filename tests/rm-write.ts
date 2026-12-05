@@ -52,9 +52,17 @@ function block(type: number, body: Buffer, current = 1): Buffer {
   ]);
 }
 
-function str(index: number, text: string): Buffer {
+function str(index: number, text: string, fmt?: number): Buffer {
   const bytes = Buffer.from(text, "utf8");
-  return sub(index, Buffer.concat([varuint(bytes.length), u8(1), bytes]));
+  return sub(
+    index,
+    Buffer.concat([
+      varuint(bytes.length),
+      u8(1),
+      bytes,
+      ...(fmt === undefined ? [] : [taggedU32(2, fmt)]),
+    ]),
+  );
 }
 
 export function skipBlock(type = 0x04, payload = Buffer.from("xxxx")): Buffer {
@@ -124,18 +132,26 @@ export function writeLine(opts: {
   thickness?: number;
   points: WritePoint[];
   deleted?: number;
-  version?: 1 | 2;
+  version?: number;
+  // value kind byte, 3 for a line
+  kind?: number;
+  // bytes appended to the packed points
+  pad?: number;
+  // tags after the points: 6 id (default), 7 id, 8 rgba
+  ids?: (6 | 7)[];
+  rgba?: number;
 }): Buffer {
   const version = opts.version ?? 2;
   const encode = version === 1 ? pointV1 : pointV2;
   const value = Buffer.concat([
-    u8(3),
+    u8(opts.kind ?? 3),
     taggedU32(1, opts.tool),
     taggedU32(2, opts.color),
     taggedF64(3, opts.thickness ?? 1),
     taggedF32(4, 0),
-    sub(5, Buffer.concat(opts.points.map(encode))),
-    taggedId(6, [0, 1]),
+    sub(5, Buffer.concat([...opts.points.map(encode), Buffer.alloc(opts.pad ?? 0)])),
+    ...(opts.ids ?? [6]).map((i) => taggedId(i, [0, 1])),
+    ...(opts.rgba === undefined ? [] : [taggedU32(8, opts.rgba)]),
   ]);
   return block(
     0x05,
@@ -181,6 +197,8 @@ export type WriteItem = {
   right: [number, number];
   text?: string;
   deleted?: number;
+  // format tag on the string; parseRm skips such items
+  fmt?: number;
 };
 
 export function writeRm(
@@ -205,7 +223,7 @@ export function writeRm(
         taggedId(4, it.right),
         taggedU32(5, it.deleted ?? 0),
       ];
-      if (it.text) fields.push(str(6, it.text));
+      if (it.text) fields.push(str(6, it.text, it.fmt));
       return sub(0, Buffer.concat(fields));
     });
     parts.push(
@@ -303,4 +321,76 @@ export function writeRm(
   }
   parts.push(...(opts.extra ?? []));
   return new Uint8Array(Buffer.concat(parts));
+}
+
+export type WriteLegacyStroke = {
+  tool: number;
+  color: number;
+  width?: number;
+  points: WritePoint[];
+  // claimed point count, defaults to points.length
+  count?: number;
+};
+
+// Pre-v6 page: x in WritePoint is from the left page edge, as on the device.
+export function writeLegacyRm(
+  version: 3 | 5,
+  layers: WriteLegacyStroke[][],
+): Uint8Array {
+  const parts: Buffer[] = [
+    Buffer.from(`reMarkable .lines file, version=${version}          `),
+    u32(layers.length),
+  ];
+  for (const strokes of layers) {
+    parts.push(u32(strokes.length));
+    for (const s of strokes) {
+      parts.push(u32(s.tool), u32(s.color), u32(0), f32(s.width ?? 2));
+      if (version === 5) parts.push(u32(0));
+      parts.push(u32(s.count ?? s.points.length), ...s.points.map(pointV1));
+    }
+  }
+  return new Uint8Array(Buffer.concat(parts));
+}
+
+// Root text block with no item or format list.
+export function emptyRootText(): Buffer {
+  return block(0x07, Buffer.concat([taggedId(1, [0, 0]), sub(2, Buffer.alloc(0))]));
+}
+
+// Highlight glyph block; each flag drops or changes one field.
+export function writeGlyph(opts: {
+  text: string;
+  color?: number;
+  deleted?: boolean;
+  noValue?: boolean;
+  kind?: number;
+  noColor?: boolean;
+  noText?: boolean;
+}): Buffer {
+  const value = Buffer.concat([
+    u8(opts.kind ?? 1),
+    ...(opts.noColor ? [] : [taggedU32(4, opts.color ?? 0)]),
+    ...(opts.noText ? [] : [str(5, opts.text)]),
+  ]);
+  return block(
+    0x03,
+    Buffer.concat([
+      taggedId(1, [0, 1]),
+      taggedId(2, [1, 1]),
+      taggedId(3, [0, 0]),
+      taggedId(4, [0, 0]),
+      taggedU32(5, opts.deleted ? 1 : 0),
+      ...(opts.noValue ? [] : [sub(6, value)]),
+    ]),
+  );
+}
+
+// Line block whose first tag is not the expected id(1).
+export function badTagLine(): Buffer {
+  return block(0x05, taggedU32(1, 0));
+}
+
+// Line block whose first varuint runs past 8 bytes.
+export function longVaruintLine(): Buffer {
+  return block(0x05, Buffer.alloc(9, 0x80));
 }
