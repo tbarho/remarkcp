@@ -274,10 +274,10 @@ async function indexPage(
   try {
     page = await preparePage(rmBytes);
   } catch (err) {
-    // Unparseable (e.g. pre-v6) or too large to render: fails the same way every time.
+    // Unparseable (e.g. .rm version not 3, 5 or 6) or too large to render: fails the same way every time.
     if (!(err instanceof RmError)) throw err;
     await failVersion(sql, ref, true);
-    // Header version only, never page content: tells pre-v6 pages from parser gaps.
+    // Header version only, never page content: tells unknown versions from parser gaps.
     const header = RM_HEADER.exec(new TextDecoder().decode(rmBytes.subarray(0, 43)));
     return marked("unsupported", "rm_error", {
       ...ids,
