@@ -31,6 +31,11 @@ vi.mock("@/lib/page-index/models", () => ({
   embedText: vi.fn(),
 }));
 
+vi.mock("@/lib/rm/png", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/rm/png")>("@/lib/rm/png");
+  return { ...actual, svgToPng: vi.fn(actual.svgToPng) };
+});
+
 vi.mock("@vercel/blob", () => ({
   put: vi.fn(async () => ({ url: "https://blob.invalid/x" })),
   del: vi.fn(async () => undefined),
@@ -41,6 +46,8 @@ const { searchPages } = await import("@/lib/page-index/search");
 const { getFile, listLibrary } = await import("@/lib/remarkable");
 const { ocrPage, embedText } = await import("@/lib/page-index/models");
 const { put, del } = await import("@vercel/blob");
+const { svgToPng } = await import("@/lib/rm/png");
+const { APICallError, NoObjectGeneratedError } = await import("ai");
 
 const SECRET = "test-secret";
 
@@ -68,6 +75,17 @@ function short(assetId: string): string {
 
 function typed(text: string): Uint8Array {
   return writeRm({ paragraphs: [{ text }] });
+}
+
+// Firmware < 3 page: parseRm rejects the version=5 header.
+function v5(): Uint8Array {
+  const bytes = Buffer.from(ink(1));
+  bytes.write("version=5", bytes.indexOf("version=6"));
+  return bytes;
+}
+
+function rejected(): Error {
+  return new APICallError({ message: "bad image", url: "u", requestBodyValues: {}, statusCode: 400 });
 }
 
 function ink(seed: number): Uint8Array {
@@ -169,8 +187,18 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
   let sql: ReturnType<typeof postgres>;
 
   async function versions(assetId: string) {
-    return sql<{ id: string; sha256: string; entry_hash: string | null; restricted: boolean; blob_key: string | null }[]>`
-      SELECT id, sha256, entry_hash, restricted, blob_key FROM page_versions
+    return sql<
+      {
+        id: string;
+        sha256: string;
+        entry_hash: string | null;
+        restricted: boolean;
+        unsupported: boolean;
+        failures: number;
+        blob_key: string | null;
+      }[]
+    >`
+      SELECT id, sha256, entry_hash, restricted, unsupported, failures, blob_key FROM page_versions
       WHERE asset_id = ${asset(assetId)} ORDER BY created_at
     `;
   }
@@ -644,6 +672,210 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     vi.clearAllMocks();
     expect(await pass()).toMatchObject({ skipped: 1, restricted: 1 });
     expect(rmDownloads()).toEqual([]);
+  });
+
+  it("limit 1 marks a pre-v6 page unsupported and moves on to the next page", async () => {
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: v5() }, { id: "p2", bytes: ink(2) }])]);
+
+    expect(await pass({ limit: 1 })).toMatchObject({ unsupported: 1, processed: 0, failed: 0, done: false });
+    expect(await versions("nb1/p1")).toEqual([
+      expect.objectContaining({ sha256: sha(v5()), unsupported: true, restricted: false, blob_key: null }),
+    ]);
+    expect(await layers("nb1/p1")).toEqual([]);
+    expect(ocrPage).not.toHaveBeenCalled();
+
+    expect(await pass({ limit: 1 })).toMatchObject({ unsupported: 1, processed: 1, done: true });
+
+    vi.clearAllMocks();
+    expect(await pass({ limit: 1 })).toMatchObject({ unsupported: 1, skipped: 1, done: true });
+    expect(rmDownloads()).toEqual([]);
+  });
+
+  it("hides a removed notebook despite a permanently failing page elsewhere", async () => {
+    const gone = notebook("gone", [{ id: "p", bytes: ink(1) }]);
+    const bad = notebook("bad", [{ id: "p", bytes: v5() }]);
+    setLibrary([gone, bad]);
+    expect(await pass()).toMatchObject({ processed: 1, unsupported: 1, failed: 0, done: true });
+
+    setLibrary([bad]);
+    expect(await pass()).toMatchObject({ unsupported: 1, failed: 0, done: true });
+    expect(await hidden()).toEqual({ "gone/p": true, "bad/p": false });
+    expect(await searchPages("groceries", 10)).toEqual([]);
+  });
+
+  it("marks a page too large to render unsupported without OCR", async () => {
+    const points = Array.from({ length: 200_001 }, (_, i) => ({ x: i % 1000, y: i % 700 }));
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: writeRm({ extra: [writeLine({ tool: 2, color: 0, points })] }) }])]);
+
+    expect(await pass()).toMatchObject({ unsupported: 1, failed: 0, done: true });
+    expect(await versions("nb1/p1")).toEqual([expect.objectContaining({ unsupported: true })]);
+    expect(ocrPage).not.toHaveBeenCalled();
+  });
+
+  it("marks an oversize page unsupported under its entry hash without downloading it", async () => {
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1), entryHash: "big-entry", size: 50 * 1024 * 1024 + 1 }])]);
+
+    expect(await pass()).toMatchObject({ unsupported: 1, failed: 0, done: true });
+    expect(rmDownloads()).toEqual([]);
+    expect(await versions("nb1/p1")).toEqual([
+      expect.objectContaining({ sha256: "big-entry", entry_hash: "big-entry", unsupported: true, blob_key: null }),
+    ]);
+
+    vi.clearAllMocks();
+    expect(await pass()).toMatchObject({ unsupported: 1 });
+    expect(rmDownloads()).toEqual([]);
+  });
+
+  it("a model rejection repeating 3 times marks the page unsupported and drops its text and PNG", async () => {
+    const bytes = typed("meeting notes");
+    await seedWithoutOcr("nb1/p1", bytes, `pages/${asset("nb1/p1")}/old.png`);
+    vi.mocked(ocrPage)
+      .mockRejectedValueOnce(rejected())
+      .mockRejectedValueOnce(new NoObjectGeneratedError({ message: "schema", response: {} as never, usage: {} as never, finishReason: "stop" }))
+      .mockRejectedValueOnce(rejected());
+    setLibrary([notebook("nb1", [{ id: "p1", bytes }])]);
+
+    expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
+    expect(await versions("nb1/p1")).toEqual([expect.objectContaining({ failures: 1, unsupported: false })]);
+    expect(await layers("nb1/p1")).toHaveLength(1);
+    expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
+    expect(del).not.toHaveBeenCalled();
+
+    expect(await pass()).toMatchObject({ failed: 0, unsupported: 1, done: true });
+    expect(await versions("nb1/p1")).toEqual([
+      expect.objectContaining({ failures: 3, unsupported: true, blob_key: null }),
+    ]);
+    expect(del).toHaveBeenCalledWith(`pages/${asset("nb1/p1")}/old.png`);
+    expect(await layers("nb1/p1")).toEqual([]);
+
+    vi.clearAllMocks();
+    expect(await pass()).toMatchObject({ unsupported: 1 });
+    expect(rmDownloads()).toEqual([]);
+  });
+
+  it("a model rejection followed by success indexes the page", async () => {
+    vi.mocked(ocrPage).mockRejectedValueOnce(rejected());
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+
+    expect(await pass()).toMatchObject({ failed: 1 });
+    expect(await pass()).toMatchObject({ processed: 1, failed: 0 });
+    expect(await versions("nb1/p1")).toEqual([expect.objectContaining({ failures: 1, unsupported: false })]);
+    expect(await layers("nb1/p1")).toEqual([
+      { provenance: "ocr", text: "handwritten groceries", chunks: 1, embedded: 0 },
+    ]);
+  });
+
+  it("transient model and render errors are never counted toward unsupported", async () => {
+    const retryable = new APICallError({ message: "busy", url: "u", requestBodyValues: {}, statusCode: 503 });
+    vi.mocked(ocrPage).mockRejectedValue(retryable);
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+    for (let i = 0; i < 4; i++) expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
+    expect(await versions("nb1/p1")).toEqual([]);
+
+    vi.mocked(svgToPng).mockRejectedValueOnce(new Error("wasm failed"));
+    expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
+    expect(await versions("nb1/p1")).toEqual([]);
+  });
+
+  it("known unsupported bytes under a new entry hash are recorded as an alias", async () => {
+    const bytes = v5();
+    setLibrary([notebook("nb1", [{ id: "p1", bytes }])]);
+    await pass();
+
+    setLibrary([notebook("nb1", [{ id: "p1", bytes, entryHash: "alias-1" }])]);
+    expect(await pass()).toMatchObject({ unsupported: 1 });
+    expect(await versions("nb1/p1")).toEqual([expect.objectContaining({ entry_hash: "alias-1", unsupported: true })]);
+
+    vi.clearAllMocks();
+    expect(await pass()).toMatchObject({ unsupported: 1 });
+    expect(rmDownloads()).toEqual([]);
+  });
+
+  it("skips page ids that are not UUIDs", async () => {
+    const nb = notebook("nb1", [], { content: JSON.stringify({ pages: ["../../evil"] }) });
+    const bytes = ink(1);
+    cloud.blobs.set(sha(bytes), bytes);
+    nb.files.push({ id: "nb1/../../evil.rm", hash: sha(bytes), size: bytes.length });
+    setLibrary([nb]);
+
+    expect(await pass()).toMatchObject({ processed: 0, failed: 0, done: true });
+    expect(getFile).toHaveBeenCalledTimes(1);
+    expect(await hidden()).toEqual({});
+  });
+
+  it("abandons a page download that hangs past 30 seconds", async () => {
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    try {
+      vi.mocked(getFile)
+        .mockImplementationOnce(async (entry) => cloud.blobs.get(entry.hash)!)
+        .mockImplementationOnce(() => new Promise(() => {}));
+      const res = post();
+      await vi.waitFor(() => expect(rmDownloads()).toHaveLength(1));
+      await vi.advanceTimersByTimeAsync(29_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await (await res).json()).toMatchObject({ failed: 1, done: true });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives embeddings their own signal, separate from OCR", async () => {
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+    await pass();
+    const ocrSignal = vi.mocked(ocrPage).mock.calls[0][1];
+    const embedSignal = vi.mocked(embedText).mock.calls[0][1];
+    expect(ocrSignal).toBeInstanceOf(AbortSignal);
+    expect(embedSignal).toBeInstanceOf(AbortSignal);
+    expect(embedSignal).not.toBe(ocrSignal);
+  });
+
+  it("backfills missing embeddings at the start of the next pass and reports the rest", async () => {
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: typed("alpha") }])]);
+    expect(await pass()).toMatchObject({ processed: 1, unembedded: 2 });
+
+    const vector = Array.from({ length: 1536 }, (_, i) => (i === 3 ? 1 : 0));
+    vi.mocked(embedText).mockImplementation(async (text) => (text === "alpha" ? vector : null));
+    expect(await pass()).toMatchObject({ skipped: 1, unembedded: 1 });
+    expect(await layers("nb1/p1")).toEqual([
+      { provenance: "native", text: "alpha", chunks: 1, embedded: 1 },
+      { provenance: "ocr", text: "handwritten groceries", chunks: 1, embedded: 0 },
+    ]);
+  });
+
+  it("stops the backfill when its time budget runs out", async () => {
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: typed("alpha") }])]);
+    await pass();
+    vi.mocked(embedText).mockClear();
+    // The first embedding call runs until the backfill budget aborts it.
+    vi.mocked(embedText).mockImplementation(async (_text, signal) => {
+      await new Promise((resolve) => signal!.addEventListener("abort", resolve));
+      return null;
+    });
+    const realNow = Date.now.bind(Date);
+    // Read 1 sets the deadline; read 2 sizes the backfill budget at about 200 ms.
+    vi.spyOn(Date, "now")
+      .mockImplementationOnce(realNow)
+      .mockImplementationOnce(() => realNow() + 239_800)
+      .mockImplementation(() => realNow() + 241_000);
+
+    expect(await pass()).toMatchObject({ unembedded: 2 });
+    expect(embedText).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves the current text after an A->B->A edit", async () => {
+    const a = typed("alpha plan");
+    const b = typed("bravo plan");
+    vi.mocked(ocrPage).mockResolvedValue({ ocr: "" });
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: a }])]);
+    await pass();
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: b }])]);
+    await pass();
+    expect((await searchPages("plan", 10)).map((h) => h.snippet)).toEqual(["bravo plan"]);
+
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: a }])]);
+    expect(await pass()).toMatchObject({ skipped: 1, processed: 0 });
+    expect((await searchPages("plan", 10)).map((h) => h.snippet)).toEqual(["alpha plan"]);
   });
 });
 

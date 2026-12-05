@@ -6,7 +6,8 @@
 
 - `search_pages` MCP tool: keyword plus vector (RRF) search over OCR and typed page text.
 - `POST /api/index`: resumable OCR and embedding ingest of notebook pages into Postgres and Vercel Blob; apply `lib/page-index/schema.sql` first.
-- Page index for OCR and search of handwritten content. Not live until the Postgres schema is applied and pages are indexed. Includes SQL migration, ingest module with Postgres and Vercel Blob storage, keyword search over stored text, tighter credential screening, and tests with fake store.
+- `/api/index` marks pages that always fail as unsupported, retries missing embeddings, and uses a self-expiring lease; `search_pages` returns one hit per page.
+- Page index for OCR and search of handwritten content. Not live until the Postgres schema is applied and pages are indexed. Includes SQL migration, ingest module with Postgres and Vercel Blob storage, keyword search over stored text, and tighter credential screening.
 
 ### Fixed
 
