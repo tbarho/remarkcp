@@ -3,7 +3,6 @@ import { createMcpHandler } from "mcp-handler";
 import { z } from "zod";
 import { version } from "../../package.json";
 import {
-  RemarkableError,
   checkConnection,
   listDocuments,
   listFolder,
@@ -11,29 +10,8 @@ import {
   renderPage,
   searchDocuments,
 } from "../../lib/remarkable";
-
-function toolError(err: unknown) {
-  if (!(err instanceof RemarkableError)) {
-    return {
-      content: [{ type: "text" as const, text: JSON.stringify({ error: "unavailable" }) }],
-      isError: true,
-    };
-  }
-  const body =
-    err.message === err.code
-      ? { error: err.code }
-      : { error: err.code, message: err.message };
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(body) }],
-    isError: true,
-  };
-}
-
-function toolResult(data: unknown) {
-  return {
-    content: [{ type: "text" as const, text: JSON.stringify(data) }],
-  };
-}
+import { toolError, toolResult } from "./results";
+import { registerWriteTools, writesEnabled } from "./write-tools";
 
 const mcp = createMcpHandler(
   (server) => {
@@ -41,7 +19,7 @@ const mcp = createMcpHandler(
       "status",
       {
         description:
-          "Server name, version, read-only flag, whether a reMarkable token is configured, and whether the cloud accepted a token exchange. Connection errors are a short class only.",
+          "Server name, version, read-only and writesEnabled flags, whether a reMarkable token is configured, and whether the cloud accepted a token exchange. Connection errors are a short class only.",
       },
       async () => {
         const remarkable = await checkConnection();
@@ -52,7 +30,8 @@ const mcp = createMcpHandler(
               text: JSON.stringify({
                 name: "remarkcp",
                 version,
-                readOnly: true,
+                readOnly: !writesEnabled(),
+                writesEnabled: writesEnabled(),
                 remarkableTokenConfigured: Boolean(process.env.REMARKABLE_TOKEN),
                 remarkableConnected: remarkable.connected,
                 remarkableError: remarkable.error,
@@ -160,6 +139,8 @@ const mcp = createMcpHandler(
         }
       },
     );
+
+    if (writesEnabled()) registerWriteTools(server);
   },
   { serverInfo: { name: "remarkcp", version } },
 );
