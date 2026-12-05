@@ -13,8 +13,13 @@ export default defineConfig({
       provider: "v8",
       include: [
         "app/api/index/route.ts",
+        "app/mcp/route.ts",
+        "app/mcp/results.ts",
+        "app/mcp/write-tools.ts",
         "lib/auth.ts",
         "lib/page-index/**/*.ts",
+        "lib/remarkable/pdf.ts",
+        "lib/remarkable/write.ts",
       ],
       reporter: [["text", { skipFull: false }]],
       thresholds: { lines: 100, branches: 100, functions: 100, statements: 100 },

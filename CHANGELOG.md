@@ -4,6 +4,8 @@
 
 ### Added
 
+- `create_folder`, `upload_document` (markdown, HTML, PDF, EPUB), and `move_document` write tools, off unless `REMARKCP_ENABLE_WRITES=true`; `status` reports `writesEnabled`. Writes fail closed on any index line they cannot parse strictly and refuse targets inside trash.
+- Write tools accept per-document v4 indexes (`0:<id>:N:S` header) and keep a moved document's index schema.
 - `search_pages` MCP tool: keyword plus vector (RRF) search over OCR and typed page text.
 - `POST /api/index`: resumable OCR and embedding ingest of notebook pages into Postgres and Vercel Blob; apply `lib/page-index/schema.sql` first.
 - `/api/index` marks pages that always fail as unsupported, retries missing embeddings, and uses a self-expiring lease; `search_pages` returns one hit per page.

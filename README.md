@@ -40,12 +40,13 @@ The MCP endpoint is `http://localhost:3000/mcp`.
 | `REMARKABLE_TOKEN` | No | Device token from `pnpm register`. `status` probes the cloud and returns `remarkableConnected` plus a short error class (`unconfigured`, `unauthorized`, or `unavailable`). Never a token or raw response. |
 | `DATABASE_URL` | No | Postgres with pgvector. Enables `search_pages` and `POST /api/index`. |
 | `BLOB_STORE_ID` | No | When set, `/api/index` stores a private PNG per page in Vercel Blob. |
+| `REMARKCP_ENABLE_WRITES` | No | Set to exactly `true` to register the write tools. Off by default. See [Write tools](#write-tools). |
 
 ## Tools
 
-All tools are read only. Cloud errors return a short class (`unconfigured`, `unauthorized`, `unavailable`, `not_found`, `ambiguous`, or `invalid_input`), never a token or raw response. `ambiguous` lists colliding folder ids in the message.
+Tools are read only unless `REMARKCP_ENABLE_WRITES=true`. Cloud errors return a short class (`unconfigured`, `unauthorized`, `unavailable`, `not_found`, `ambiguous`, or `invalid_input`), never a token or raw response. `ambiguous` lists colliding folder ids in the message.
 
-- `status`: server name, version, `readOnly: true`, whether `REMARKABLE_TOKEN` is set, whether the cloud accepted a token exchange, and whether page search is available (`DATABASE_URL` is set).
+- `status`: server name, version, `readOnly`, `writesEnabled`, whether `REMARKABLE_TOKEN` is set, whether the cloud accepted a token exchange, and whether page search is available (`DATABASE_URL` is set).
 - `list_documents`: direct children of a folder. Optional `folder` (a path like `/Work/Meetings` or a folder id; default is the root) and `includeTrash` (default false). Each item has id, name, type (`folder` or `document`), file type (`notebook`, `pdf`, or `epub`), path, and last modified. Folders first, then name.
 - `search_documents`: required `query`, matched as a case-insensitive substring of the name. Optional `type` (`folder` or `document`) and `limit` (default 25, max 100). Does not search document content.
 - `read_document`: required `id`. Optional `pages` (a range like `1-3`, max 20 pages per call). A cut range sets `truncated` and `nextPage`. Returns page count plus per-page text and highlights. Notebooks use typed text from `.rm` pages. PDFs add extracted text. EPUB text extraction is unsupported; highlights still return.
@@ -59,6 +60,24 @@ All tools are read only. Cloud errors return a short class (`unconfigured`, `una
 3. Repeat the POST until `done` is `true`. Already indexed pages cost no download. A second concurrent call returns 409; the lease expires after 6 minutes if a call is killed.
 
 Pages whose typed text, OCR or summary looks like a credential are stored as restricted: no text, no PNG, never sent to a model again. Page images are sent to the OCR model before the OCR text is screened. Pages that fail every time (pre-firmware-3 `.rm`, too large to render or download, or rejected by the model 3 times) are stored as unsupported: no text, no PNG, not retried, and they do not block hiding. Pages of notebooks that were deleted or moved to the trash are hidden from search only after a walk that read every document without errors. Hidden is not deleted: their text, chunks and PNGs stay in Postgres and Blob.
+
+## Write tools
+
+Off by default. With `REMARKCP_ENABLE_WRITES=true` (any other value keeps them off), the server also registers:
+
+- `create_folder`: required `name`. Optional `parent` folder id; omit it for the root. Returns `{id}`.
+- `upload_document`: required `title`, `content`, and `format` (`markdown`, `html`, `pdf`, or `epub`). Optional `parent` folder id. Markdown and HTML are plain text, rendered server side to a simple PDF with pdf-lib and standard fonts (no headless browser; characters outside Latin-1 become `?`). PDF and EPUB content is base64, max 20 MB decoded. Returns `{id}`.
+- `move_document`: required `id` of a document or folder. Optional `parent` (a folder id, or `""` for the root) and `newName`; at least one is required. Returns `{id}`.
+
+Safety rules:
+
+- Writes only add new content-addressed blobs and swap the root with a generation check; on a conflict they reload and retry (up to 5 times). They follow the rmapi sync v3/v4 format and notify devices with `broadcast: true`.
+- Nothing is ever deleted or overwritten. Uploads always create a new document id.
+- Writes refuse to commit unless every line of the root index and of the touched document's index parses strictly (5 fields, 64-hex hash, integer counts, unique ids, a v4 header of `0:.:N:S` for the root or `0:<id>:N:S` for a document with a matching count), so an unexpected format is an error, never a dropped entry. A moved document keeps its index schema (v3 or v4).
+- `move_document` changes only `parent` and/or `visibleName` in `.metadata`, and bumps `version`, sets `metadatamodified` and refreshes `lastModified` as rmapi does. Other files, including `.rm` pages, keep their hashes.
+- `parent` must be an existing folder outside trash: `trash` and any folder inside trash are rejected, and a folder cannot move into itself or its descendants. An item already in trash can be renamed, or restored by moving it to a folder outside trash.
+- Names are trimmed, non-empty, and at most 200 characters.
+- Vercel limits serverless request bodies to about 4.5 MB, so large PDF or EPUB uploads may need a smaller file there even though the server accepts up to 20 MB.
 
 ## Example
 

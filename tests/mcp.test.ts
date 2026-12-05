@@ -138,6 +138,25 @@ describe("/mcp", () => {
     expect(byName.search_documents.annotations?.readOnlyHint).toBe(true);
   });
 
+  it.each([
+    ["registers", "postgres://u:p@db.invalid:5432/app", ["search_pages"]],
+    ["does not register", undefined, []],
+  ])("%s search_pages by DATABASE_URL", async (_name, url, expected) => {
+    const saved = process.env.DATABASE_URL;
+    if (url) process.env.DATABASE_URL = url;
+    else delete process.env.DATABASE_URL;
+    try {
+      const list = await post(
+        { jsonrpc: "2.0", id: 1, method: "tools/list", params: {} },
+        { authorization: `Bearer ${SECRET}` },
+      );
+      const tools = (parseRpc(await list.text()).result as { tools: { name: string }[] }).tools;
+      expect(tools.map((tool) => tool.name).filter((name) => name === "search_pages")).toEqual(expected);
+    } finally {
+      process.env.DATABASE_URL = saved;
+    }
+  });
+
   it("search_pages returns hits and maps failures to unavailable", async () => {
     const saved = process.env.DATABASE_URL;
     process.env.DATABASE_URL = "postgres://u:p@db.invalid:5432/app";
@@ -189,6 +208,7 @@ describe("/mcp", () => {
       name: "remarkcp",
       version: "0.1.0",
       readOnly: true,
+      writesEnabled: false,
       remarkableTokenConfigured: true,
       remarkableConnected: true,
       remarkableError: null,
@@ -250,6 +270,13 @@ describe("/mcp", () => {
       remarkableConnected: false,
       remarkableError: "unconfigured",
     });
+  });
+
+  it("returns 401 for a bare scheme without a token", async () => {
+    for (const header of ["Bearer", `Basic ${SECRET}`]) {
+      const res = await post({ jsonrpc: "2.0", id: 1, method: "ping" }, { authorization: header });
+      expect(res.status).toBe(401);
+    }
   });
 
   it("returns 405 for GET", async () => {
@@ -583,5 +610,14 @@ describe("/mcp list and search tools", () => {
     expect(serialized).not.toContain("must-not-appear");
     expect(serialized).not.toContain("raw-forbidden-body");
     expect(serialized).not.toContain("www-authenticate");
+  });
+
+  it("returns an error class when search cannot reach the cloud", async () => {
+    process.env.REMARKABLE_TOKEN = "fixture-device-token";
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 503 })));
+    const res = await callTool("search_documents", { query: "weekly" }, 14);
+    const payload = await toolPayload(res);
+    expect(payload.isError).toBe(true);
+    expect(payload.data).toEqual({ error: "unavailable" });
   });
 });
