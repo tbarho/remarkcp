@@ -396,7 +396,8 @@ export function strokesToSvg(strokes: RmStroke[]): string {
     if (!pts.length) continue;
     const style = penStyle({ ...stroke, points: pts });
     if (!style || !Number.isFinite(style.width)) continue;
-    const d = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+    // a tap is one point; a zero-length polyline draws nothing, so repeat it to get a round-cap dot
+    const d = (pts.length === 1 ? [pts[0], pts[0]] : pts).map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
     lines.push(
       `<polyline points="${d}" fill="none" stroke="${style.color}" stroke-width="${style.width}" stroke-opacity="${style.opacity}" stroke-linecap="round" stroke-linejoin="round"/>`,
     );

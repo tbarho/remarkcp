@@ -1,6 +1,7 @@
 -- Lets /api/index retry pages marked unsupported by a single permanent failure
 -- (unparseable or oversize; failures = 1). Pages rejected by the model 3 times
--- (failures >= 3) stay unsupported. Run by hand, after reviewing the SELECT:
+-- (failures >= 3) stay unsupported. Preview: run the SELECT alone first; the
+-- command below runs the UPDATE and DELETEs right away:
 --   psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 -f scripts/reset-unsupported.sql
 -- A page whose bytes still fail to parse is marked unsupported again on the next pass.
 

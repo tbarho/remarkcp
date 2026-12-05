@@ -331,6 +331,15 @@ describe("parseRm v3/v5", () => {
     expect(img.dark(0, 200, 900, 1200)).toBe(0);
   });
 
+  it("renders a one-point stroke as a dot", async () => {
+    const dot = [{ x: 200, y: 200, speed: 0, direction: 0, width: 8, pressure: 0 }];
+    const strokes = parseRm(writeLegacyRm(5, [[{ tool: 2, color: 0, width: 2, points: dot }]])).strokes;
+    const img = pngPixels(await svgToPng(strokesToSvg(strokes)));
+    // device (200, 200) scales to about (128, 128)
+    expect(img.dark(120, 120, 136, 136)).toBeGreaterThan(0);
+    expect(img.dark(0, 0, 900, 1200)).toBe(img.dark(120, 120, 136, 136));
+  });
+
   it.each([
     ["header only", (b: Uint8Array) => b.subarray(0, 43)],
     ["truncated stroke header", (b: Uint8Array) => b.subarray(0, 43 + 4 + 4 + 10)],
