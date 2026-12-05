@@ -43,6 +43,7 @@ vi.mock("@vercel/blob", () => ({
 
 const { POST } = await import("@/app/api/index/route");
 const { searchPages } = await import("@/lib/page-index/search");
+const { retryBlobDeletes } = await import("@/lib/page-index");
 const { getFile, listLibrary } = await import("@/lib/remarkable");
 const { ocrPage, embedText } = await import("@/lib/page-index/models");
 const { put, del } = await import("@vercel/blob");
@@ -492,7 +493,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
 
     expect(await pass()).toMatchObject({ processed: 0, restricted: 1, failed: 0 });
 
-    expect(del).toHaveBeenCalledWith(`pages/${asset("nb1/p1")}/old.png`);
+    expect(del).toHaveBeenCalledWith(`pages/${asset("nb1/p1")}/old.png`, { abortSignal: expect.any(AbortSignal) });
     expect(await versions("nb1/p1")).toEqual([
       expect.objectContaining({ id: "v-seed", restricted: true, blob_key: null }),
     ]);
@@ -523,8 +524,83 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
 
     vi.mocked(del).mockClear();
     expect(await pass()).toMatchObject({ restricted: 1 });
-    expect(del).toHaveBeenCalledWith(`pages/${asset("nb1/p1")}/old.png`);
+    expect(del).toHaveBeenCalledWith(`pages/${asset("nb1/p1")}/old.png`, { abortSignal: expect.any(AbortSignal) });
     expect((await versions("nb1/p1"))[0].blob_key).toBeNull();
+  });
+
+  it("retries at most the given number of blob deletes and stops once the signal aborts", async () => {
+    for (const n of [1, 2, 3]) {
+      await sql`INSERT INTO page_assets (id, notebook_id) VALUES (${`nb/${n}`}, 'nb')`;
+      await sql`
+        INSERT INTO page_versions (id, asset_id, sha256, restricted, blob_key)
+        VALUES (${`v${n}`}, ${`nb/${n}`}, 'x', true, ${`k${n}`})
+      `;
+    }
+    const keys = async () =>
+      (await sql<{ blob_key: string }[]>`SELECT blob_key FROM page_versions WHERE blob_key IS NOT NULL ORDER BY id`)
+        .map((row) => row.blob_key);
+
+    await retryBlobDeletes(sql, 2, new AbortController().signal);
+    expect(vi.mocked(del).mock.calls.map(([key]) => key)).toEqual(["k1", "k2"]);
+    expect(await keys()).toEqual(["k3"]);
+
+    vi.mocked(del).mockClear();
+    await retryBlobDeletes(sql, 20, AbortSignal.abort());
+    expect(del).not.toHaveBeenCalled();
+
+    // A hung delete is aborted by the signal and the key is kept for the next pass.
+    const controller = new AbortController();
+    vi.mocked(del).mockImplementationOnce(
+      (_key, options) =>
+        new Promise((_, reject) => {
+          options!.abortSignal!.addEventListener("abort", () => reject(new Error("aborted")));
+          controller.abort();
+        }),
+    );
+    await retryBlobDeletes(sql, 20, controller.signal);
+    expect(del).toHaveBeenCalledWith("k3", { abortSignal: controller.signal });
+    expect(await keys()).toEqual(["k3"]);
+  });
+
+  it("gives up on a cloud listing that hangs past 60 seconds and releases the lease", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+    try {
+      vi.mocked(listLibrary).mockImplementationOnce(() => new Promise(() => {}));
+      const res = post();
+      const failed = expect(res).rejects.toThrow("list timeout");
+      await vi.waitFor(() => expect(listLibrary).toHaveBeenCalled());
+      await vi.advanceTimersByTimeAsync(60_000);
+      await failed;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(await sql`SELECT * FROM index_lease`).toEqual([]);
+  });
+
+  it("lets a page started just before the soft deadline use OCR and embedding time up to the hard limit", async () => {
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const timeouts = vi.spyOn(AbortSignal, "timeout");
+    try {
+      vi.mocked(listLibrary).mockImplementationOnce(async () => {
+        vi.setSystemTime(Date.now() + 239_000);
+        return cloud.library;
+      });
+      let ocrTimeout: unknown[] = [];
+      vi.mocked(ocrPage).mockImplementationOnce(async () => {
+        ocrTimeout = timeouts.mock.calls.at(-1)!;
+        timeouts.mockClear();
+        vi.setSystemTime(Date.now() + 45_000);
+        return { ocr: "late page" };
+      });
+      expect(await pass()).toMatchObject({ processed: 1, failed: 0 });
+      // OCR at 239 s gets its full 45 s; embeddings at 284 s get the 6 s left before 290 s.
+      expect(ocrTimeout).toEqual([45_000]);
+      expect(timeouts.mock.calls).toEqual([[6_000]]);
+    } finally {
+      timeouts.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("restricts a page whose typed text has a credential without rendering it for OCR", async () => {
@@ -747,7 +823,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     expect(await versions("nb1/p1")).toEqual([
       expect.objectContaining({ failures: 3, unsupported: true, blob_key: null }),
     ]);
-    expect(del).toHaveBeenCalledWith(`pages/${asset("nb1/p1")}/old.png`);
+    expect(del).toHaveBeenCalledWith(`pages/${asset("nb1/p1")}/old.png`, { abortSignal: expect.any(AbortSignal) });
     expect(await layers("nb1/p1")).toEqual([]);
 
     vi.clearAllMocks();
@@ -845,6 +921,20 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     expect(ocrSignal).toBeInstanceOf(AbortSignal);
     expect(embedSignal).toBeInstanceOf(AbortSignal);
     expect(embedSignal).not.toBe(ocrSignal);
+  });
+
+  it("backfills and counts only chunks of current versions of visible pages", async () => {
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: typed("alpha") }]), notebook("nb2", [{ id: "p1", bytes: ink(1) }])]);
+    expect(await pass()).toMatchObject({ processed: 2, unembedded: 3 });
+
+    // nb1/p1 gets new bytes (old version is stale); nb2 is deleted (hidden).
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: typed("beta") }])]);
+    expect(await pass()).toMatchObject({ processed: 1, unembedded: 2 });
+
+    // Nothing new to index, so every embedText call is the backfill.
+    vi.mocked(embedText).mockClear();
+    expect(await pass()).toMatchObject({ skipped: 1, unembedded: 2 });
+    expect(vi.mocked(embedText).mock.calls.map(([text]) => text).sort()).toEqual(["beta", "handwritten groceries"]);
   });
 
   it("backfills missing embeddings at the start of the next pass and reports the rest", async () => {

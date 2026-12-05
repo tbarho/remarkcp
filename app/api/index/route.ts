@@ -40,9 +40,14 @@ export const maxDuration = 300;
 // Stop starting new pages this long before maxDuration; one page (download,
 // render, OCR, embeddings) must fit in it.
 const DEADLINE_MARGIN_MS = 60_000;
+// A page already started may run until this long before maxDuration.
+const HARD_MARGIN_MS = 10_000;
 const MODEL_TIMEOUT_MS = 45_000;
 const EMBED_TIMEOUT_MS = 20_000;
 const DOWNLOAD_TIMEOUT_MS = 30_000;
+const LIST_TIMEOUT_MS = 60_000;
+const BLOB_RETRY_MS = 20_000;
+const BLOB_RETRY_LIMIT = 20;
 const BACKFILL_MS = 20_000;
 const BACKFILL_LIMIT = 50;
 const CONTENT_CONCURRENCY = 8;
@@ -104,19 +109,23 @@ function timeout(deadline: number, ms: number): AbortSignal {
   return AbortSignal.timeout(Math.max(1, Math.min(deadline - Date.now(), ms)));
 }
 
-// getFile takes no signal, so a hung download is abandoned rather than aborted.
-async function download(entry: FileEntry): Promise<Uint8Array> {
+// getFile and listLibrary take no signal, so a hung call is abandoned rather than aborted.
+async function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      getFile(entry),
+      promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("download timeout")), DOWNLOAD_TIMEOUT_MS);
+        timer = setTimeout(() => reject(new Error(`${what} timeout`)), ms);
       }),
     ]);
   } finally {
     clearTimeout(timer);
   }
+}
+
+function download(entry: FileEntry): Promise<Uint8Array> {
+  return withTimeout(getFile(entry), DOWNLOAD_TIMEOUT_MS, "download");
 }
 
 async function readContent(doc: Document): Promise<Record<string, unknown> | null> {
@@ -141,10 +150,10 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
     documentsRemaining: 0,
     done: false,
   };
-  await retryBlobDeletes(sql);
+  await retryBlobDeletes(sql, BLOB_RETRY_LIMIT, timeout(deadline, BLOB_RETRY_MS));
   await backfillEmbeddings(sql, deadline);
 
-  const library = await listLibrary();
+  const library = await withTimeout(listLibrary(), LIST_TIMEOUT_MS, "list");
   const byId = new Map(library.documents.map((doc) => [doc.id, doc]));
   const notebooks = library.documents.filter(
     (doc) => doc.fileType === "notebook" && !isTrashed(doc, byId),
@@ -266,9 +275,11 @@ async function indexPage(
     return "restricted";
   }
 
+  // Started before the soft deadline, so the page may use time up to the hard limit.
+  const hardLimit = deadline + DEADLINE_MARGIN_MS - HARD_MARGIN_MS;
   let ocr;
   try {
-    ocr = await ocrPage(page.pngBytes, timeout(deadline, MODEL_TIMEOUT_MS));
+    ocr = await ocrPage(page.pngBytes, timeout(hardLimit, MODEL_TIMEOUT_MS));
   } catch (err) {
     if (modelRejected(err) && (await failVersion(sql, ref, false))) return "unsupported";
     throw err;
@@ -280,7 +291,7 @@ async function indexPage(
   }
 
   // Embeddings are computed before any transaction opens, with their own budget.
-  const signal = timeout(deadline, EMBED_TIMEOUT_MS);
+  const signal = timeout(hardLimit, EMBED_TIMEOUT_MS);
   const embedded = await Promise.all(
     layers.map(async (layer) => ({
       ...layer,

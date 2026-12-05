@@ -215,11 +215,11 @@ describe("/mcp", () => {
     expect(JSON.stringify(payload)).not.toContain("fixture-user-token");
   });
 
-  it.each([
+  it.each<[string, string | undefined, () => Promise<boolean>, boolean]>([
     ["no DATABASE_URL", undefined, async () => true, false],
     ["schema applied", "postgres://u:p@db.invalid:5432/app", async () => true, true],
     ["schema missing", "postgres://u:p@db.invalid:5432/app", async () => false, false],
-    ["database unreachable", "postgres://u:p@db.invalid:5432/app", async () => Promise.reject(new Error("ENOTFOUND")), false],
+    ["database unreachable", "postgres://u:p@db.invalid:5432/app", async () => { throw new Error("ENOTFOUND"); }, false],
   ])("status reports pageSearchAvailable with %s", async (_name, url, ready, expected) => {
     vi.stubEnv("DATABASE_URL", url ?? "");
     vi.mocked(schemaReady).mockReset().mockImplementation(ready);

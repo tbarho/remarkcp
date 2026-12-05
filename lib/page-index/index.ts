@@ -47,6 +47,8 @@ export function getSql(): Sql | null {
   return sqlInstance;
 }
 
+const BLOB_TIMEOUT_MS = 10_000;
+
 function blobEnabled(): boolean {
   return Boolean(process.env.BLOB_STORE_ID);
 }
@@ -213,21 +215,31 @@ export async function setCurrent(sql: Sql, pairs: [string, string][]): Promise<v
   `;
 }
 
-async function deleteBlob(sql: Sql, versionId: string, key: string): Promise<void> {
+async function deleteBlob(
+  sql: Sql,
+  versionId: string,
+  key: string,
+  signal = AbortSignal.timeout(BLOB_TIMEOUT_MS),
+): Promise<void> {
   try {
-    await del(key);
+    await del(key, { abortSignal: signal });
   } catch {
     return;
   }
   await sql`UPDATE page_versions SET blob_key = NULL WHERE id = ${versionId}`;
 }
 
-export async function retryBlobDeletes(sql: Sql): Promise<void> {
+// At most limit deletes, stopping when signal aborts; the rest wait for the next pass.
+export async function retryBlobDeletes(sql: Sql, limit: number, signal: AbortSignal): Promise<void> {
   const rows = await sql<{ id: string; blob_key: string }[]>`
     SELECT id, blob_key FROM page_versions
     WHERE (restricted OR unsupported) AND blob_key IS NOT NULL
+    ORDER BY id LIMIT ${limit}
   `;
-  for (const row of rows) await deleteBlob(sql, row.id, row.blob_key);
+  for (const row of rows) {
+    if (signal.aborted) return;
+    await deleteBlob(sql, row.id, row.blob_key, signal);
+  }
 }
 
 // Adds only missing provenances; a chunk is written only with the layer that created it.
@@ -256,12 +268,15 @@ export async function putLayers(
 }
 
 // Chunks stored without a vector because embedding failed or timed out.
+// Only searchable chunks (current version, visible asset) are backfilled or counted.
 export async function unembeddedChunks(
   sql: Sql,
   limit: number,
 ): Promise<{ id: string; text: string }[]> {
   return sql<{ id: string; text: string }[]>`
-    SELECT id, text FROM page_chunks WHERE embedding IS NULL ORDER BY created_at, id LIMIT ${limit}
+    SELECT c.id, c.text FROM page_chunks c
+    JOIN page_assets a ON a.current_version_id = c.version_id AND NOT a.hidden
+    WHERE c.embedding IS NULL ORDER BY c.created_at, c.id LIMIT ${limit}
   `;
 }
 
@@ -271,7 +286,9 @@ export async function setEmbedding(sql: Sql, chunkId: string, embedding: number[
 
 export async function countUnembedded(sql: Sql): Promise<number> {
   const [row] = await sql<{ n: number }[]>`
-    SELECT COUNT(*)::int AS n FROM page_chunks WHERE embedding IS NULL
+    SELECT COUNT(*)::int AS n FROM page_chunks c
+    JOIN page_assets a ON a.current_version_id = c.version_id AND NOT a.hidden
+    WHERE c.embedding IS NULL
   `;
   return row.n;
 }
