@@ -1051,8 +1051,9 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
       return null;
     });
     const realNow = Date.now.bind(Date);
-    // Read 1 sets the deadline; read 2 sizes the backfill budget at about 200 ms.
+    // Read 1 sets the deadline, read 2 is the blob-retry budget, read 3 sizes the backfill budget at about 200 ms.
     vi.spyOn(Date, "now")
+      .mockImplementationOnce(realNow)
       .mockImplementationOnce(realNow)
       .mockImplementationOnce(() => realNow() + 239_800)
       .mockImplementation(() => realNow() + 241_000);
