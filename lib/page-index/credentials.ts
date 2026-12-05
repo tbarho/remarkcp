@@ -1,9 +1,11 @@
 // One screen for every stored text: native .rm text, OCR and vision summary.
 const CRED_PATTERNS = [
-  /\b(?:password|passwd|pwd|pw|pin|passcode)\b(?:\s*[:=]|\s+-|\s+is\b)\s*\S+/i,
-  // No separator ("password hunter2"): only a value with a digit or symbol.
-  /\b(?:password|passwd|pwd|passcode)\s+(?=\S*[\d!@#$%^&*])\S{4,}/i,
+  /\b(?:password|passwd|pwd|pw|pin|passcode|passphrase|pass)\b(?:\s*[:=]|\s+-|\s+is\b)\s*\S+/i,
+  // No separator ("Pass hunter2", "PIN 4821", "wifi: Sunny-Day-42"): only a
+  // value with a digit or symbol.
+  /\b(?:password|passwd|pwd|pw|pin|passcode|pass|wi-?fi)(?:\s*[:=]\s*|\s+)(?=\S*[\d!@#$%^&*])\S{4,}/i,
   /(?:token|secret|api[_ -]?key)\s*[:=]\s*\S+/i,
+  /\b(?:token|secret(?:\s+key)?|api[_ -]?key)\s+(?=\S*\d)\S{6,}/i,
   /\bbearer\s+(?=[A-Za-z0-9._~+/=-]*\d)[A-Za-z0-9._~+/=-]{8,}/i,
   // Bearer token without digits: mixed case or a token symbol, unlike prose.
   /\b(?:Bearer|bearer|BEARER)\s+(?=[A-Za-z._~+/=-]*(?:[a-z][A-Z]|[._~+/=]))[A-Za-z._~+/=-]{12,}/,

@@ -32,6 +32,17 @@ describe("hasCredentials", () => {
     ["Bearer mixed-case token without digits", "Authorization: Bearer abcDEFghiJKLmno"],
     ["Bearer token with symbols and no digits", "Bearer abc.def_ghi-jkl"],
     ["SSN", "SSN 123-45-6789"],
+    ["pass colon", "pass: hunter2"],
+    ["Pass with no colon", "Login: ty / Pass hunter2"],
+    ["PIN with no colon", "PIN 4821"],
+    ["lowercase pin with no colon", "pin 4821"],
+    ["pw with no colon", "pw hunter2"],
+    ["wifi", "wifi: Sunny-Day-42"],
+    ["wi-fi with no colon", "Wi-Fi Sunny-Day-42"],
+    ["passphrase without digits", "passphrase: correct horse battery staple"],
+    ["token with no colon", "token abc123xyz"],
+    ["secret key with no colon", "secret key abc123"],
+    ["api key with no colon", "api key sk123456"],
   ])("detects %s", (_name, text) => {
     expect(hasCredentials(text)).toBe(true);
   });
@@ -55,6 +66,18 @@ describe("hasCredentials", () => {
     "scores 12 15 18 21",
     "call 555 123 4567",
     "date 2026 12 04",
+    "pass the salt",
+    "boarding pass at gate B",
+    "passport renewal due",
+    "pin the notes to the board",
+    "pin 12",
+    "pw drafts",
+    "wifi is down",
+    "wifi: slow again",
+    "the token economy",
+    "secret santa list",
+    "api key rotation policy",
+    "token 2 of 3",
   ])("ignores %j", (text) => {
     expect(hasCredentials(text)).toBe(false);
   });
