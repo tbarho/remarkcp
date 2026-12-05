@@ -34,7 +34,7 @@ export function registerWriteTools(server: Server): void {
     "create_folder",
     {
       description:
-        "Create a folder. name is required. parent is a folder id; omit it for the root. Returns {id}.",
+        "Create a folder. name is required. parent is a folder id outside trash; omit it for the root. Returns {id}.",
       inputSchema: z.object({ name, parent: id.optional() }),
       annotations,
     },
@@ -45,7 +45,7 @@ export function registerWriteTools(server: Server): void {
     "upload_document",
     {
       description:
-        "Upload a new document. title is required. parent is a folder id; omit it for the root. format is markdown, html, pdf or epub. markdown and html content is plain text rendered to a PDF. pdf and epub content is base64, max 20 MB decoded. Returns {id}. Never overwrites.",
+        "Upload a new document. title is required. parent is a folder id outside trash; omit it for the root. format is markdown, html, pdf or epub. markdown and html content is plain text rendered to a PDF. pdf and epub content is base64, max 20 MB decoded. Returns {id}. Never overwrites.",
       inputSchema: z.object({
         title: name,
         parent: id.optional(),
@@ -61,7 +61,7 @@ export function registerWriteTools(server: Server): void {
     "move_document",
     {
       description:
-        "Move and/or rename a document or folder. id is required. parent is the new folder id, or an empty string for the root. newName renames. Trash is not allowed. Only metadata changes. Returns {id}.",
+        "Move and/or rename a document or folder. id is required. parent is the new folder id, or an empty string for the root. newName renames. parent cannot be trash or any folder inside trash. An item already in trash can be renamed, or restored by moving it to a folder outside trash. Only metadata changes. Returns {id}.",
       inputSchema: z.object({
         id,
         parent: z.string().max(80).optional(),

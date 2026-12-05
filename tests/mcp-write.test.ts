@@ -152,10 +152,12 @@ describe("write tools through the route", () => {
     const cloud = seeded();
     const ok = await callTool("move_document", { id: DOC, newName: " Final ", parent: FOLDER });
     expect(JSON.parse(ok.text)).toEqual({ id: DOC });
-    expect(JSON.parse(cloud.file(DOC, `${DOC}.metadata`).toString())).toEqual({
+    expect(JSON.parse(cloud.file(DOC, `${DOC}.metadata`).toString())).toMatchObject({
       visibleName: "Final",
       type: "DocumentType",
       parent: FOLDER,
+      version: 1,
+      metadatamodified: true,
     });
 
     const puts = cloud.requests.filter((r) => r.url === ROOT_PUT_URL).length;

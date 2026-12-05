@@ -23,6 +23,8 @@ const SUB = "20000000-0000-0000-0000-000000000000";
 const DOC = "30000000-0000-0000-0000-000000000000";
 const TRASHED = "40000000-0000-0000-0000-000000000000";
 const PAGE = "50000000-0000-0000-0000-000000000000";
+const BINNED = "60000000-0000-0000-0000-000000000000";
+const NOW = 1800000000000;
 
 const folderMeta = (name: string, parent = "") => ({
   visibleName: name,
@@ -54,11 +56,22 @@ const SEEDS: Seed[] = [
     },
   },
   { id: TRASHED, meta: folderMeta("Old", "trash") },
+  { id: BINNED, meta: folderMeta("Older", TRASHED) },
 ];
+
+// Metadata after a move/rename: rmapi MoveEntry bumps version and flags it.
+const moved = (meta: Record<string, unknown>, change: Record<string, unknown>) => ({
+  ...meta,
+  ...change,
+  version: ((meta.version as number | undefined) ?? 0) + 1,
+  metadatamodified: true,
+  lastModified: String(NOW),
+});
 
 beforeEach(() => {
   process.env.REMARKABLE_TOKEN = "fixture-device-token";
   resetRemarkableClient();
+  vi.spyOn(Date, "now").mockReturnValue(NOW);
 });
 
 afterEach(() => {
@@ -162,9 +175,13 @@ describe("createFolder", () => {
     expect(cloud.root().map((e) => e.id)).toEqual([id]);
   });
 
-  it("keeps a schema 4 root and drops its header from entries", async () => {
+  it("keeps a schema 4 root and recomputes its header", async () => {
     const cloud = fakeCloud(SEEDS, { rootSchema: "4" });
+    const seededTotal = cloud.root().reduce((s, e) => s + e.size, 0);
+    expect(cloud.rootText().split("\n")[1]).toBe(`0:.:${SEEDS.length}:${seededTotal}`);
     const { id } = await createFolder("Projects");
+    const size = cloud.root().find((e) => e.id === id)!.size;
+    expect(cloud.rootText().split("\n")[1]).toBe(`0:.:${SEEDS.length + 1}:${seededTotal + size}`);
     expect(cloud.root()).toHaveLength(SEEDS.length + 1);
     expect(cloud.root().some((e) => e.id === id)).toBe(true);
   });
@@ -173,6 +190,8 @@ describe("createFolder", () => {
     ["missing", "99999999-0000-0000-0000-000000000000", "parent not found"],
     ["a document", DOC, "parent is not a folder"],
     ["trash", "trash", "parent cannot be trash"],
+    ["a folder in trash", TRASHED, "parent is in trash"],
+    ["a folder nested under trash", BINNED, "parent is in trash"],
   ])("rejects a parent that is %s without writing", async (_label, parent, message) => {
     const cloud = fakeCloud(SEEDS);
     await rejects(createFolder("X", parent), "invalid_input", message);
@@ -205,8 +224,11 @@ describe("createFolder", () => {
   it("retries on a generation conflict without re-uploading the document", async () => {
     const cloud = fakeCloud(SEEDS);
     cloud.state.conflicts = 1;
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const timer = vi.spyOn(globalThis, "setTimeout");
     const { id } = await createFolder("Retry");
 
+    expect(timer.mock.calls.map((c) => c[1])).toEqual([75]);
     const rootPuts = cloud.requests.filter((r) => r.url === ROOT_PUT_URL);
     expect(rootPuts.map((r) => JSON.parse(r.body.toString()).generation)).toEqual([7, 8]);
     expect(cloud.state.generation).toBe(9);
@@ -216,11 +238,14 @@ describe("createFolder", () => {
     expect(cloud.root().some((e) => e.id === id)).toBe(true);
   });
 
-  it("gives up after repeated generation conflicts", async () => {
+  it("gives up after repeated generation conflicts, backing off between tries", async () => {
     const cloud = fakeCloud(SEEDS);
     const start = cloud.state.hash;
     cloud.state.conflicts = 5;
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    const timer = vi.spyOn(globalThis, "setTimeout");
     await rejects(createFolder("Busy"), "unavailable", "generation conflict");
+    expect(timer.mock.calls.map((c) => c[1])).toEqual([50, 100, 150, 200]);
     expect(cloud.requests.filter((r) => r.url === ROOT_PUT_URL)).toHaveLength(5);
     expect(cloud.state.hash).toBe(start);
   });
@@ -250,6 +275,29 @@ describe("createFolder", () => {
       String(input) === ROOT_PUT_URL ? new Response("", { status }) : inner(input, init),
     );
     await rejects(createFolder("X"), code);
+  });
+
+  it.each([
+    ["another hash", () => Response.json({ hash: "f".repeat(64), generation: 9 })],
+    ["no JSON", () => new Response("ok")],
+  ])("fails when the root PUT answers %s", async (_label, answer) => {
+    const cloud = fakeCloud(SEEDS);
+    const start = cloud.state.hash;
+    const inner = cloud.fetchMock.getMockImplementation()!;
+    cloud.fetchMock.mockImplementation(async (input, init) =>
+      String(input) === ROOT_PUT_URL ? answer() : inner(input, init),
+    );
+    await rejects(createFolder("X"), "unavailable", "root hash mismatch");
+    expect(cloud.state.hash).toBe(start);
+  });
+
+  it("sends the root PUT as octet-stream with a crc32c header", async () => {
+    const cloud = fakeCloud(SEEDS);
+    await createFolder("X");
+    const rootPut = cloud.requests.find((r) => r.url === ROOT_PUT_URL)!;
+    expect(rootPut.headers.get("content-type")).toBe("application/octet-stream");
+    expect(rootPut.headers.get("x-goog-hash")).toBe(`crc32c=${crc32c(rootPut.body)}`);
+    expect(rootPut.headers.get("rm-filename")).toBe("roothash");
   });
 
   it("maps a network failure to unavailable", async () => {
@@ -282,6 +330,44 @@ describe("createFolder", () => {
     cloud.blobs.set(entry.hash, Buffer.from(index));
     await rejects(createFolder("X", FOLDER), "unavailable");
     expect(cloud.puts()).toEqual([]);
+  });
+
+  it.each([
+    ["has a sixth field", (t: string) => t.replace(/(:80000000:[^\n]+)/, "$1:9")],
+    ["has four fields", (t: string) => t.replace(/:80000000:([^:\n]+):\d+:/, ":80000000:$1:")],
+    ["has a non-numeric size", (t: string) => t.replace(/:\d+\n/, ":12x\n")],
+    ["has a non-numeric count", (t: string) => t.replace(/:\d+:(\d+)\n/, ":two:$1\n")],
+    ["has an uppercase hash", (t: string) => t.replace(/^[0-9a-f]{64}/m, (h) => h.toUpperCase())],
+    ["has a blank line", (t: string) => t.replace("\n", "\n\n")],
+    ["repeats an id", (t: string) => `${t}${t.split("\n")[1]}\n`],
+  ])("refuses to write when a root line %s", async (_label, corrupt) => {
+    const cloud = fakeCloud(SEEDS);
+    cloud.blobs.set(cloud.state.hash, Buffer.from(corrupt(cloud.rootText())));
+    await rejects(createFolder("X"), "unavailable", "malformed index root.docSchema");
+    expect(cloud.puts()).toEqual([]);
+  });
+
+  it.each([
+    ["count disagrees with its entries", (t: string) => t.replace(/^0:\.:\d+:/m, "0:.:99:")],
+    ["header is missing", (t: string) => t.replace(/^0:\.:.*\n/m, "")],
+    ["is only its schema line", () => "4\n"],
+  ])("refuses to write when a v4 root %s", async (_label, corrupt) => {
+    const cloud = fakeCloud(SEEDS, { rootSchema: "4" });
+    cloud.blobs.set(cloud.state.hash, Buffer.from(corrupt(cloud.rootText())));
+    await rejects(createFolder("X"), "unavailable", "malformed index root.docSchema");
+    expect(cloud.puts()).toEqual([]);
+  });
+
+  it("refuses a malformed root hash before fetching it", async () => {
+    const cloud = fakeCloud(SEEDS);
+    const inner = cloud.fetchMock.getMockImplementation()!;
+    cloud.fetchMock.mockImplementation(async (input, init) =>
+      String(input) === ROOT_GET_URL
+        ? Response.json({ hash: "../x", generation: 7 })
+        : inner(input, init),
+    );
+    await rejects(createFolder("X"), "unavailable");
+    expect(cloud.requests.filter((r) => r.url.startsWith(FILES_URL))).toEqual([]);
   });
 
   it("fails on an unknown root index schema", async () => {
@@ -406,6 +492,28 @@ describe("uploadDocument", () => {
     expect(cloud.requests).toEqual([]);
   });
 
+  it("measures the markdown cap in UTF-8 bytes", async () => {
+    const cloud = fakeCloud(SEEDS);
+    const content = "é".repeat(MAX_UPLOAD_BYTES / 2 + 1);
+    expect(content.length).toBeLessThan(MAX_UPLOAD_BYTES);
+    await rejects(
+      uploadDocument({ title: "Big", format: "markdown", content }),
+      "invalid_input",
+      "content is larger than 20 MB",
+    );
+    expect(cloud.requests).toEqual([]);
+  });
+
+  it("rejects a parent inside trash", async () => {
+    const cloud = fakeCloud(SEEDS);
+    await rejects(
+      uploadDocument({ title: "X", parent: BINNED, format: "markdown", content: "hi" }),
+      "invalid_input",
+      "parent is in trash",
+    );
+    expect(cloud.puts()).toEqual([]);
+  });
+
   it("rejects an invalid parent", async () => {
     const cloud = fakeCloud(SEEDS);
     await rejects(
@@ -430,10 +538,9 @@ describe("moveDocument", () => {
 
     await expect(moveDocument({ id: DOC, newName: "Final report" })).resolves.toEqual({ id: DOC });
 
-    expect(JSON.parse(cloud.file(DOC, `${DOC}.metadata`).toString())).toEqual({
-      ...docMeta,
-      visibleName: "Final report",
-    });
+    expect(JSON.parse(cloud.file(DOC, `${DOC}.metadata`).toString())).toEqual(
+      moved(docMeta, { visibleName: "Final report" }),
+    );
     const filesAfter = cloud.docFiles(DOC);
     const others = (files: typeof filesAfter) =>
       files.filter((f) => !f.id.endsWith(".metadata")).sort((a, b) => (a.id < b.id ? -1 : 1));
@@ -451,28 +558,45 @@ describe("moveDocument", () => {
   it("move changes only parent", async () => {
     const cloud = fakeCloud(SEEDS);
     await moveDocument({ id: DOC, parent: SUB });
-    expect(JSON.parse(cloud.file(DOC, `${DOC}.metadata`).toString())).toEqual({
-      ...docMeta,
-      parent: SUB,
-    });
+    expect(JSON.parse(cloud.file(DOC, `${DOC}.metadata`).toString())).toEqual(
+      moved(docMeta, { parent: SUB }),
+    );
     untouched(cloud, DOC);
   });
 
   it("moves to the root with an empty parent and renames in one write", async () => {
     const cloud = fakeCloud(SEEDS);
     await moveDocument({ id: DOC, parent: "", newName: "Top" });
-    expect(JSON.parse(cloud.file(DOC, `${DOC}.metadata`).toString())).toEqual({
-      ...docMeta,
-      parent: "",
-      visibleName: "Top",
-    });
+    expect(JSON.parse(cloud.file(DOC, `${DOC}.metadata`).toString())).toEqual(
+      moved(docMeta, { parent: "", visibleName: "Top" }),
+    );
     expect(cloud.requests.filter((r) => r.url === ROOT_PUT_URL)).toHaveLength(1);
   });
 
-  it("moves a folder into a folder under trash", async () => {
+  it.each([
+    ["a folder in trash", TRASHED],
+    ["a folder nested under trash", BINNED],
+  ])("refuses to move into %s", async (_label, parent) => {
     const cloud = fakeCloud(SEEDS);
-    await moveDocument({ id: SUB, parent: TRASHED });
-    expect(JSON.parse(cloud.file(SUB, `${SUB}.metadata`).toString()).parent).toBe(TRASHED);
+    await rejects(moveDocument({ id: SUB, parent }), "invalid_input", "parent is in trash");
+    expect(cloud.puts()).toEqual([]);
+  });
+
+  it("restores an item from trash to a folder outside trash", async () => {
+    const cloud = fakeCloud(SEEDS);
+    await moveDocument({ id: TRASHED, parent: FOLDER });
+    expect(JSON.parse(cloud.file(TRASHED, `${TRASHED}.metadata`).toString())).toEqual(
+      moved(folderMeta("Old", "trash"), { parent: FOLDER }),
+    );
+  });
+
+  it("renames an item in trash and leaves it there", async () => {
+    const cloud = fakeCloud(SEEDS);
+    await moveDocument({ id: BINNED, newName: "Kept" });
+    expect(JSON.parse(cloud.file(BINNED, `${BINNED}.metadata`).toString())).toMatchObject({
+      visibleName: "Kept",
+      parent: TRASHED,
+    });
   });
 
   it("sets parent on metadata that had none", async () => {
@@ -481,11 +605,9 @@ describe("moveDocument", () => {
       { id: DOC, meta: { visibleName: "Loose", type: "DocumentType" } },
     ]);
     await moveDocument({ id: DOC, parent: FOLDER });
-    expect(JSON.parse(cloud.file(DOC, `${DOC}.metadata`).toString())).toEqual({
-      visibleName: "Loose",
-      type: "DocumentType",
-      parent: FOLDER,
-    });
+    expect(JSON.parse(cloud.file(DOC, `${DOC}.metadata`).toString())).toEqual(
+      moved({ visibleName: "Loose", type: "DocumentType" }, { parent: FOLDER }),
+    );
   });
 
   it("retries on a generation conflict", async () => {
@@ -515,7 +637,40 @@ describe("moveDocument", () => {
       { id: SUB, meta: folderMeta("B", FOLDER) },
       { id: DOC, meta: docMeta },
     ]);
-    await rejects(moveDocument({ id: DOC, parent: SUB }), "invalid_input", "cannot move a folder into itself");
+    await rejects(moveDocument({ id: DOC, parent: SUB }), "invalid_input", "parent folder chain loops");
+    expect(cloud.puts()).toEqual([]);
+  });
+
+  it.each([
+    ["is missing", "99999999-0000-0000-0000-000000000000", "not found"],
+    ["is a document", DOC, "is not a folder"],
+  ])("names the ancestor when one %s", async (_label, ancestor, problem) => {
+    const cloud = fakeCloud([
+      { id: FOLDER, meta: folderMeta("Orphan", ancestor) },
+      { id: DOC, meta: docMeta },
+      { id: SUB, meta: folderMeta("Loose") },
+    ]);
+    await rejects(
+      moveDocument({ id: SUB, parent: FOLDER }),
+      "invalid_input",
+      `ancestor ${ancestor} ${problem}`,
+    );
+    expect(cloud.puts()).toEqual([]);
+  });
+
+  it.each([
+    ["a sixth field on a page line", (t: string) => t.replace(/(\.rm:0:\d+)/, "$1:7")],
+    ["a short page line", (t: string) => t.replace(/:0:(\d+)\n/, ":$1\n")],
+    ["a repeated file", (t: string) => `${t}${t.split("\n")[1]}\n`],
+  ])("refuses to rewrite a document index with %s", async (_label, corrupt) => {
+    const cloud = fakeCloud(SEEDS);
+    const entry = cloud.root().find((e) => e.id === DOC)!;
+    cloud.blobs.set(entry.hash, Buffer.from(corrupt(cloud.text(entry.hash))));
+    await rejects(
+      moveDocument({ id: DOC, newName: "X" }),
+      "unavailable",
+      `malformed index ${DOC}.docSchema`,
+    );
     expect(cloud.puts()).toEqual([]);
   });
 
@@ -534,5 +689,69 @@ describe("moveDocument", () => {
     });
     await rejects(moveDocument({ id: DOC, parent: SUB }), "unavailable");
     expect(cloud.puts()).toEqual([]);
+  });
+});
+
+describe("fake cloud", () => {
+  const putBlob = (hash: string, name: string, body: string) =>
+    fetch(`${FILES_URL}/${hash}`, {
+      method: "PUT",
+      headers: { "rm-filename": name, "x-goog-hash": `crc32c=${crc32c(Buffer.from(body))}` },
+      body,
+    });
+  const putRoot = (index: string) =>
+    putBlob(sha256(index), "root.docSchema", index).then(() => {
+      const body = JSON.stringify({ broadcast: true, hash: sha256(index), generation: 7 });
+      return fetch(ROOT_PUT_URL, {
+        method: "PUT",
+        headers: { "x-goog-hash": `crc32c=${crc32c(Buffer.from(body))}` },
+        body,
+      });
+    });
+
+  it("rejects an unsorted root like the real cloud", async () => {
+    const cloud = fakeCloud(SEEDS);
+    const [, ...lines] = cloud.rootText().trim().split("\n");
+    const total = cloud.root().reduce((s, e) => s + e.size, 0);
+    const index = `4\n0:.:${lines.length}:${total}\n${lines.reverse().join("\n")}\n`;
+    expect((await putRoot(index)).status).toBe(400);
+    expect(cloud.state.rejected).toEqual(["invalid root schema"]);
+  });
+
+  it("rejects a root entry whose counts disagree with its docSchema", async () => {
+    const cloud = fakeCloud(SEEDS);
+    const lines = cloud.rootText().trim().split("\n").slice(1);
+    lines[0] = lines[0].replace(/:(\d+)$/, (_m, size) => `:${Number(size) + 1}`);
+    const total = cloud.root().reduce((s, e) => s + e.size, 0) + 1;
+    expect((await putRoot(`4\n0:.:${lines.length}:${total}\n${lines.join("\n")}\n`)).status).toBe(400);
+    expect(cloud.state.rejected).toEqual([`bad entry ${FOLDER}`]);
+  });
+
+  it("rejects a docSchema stored under a hash that is not its hash of hashes", async () => {
+    const cloud = fakeCloud(SEEDS);
+    const index = cloud.text(cloud.root().find((e) => e.id === DOC)!.hash);
+    expect((await putBlob(sha256(index), `${DOC}.docSchema`, index)).status).toBe(400);
+    expect(cloud.state.rejected).toEqual(["docSchema hash mismatch"]);
+  });
+
+  it("rejects blobs with a wrong hash or crc32c", async () => {
+    const cloud = fakeCloud(SEEDS);
+    expect((await putBlob("0".repeat(64), "x.pdf", "body")).status).toBe(400);
+    const bad = await fetch(`${FILES_URL}/${sha256("body")}`, {
+      method: "PUT",
+      headers: { "rm-filename": "x.pdf", "x-goog-hash": "crc32c=AAAAAA==" },
+      body: "body",
+    });
+    expect(bad.status).toBe(400);
+    expect(cloud.state.rejected).toEqual(["blob hash mismatch", "bad crc32c"]);
+  });
+
+  it("accepts every write the tools make", async () => {
+    const cloud = fakeCloud(SEEDS, { rootSchema: "4" });
+    const { id } = await createFolder("New", FOLDER);
+    await uploadDocument({ title: "Doc", parent: id, format: "markdown", content: "# x" });
+    await moveDocument({ id: DOC, parent: id, newName: "Moved" });
+    expect(cloud.state.rejected).toEqual([]);
+    expect(cloud.root()).toHaveLength(SEEDS.length + 2);
   });
 });

@@ -4,7 +4,7 @@
 
 ### Added
 
-- `create_folder`, `upload_document` (markdown, HTML, PDF, EPUB), and `move_document` write tools, off unless `REMARKCP_ENABLE_WRITES=true`; `status` reports `writesEnabled`.
+- `create_folder`, `upload_document` (markdown, HTML, PDF, EPUB), and `move_document` write tools, off unless `REMARKCP_ENABLE_WRITES=true`; `status` reports `writesEnabled`. Writes fail closed on any index line they cannot parse strictly and refuse targets inside trash.
 - Page index for OCR and search of handwritten content. Not live until the Postgres schema is applied and pages are indexed. Includes SQL migration, ingest module with Postgres and Vercel Blob storage, keyword search over stored text, tighter credential screening, and tests with fake store.
 
 ### Fixed

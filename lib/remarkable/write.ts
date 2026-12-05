@@ -3,7 +3,6 @@ import { z } from "zod";
 import {
   RemarkableError,
   exchangeUserToken,
-  listDocumentFiles,
   resetRemarkableClient,
   type FileEntry,
 } from ".";
@@ -15,6 +14,8 @@ const ROOT_GET_URL = `${STORAGE_ORIGIN}/sync/v4/root`;
 const ROOT_PUT_URL = `${STORAGE_ORIGIN}/sync/v3/root`;
 const FILES_URL = `${STORAGE_ORIGIN}/sync/v3/files`;
 const BLOB_HASH = /^[0-9a-f]{64}$/;
+const INDEX_LINE = /^([0-9a-f]{64}):(\d+):([^:]+):(\d+):(\d+)$/;
+const V4_HEADER = /^0:\.:(\d+):(\d+)$/;
 const MAX_ATTEMPTS = 5;
 export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
@@ -27,12 +28,14 @@ type Item = {
   meta: Record<string, unknown>;
   type: string | undefined;
   parent: string;
+  version: number;
 };
 
 const metadataShape = z.looseObject({
   type: z.string().optional(),
   parent: z.string().optional(),
   deleted: z.boolean().optional(),
+  version: z.number().optional(),
 });
 
 function invalid(message: string): RemarkableError {
@@ -114,35 +117,56 @@ async function putBlob(name: string, bytes: Buffer, hash = sha256(bytes)): Promi
   return { hash, id: name, size: bytes.length };
 }
 
+const rootResponse = z.object({ hash: z.string(), generation: z.number() });
+
+function json(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 function byId<T extends { id: string }>(a: T, b: T): number {
   return a.id < b.id ? -1 : 1;
 }
 
+// Strict v3/v4 index parse. The write path rewrites what it reads, so any line
+// it does not fully understand must stop the write instead of being dropped.
+function parseIndex(text: string, name: string): RootEntry[] {
+  const malformed = () => new RemarkableError("unavailable", 0, `malformed index ${name}`);
+  const [schema, ...lines] = text.split("\n");
+  if (schema !== "3" && schema !== "4") throw malformed();
+  let expected: number | undefined;
+  if (schema === "4") {
+    const header = V4_HEADER.exec(lines.shift() ?? "");
+    if (!header) throw malformed();
+    expected = Number(header[1]);
+  }
+  const entries = lines.map((line) => {
+    const parts = INDEX_LINE.exec(line);
+    if (!parts) throw malformed();
+    return { hash: parts[1], id: parts[3], files: Number(parts[4]), size: Number(parts[5]) };
+  });
+  if (new Set(entries.map((e) => e.id)).size !== entries.length) throw malformed();
+  if (expected !== undefined && expected !== entries.length) throw malformed();
+  return entries;
+}
+
 async function loadRoot(): Promise<{ generation: number; entries: RootEntry[] }> {
   const text = await check(await call("GET", ROOT_GET_URL, {})).text();
-  let raw: unknown = null;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    // rejected by the schema check below
-  }
-  const root = z.object({ hash: z.string(), generation: z.number() }).safeParse(raw);
+  const root = rootResponse.safeParse(json(text));
   if (!root.success) throw new RemarkableError("unavailable");
   const { hash, generation } = root.data;
   if (!hash) return { generation, entries: [] };
+  return { generation, entries: parseIndex(await getBlob(hash, "root.docSchema"), "root.docSchema") };
+}
 
-  const [schema, ...lines] = (await getBlob(hash, "root.docSchema")).split("\n");
-  if (schema !== "3" && schema !== "4") throw new RemarkableError("unavailable");
-  const entries = lines
-    .map((line) => line.split(":"))
-    .filter((parts) => parts.length >= 5)
-    .map((parts) => ({
-      hash: parts[0],
-      id: parts[2],
-      files: Number(parts[3]),
-      size: Number(parts[4]),
-    }));
-  return { generation, entries };
+async function documentFiles(entry: RootEntry): Promise<FileEntry[]> {
+  const name = `${entry.id}.docSchema`;
+  return parseIndex(await getBlob(entry.hash, name), name).map(({ hash, id, size }) => ({ hash, id, size }));
 }
 
 function rootIndex(entries: RootEntry[]): Buffer {
@@ -175,26 +199,36 @@ async function commit(mutate: (entries: RootEntry[]) => Promise<RootEntry[]>): P
   for (let attempt = 1; ; attempt++) {
     const { generation, entries } = await loadRoot();
     const { hash } = await putBlob("root.docSchema", rootIndex(await mutate(entries)));
+    const body = Buffer.from(JSON.stringify({ broadcast: true, hash, generation }));
     const res = await call(
       "PUT",
       ROOT_PUT_URL,
-      { "rm-filename": "roothash", "content-type": "application/json" },
-      JSON.stringify({ broadcast: true, hash, generation }),
+      {
+        "rm-filename": "roothash",
+        "content-type": "application/octet-stream",
+        "x-goog-hash": `crc32c=${crc32c(body)}`,
+      },
+      new Uint8Array(body),
     );
     if (res.status !== 412) {
-      check(res);
+      // Like rmapi, a 200 that echoes another root hash did not commit ours.
+      const root = rootResponse.safeParse(json(await check(res).text()));
+      if (!root.success || root.data.hash !== hash) {
+        throw new RemarkableError("unavailable", res.status, "root hash mismatch");
+      }
       return;
     }
     if (attempt === MAX_ATTEMPTS) {
       throw new RemarkableError("unavailable", 412, "generation conflict");
     }
+    await sleep(attempt * 50 + Math.random() * 50);
   }
 }
 
 async function readItem(entries: RootEntry[], id: string): Promise<Item> {
   const entry = entries.find((row) => row.id === id);
   if (!entry) throw new RemarkableError("not_found");
-  const files = await listDocumentFiles(entry.hash, entry.id);
+  const files = await documentFiles(entry);
   const metaFile = files.find((file) => file.id.endsWith(".metadata"));
   if (!metaFile) throw new RemarkableError("not_found");
   const text = await getBlob(metaFile.hash, metaFile.id);
@@ -207,23 +241,39 @@ async function readItem(entries: RootEntry[], id: string): Promise<Item> {
   const parsed = metadataShape.safeParse(meta);
   if (!parsed.success) throw new RemarkableError("unavailable");
   if (parsed.data.deleted) throw new RemarkableError("not_found");
-  return { files, meta, type: parsed.data.type, parent: parsed.data.parent ?? "" };
+  return {
+    files,
+    meta,
+    type: parsed.data.type,
+    parent: parsed.data.parent ?? "",
+    version: parsed.data.version ?? 0,
+  };
 }
 
-async function requireFolder(entries: RootEntry[], parent: string): Promise<Item | null> {
-  if (!parent) return null;
+// Checks parent is a live folder outside trash. Walks every ancestor, so a
+// folder under trash is refused and moving id under itself is caught.
+async function requireFolder(entries: RootEntry[], parent: string, moving?: string): Promise<void> {
+  if (!parent) return;
   if (parent === "trash") throw invalid("parent cannot be trash");
-  let item: Item;
-  try {
-    item = await readItem(entries, parent);
-  } catch (err) {
-    if (err instanceof RemarkableError && err.code === "not_found") {
-      throw invalid("parent not found");
+  let cursorId = parent;
+  for (let depth = 0; cursorId; depth++) {
+    if (cursorId === moving) throw invalid("cannot move a folder into itself");
+    if (cursorId === "trash") throw invalid("parent is in trash");
+    if (depth > entries.length) throw invalid("parent folder chain loops");
+    let item: Item;
+    try {
+      item = await readItem(entries, cursorId);
+    } catch (err) {
+      if (err instanceof RemarkableError && err.code === "not_found") {
+        throw invalid(depth === 0 ? "parent not found" : `ancestor ${cursorId} not found`);
+      }
+      throw err;
     }
-    throw err;
+    if (item.type !== "CollectionType") {
+      throw invalid(depth === 0 ? "parent is not a folder" : `ancestor ${cursorId} is not a folder`);
+    }
+    cursorId = item.parent;
   }
-  if (item.type !== "CollectionType") throw invalid("parent is not a folder");
-  return item;
 }
 
 function newMetadata(name: string, parent: string, type: string): Buffer {
@@ -318,7 +368,7 @@ export async function uploadDocument(input: {
   let fileType: "pdf" | "epub";
   let bytes: Buffer;
   if (format === "markdown" || format === "html") {
-    if (content.length > MAX_UPLOAD_BYTES) throw invalid("content is larger than 20 MB");
+    if (Buffer.byteLength(content) > MAX_UPLOAD_BYTES) throw invalid("content is larger than 20 MB");
     fileType = "pdf";
     bytes = Buffer.from(await renderPdf(title, format, content));
   } else {
@@ -344,20 +394,16 @@ export async function moveDocument(input: {
   if (parent === "trash") throw invalid("parent cannot be trash");
   await commit(async (entries) => {
     const item = await readItem(entries, id);
-    const meta = { ...item.meta };
-    if (parent !== undefined) {
-      // Walk up from the new parent so a folder cannot move into itself.
-      let cursor = await requireFolder(entries, parent);
-      let cursorId = parent;
-      for (let depth = 0; cursor; depth++) {
-        if (cursorId === id || depth > entries.length) {
-          throw invalid("cannot move a folder into itself");
-        }
-        cursorId = cursor.parent;
-        cursor = cursorId && cursorId !== "trash" ? await readItem(entries, cursorId) : null;
-      }
-      meta.parent = parent;
-    }
+    // An item in trash may be renamed, or restored by moving it out of trash.
+    if (parent !== undefined) await requireFolder(entries, parent, id);
+    // Same versioning bump as rmapi MoveEntry.
+    const meta: Record<string, unknown> = {
+      ...item.meta,
+      version: item.version + 1,
+      metadatamodified: true,
+      lastModified: String(Date.now()),
+    };
+    if (parent !== undefined) meta.parent = parent;
     if (newName !== undefined) meta.visibleName = newName;
     const metaFile = await putBlob(`${id}.metadata`, Buffer.from(JSON.stringify(meta)));
     const doc = await putDocument(id, [
