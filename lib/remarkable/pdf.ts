@@ -40,24 +40,41 @@ const BLOCK_TAGS = new Set([
   "section", "article", "header", "footer", "dt", "dd",
 ]);
 
+// Drops comments and script/style/head/title bodies in one forward pass. An
+// unclosed one drops the rest of the input. Linear, unlike a lazy regex.
+function stripHidden(html: string): string {
+  // ASCII-only lowercase keeps indexes aligned with html.
+  const lower = html.replace(/[A-Z]+/g, (s) => s.toLowerCase());
+  const open = /<!--|<(script|style|head|title)\b/g;
+  let out = "";
+  let from = 0;
+  for (let match; (match = open.exec(lower)); ) {
+    out += html.slice(from, match.index);
+    const tag = match[1];
+    const close = lower.indexOf(tag ? `</${tag}` : "-->", open.lastIndex);
+    const end = close < 0 ? -1 : tag ? lower.indexOf(">", close) + 1 : close + 3;
+    if (end <= 0) return out;
+    from = open.lastIndex = end;
+  }
+  return out + html.slice(from);
+}
+
 export function htmlBlocks(html: string): Block[] {
-  const cleaned = html
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<(script|style|head|title)\b[\s\S]*?<\/\1\s*>/gi, "");
+  const cleaned = stripHidden(html.replace(/\r\n?/g, "\n"));
   const blocks: Block[] = [];
   let current: Block = { kind: "text", level: 0, text: "" };
 
   const flush = (next: Block) => {
     const text =
       current.kind === "code"
-        ? current.text.replace(/^\n|\n$/g, "")
+        ? current.text.replace(/^\n|\n$/g, "").replace(/\t/g, "    ")
         : current.text.replace(/\s+/g, " ").trim();
     if (text) blocks.push({ ...current, text });
     current = next;
   };
   const body = () => ({ kind: "text" as const, level: 0, text: "" });
 
-  for (const match of cleaned.matchAll(/<(\/?)([a-z][a-z0-9]*)[^>]*>|([^<]+|<)/gi)) {
+  for (const match of cleaned.matchAll(/<(\/?)([a-z][a-z0-9]*)[^<>]*>|([^<]+|<)/gi)) {
     const [, closing, rawTag, text] = match;
     if (text !== undefined) {
       current.text += decodeEntities(text);
@@ -108,10 +125,15 @@ function breakWord(word: string, fits: (s: string) => boolean): string[] {
   return parts;
 }
 
-function wrap(text: string, font: PDFFont, size: number, width: number): string[] {
+// Code wraps by character so leading whitespace survives; prose wraps by word.
+function wrap(text: string, font: PDFFont, size: number, width: number, code: boolean): string[] {
   const fits = (s: string) => font.widthOfTextAtSize(s, size) <= width;
   const lines: string[] = [];
   for (const paragraph of text.split("\n")) {
+    if (code) {
+      lines.push(...breakWord(paragraph, fits));
+      continue;
+    }
     let line = "";
     for (const word of paragraph.split(" ")) {
       const candidate = line ? `${line} ${word}` : word;
@@ -152,7 +174,7 @@ export async function blocksToPdf(title: string, blocks: Block[]): Promise<Uint8
     const leading = style.size * 1.3;
     const text = encodable(style.font, block.text);
     y -= style.before;
-    wrap(text, style.font, style.size, width - style.indent).forEach((line, i) => {
+    wrap(text, style.font, style.size, width - style.indent, block.kind === "code").forEach((line, i) => {
       if (y - leading < MARGIN) {
         page = pdf.addPage([PAGE_WIDTH, PAGE_HEIGHT]);
         y = PAGE_HEIGHT - MARGIN;
