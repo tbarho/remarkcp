@@ -4,6 +4,7 @@
 
 ### Added
 
+- `read_document` OCRs PDF pages with no text layer (render with PDF background plus ink, `google/gemini-2.5-flash`, cached by PNG SHA-256 in new table `pdf_page_ocr`; apply `lib/page-index/schema.sql`) and marks them `source: "ocr"`.
 - `render_page` draws the PDF page under the ink for PDF documents; `read_document` and `render_page` open source PDFs up to 200 MB (was 50 MB) and report `file too large` past the cap.
 - `render_page` output PNGs are at most 2400 px wide (pages with an extreme aspect ratio report `unavailable`), and ink outside a PDF page is no longer cut off; EPUB pages say book text is not included. Stray far-out ink is clipped and render failures are logged.
 - `create_folder`, `upload_document` (markdown, HTML, PDF, EPUB), and `move_document` write tools, off unless `REMARKCP_ENABLE_WRITES=true`; `status` reports `writesEnabled`. Writes fail closed on any index line they cannot parse strictly and refuse targets inside trash.

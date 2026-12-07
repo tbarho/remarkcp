@@ -62,3 +62,17 @@ describe("embedText", () => {
     expect(await embedText("hi")).toBeNull();
   });
 });
+
+describe("ocrPageWithUsage", () => {
+  it("returns the object with the model's token usage", async () => {
+    const { ocrPageWithUsage } = await import("@/lib/page-index/models");
+    vi.mocked(generateObject).mockResolvedValue({
+      object: { ocr: "hi" },
+      usage: { inputTokens: 10, outputTokens: 2 },
+    } as never);
+    expect(await ocrPageWithUsage(new Uint8Array([1]))).toEqual({
+      object: { ocr: "hi" },
+      usage: { inputTokens: 10, outputTokens: 2 },
+    });
+  });
+});
