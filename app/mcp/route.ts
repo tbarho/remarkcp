@@ -15,6 +15,9 @@ import {
 import { toolError, toolResult } from "./results";
 import { registerWriteTools, writesEnabled } from "./write-tools";
 
+// OCR of up to 20 image-only PDF pages can outlast the platform default.
+export const maxDuration = 300;
+
 const mcp = createMcpHandler(
   (server) => {
     server.registerTool(
@@ -94,7 +97,7 @@ const mcp = createMcpHandler(
       "read_document",
       {
         description:
-          "Read a document by id. Optional pages (a range like 1-3, max 20 per call). A cut range sets truncated and nextPage. Returns page count plus per-page text and highlights. Notebooks use typed text from .rm pages. PDFs add extracted text. EPUB text extraction is unsupported; highlights still return.",
+          "Read a document by id. Optional pages (a range like 1-3, max 20 per call). A cut range sets truncated and nextPage. Returns page count plus per-page text and highlights. Notebooks use typed text from .rm pages. PDFs add extracted text; PDF pages with no text layer are OCRed (source: ocr, cached, needs the page index database) from the rendered page including the PDF background. EPUB text extraction is unsupported; highlights still return.",
         inputSchema: z.object({
           id: z.string().min(1).max(80),
           pages: z

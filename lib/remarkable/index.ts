@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { PdfBackground } from "./pdf-render";
 import { RmError, parseRm, strokesToSvg, type RmStroke } from "../rm";
 
 const AUTH_HOST = "https://webapp-prod.cloud.remarkable.engineering";
@@ -472,6 +473,7 @@ export async function checkConnection(): Promise<{
 }
 
 const PAGE_CAP = 20;
+const OCR_CONCURRENCY = 4;
 const MAX_BLOB = 50 * 1024 * 1024;
 // Source PDF blobs are routinely larger than ink files. 200 MiB fits a Vercel
 // Hobby function (2 GB memory) with room for pdf.js, which holds the file plus its own copy.
@@ -486,6 +488,8 @@ export type ReadHighlight = {
 export type ReadPage = {
   page: number;
   text: string;
+  // "ocr" when the text comes from vision OCR of an image-only PDF page
+  source?: "ocr";
   highlights: ReadHighlight[];
 };
 
@@ -720,7 +724,7 @@ export async function readDocument(
     const parsedPages = await mapLimit(selected, LIST_CONCURRENCY, async (n) => {
       const pageId = ids[n - 1]?.id;
       const rm = pageId ? findRmFile(files, pageId) : undefined;
-      if (!rm) return { text: "", highlights: [] as { text: string; color: string }[] };
+      if (!rm) return { text: "", highlights: [] as { text: string; color: string }[], strokes: [] as RmStroke[] };
       try {
         return parseRm(await getFile(rm));
       } catch (err) {
@@ -745,12 +749,39 @@ export async function readDocument(
       }
     }
 
+    // Image-only PDF pages: OCR the render (PDF background plus ink). null = could not.
+    const ocrByIndex = new Map<number, string | null>();
+    if (pdf) {
+      const doc = pdf;
+      const empty = selected.flatMap((n, i) => {
+        const p = ids[n - 1]?.pdfPage;
+        return p && p <= doc.numPages && !pdfByPage.get(p)?.trim() ? [{ i, p }] : [];
+      });
+      const { ocrRenderedPage } = await import("./pdf-ocr");
+      const { rasterizePdfPage } = await import("./pdf-render");
+      await mapLimit(empty, OCR_CONCURRENCY, async ({ i, p }) => {
+        try {
+          const png = await composePng(parsedPages[i].strokes, await rasterizePdfPage(doc, p));
+          ocrByIndex.set(i, await ocrRenderedPage(png));
+        } catch (err) {
+          console.warn(
+            "read_document: pdf page render failed",
+            err instanceof Error ? err.name : "unknown",
+          );
+          ocrByIndex.set(i, null);
+        }
+      });
+    }
+    const ocrFailed = [...ocrByIndex.values()].some((text) => text === null);
+
     const out: ReadPage[] = selected.map((n, i) => {
       const parsed = parsedPages[i];
       const pdfN = ids[n - 1]?.pdfPage;
+      const ocrText = ocrByIndex.get(i) || "";
       return {
         page: n,
-        text: combineText(fileType, (pdfN && pdfByPage.get(pdfN)) || "", parsed.text),
+        text: combineText(fileType, (pdfN && pdfByPage.get(pdfN)) || ocrText, parsed.text),
+        ...(ocrText ? { source: "ocr" as const } : {}),
         highlights: parsed.highlights.map((highlight) => ({
           ...highlight,
           page: n,
@@ -767,11 +798,21 @@ export async function readDocument(
       ...(truncated ? { truncated, nextPage } : {}),
       ...(fileType === "epub"
         ? { message: "EPUB text extraction is unsupported" }
-        : {}),
+        : ocrFailed
+          ? { message: "some pages could not be OCRed" }
+          : {}),
     };
   } finally {
     await pdf?.loadingTask.destroy();
   }
+}
+
+async function composePng(
+  strokes: RmStroke[],
+  background: PdfBackground | null,
+): Promise<Uint8Array> {
+  const { svgToPng } = await import("../rm/png");
+  return svgToPng(strokesToSvg(strokes, background ?? undefined));
 }
 
 export async function renderPage(
@@ -801,9 +842,8 @@ export async function renderPage(
       fileType === "pdf" && pdfPage
         ? await (await import("./pdf-render")).renderPdfBackground(await getFile(pdfFile), pdfPage)
         : null;
-    const { svgToPng } = await import("../rm/png");
     return {
-      png: await svgToPng(strokesToSvg(strokes, background ?? undefined)),
+      png: await composePng(strokes, background),
       text:
         fileType === "epub"
           ? `${name} page ${page}. Book text is not included.`

@@ -7,10 +7,19 @@ const ocrSchema = z.object({
   summary: z.string().optional(),
 });
 
+export type OcrUsage = { inputTokens?: number; outputTokens?: number };
+
 export async function ocrPage(
   pngBytes: Uint8Array,
   abortSignal?: AbortSignal,
 ): Promise<{ ocr: string; summary?: string }> {
+  return (await ocrPageWithUsage(pngBytes, abortSignal)).object;
+}
+
+export async function ocrPageWithUsage(
+  pngBytes: Uint8Array,
+  abortSignal?: AbortSignal,
+): Promise<{ object: { ocr: string; summary?: string }; usage?: OcrUsage }> {
   const result = await generateObject({
     model: "google/gemini-2.5-flash",
     schema: ocrSchema,
@@ -29,7 +38,7 @@ export async function ocrPage(
       },
     ],
   });
-  return result.object;
+  return { object: result.object, usage: result.usage };
 }
 
 // Errors that repeat for the same page: unusable output, or the gateway
