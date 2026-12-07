@@ -392,15 +392,9 @@ export function strokesToSvg(
   for (const stroke of strokes) n += stroke.points.length;
   if (n > MAX_RENDER_POINTS) throw new RmError("too-large");
   const x0 = page.width / 2;
-  const lines: string[] = [
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${page.width}" height="${page.height}" viewBox="${-x0} 0 ${page.width} ${page.height}">`,
-    `<rect x="${-x0}" y="0" width="${page.width}" height="${page.height}" fill="white"/>`,
-  ];
-  if (page.href) {
-    lines.push(
-      `<image x="${-x0}" y="0" width="${page.width}" height="${page.height}" href="${page.href}"/>`,
-    );
-  }
+  // PDF pages: the canvas is the union of the page and the ink, so notes outside the page still show
+  let [minX, minY, maxX, maxY] = [-x0, 0, x0, page.height];
+  const lines: string[] = [];
   for (const stroke of strokes) {
     const pts = stroke.points.filter(
       (p) => Number.isFinite(p.x) && Number.isFinite(p.y),
@@ -408,12 +402,33 @@ export function strokesToSvg(
     if (!pts.length) continue;
     const style = penStyle({ ...stroke, points: pts });
     if (!style || !Number.isFinite(style.width)) continue;
+    if (page.href) {
+      const r = style.width / 2;
+      for (const p of pts) {
+        minX = Math.min(minX, p.x - r);
+        maxX = Math.max(maxX, p.x + r);
+        minY = Math.min(minY, p.y - r);
+        maxY = Math.max(maxY, p.y + r);
+      }
+    }
     // a tap is one point; a zero-length polyline draws nothing, so repeat it to get a round-cap dot
     const d = (pts.length === 1 ? [pts[0], pts[0]] : pts).map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
     lines.push(
       `<polyline points="${d}" fill="none" stroke="${style.color}" stroke-width="${style.width}" stroke-opacity="${style.opacity}" stroke-linecap="round" stroke-linejoin="round"/>`,
     );
   }
+  const w = maxX - minX;
+  const h = maxY - minY;
+  const head = [
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="${minX} ${minY} ${w} ${h}">`,
+    `<rect x="${minX}" y="${minY}" width="${w}" height="${h}" fill="white"/>`,
+  ];
+  if (page.href) {
+    head.push(
+      `<image x="${-x0}" y="0" width="${page.width}" height="${page.height}" href="${page.href}"/>`,
+    );
+  }
+  lines.unshift(...head);
   lines.push("</svg>");
   return lines.join("");
 }

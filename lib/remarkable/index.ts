@@ -475,7 +475,7 @@ export async function checkConnection(): Promise<{
 
 const PAGE_CAP = 20;
 const MAX_BLOB = 50 * 1024 * 1024;
-// Source PDF/EPUB blobs are routinely larger than ink files. 200 MiB fits a Vercel
+// Source PDF blobs are routinely larger than ink files. 200 MiB fits a Vercel
 // Hobby function (2 GB memory) with room for pdf.js, which holds the file plus its own copy.
 const MAX_SOURCE_BLOB = 200 * 1024 * 1024;
 
@@ -503,7 +503,7 @@ export type ReadDocument = {
 };
 
 export async function getFile(file: FileEntry): Promise<Uint8Array> {
-  const cap = /\.(pdf|epub)$/.test(file.id) ? MAX_SOURCE_BLOB : MAX_BLOB;
+  const cap = /\.pdf$/.test(file.id) ? MAX_SOURCE_BLOB : MAX_BLOB;
   if (Number.isFinite(file.size) && file.size > cap) {
     throw new RemarkableError("unavailable", 0, "file too large");
   }
@@ -808,7 +808,7 @@ export async function renderPage(
       png: await svgToPng(strokesToSvg(strokes, background ?? undefined)),
       text:
         fileType === "epub"
-          ? `${name} page ${page}. PDF background is not included.`
+          ? `${name} page ${page}. book text is not included.`
           : `${name} page ${page}`,
     };
   } catch (err) {

@@ -39,7 +39,11 @@ export async function renderPdfBackground(
       href: `data:image/png;base64,${Buffer.from(png).toString("base64")}`,
       ...inkPageSize(viewport.width, viewport.height),
     };
-  } catch {
+  } catch (err) {
+    console.warn(
+      "render_page: pdf render failed",
+      err instanceof Error ? `${err.name}: ${err.message}` : "unknown",
+    );
     throw new RemarkableError("unavailable", 0, "pdf render failed");
   } finally {
     await doc?.loadingTask.destroy();

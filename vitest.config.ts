@@ -22,6 +22,7 @@ export default defineConfig({
         "lib/remarkable/pdf-render.ts",
         "lib/remarkable/write.ts",
         "lib/rm/index.ts",
+        "lib/rm/png.ts",
       ],
       reporter: [["text", { skipFull: false }]],
       thresholds: { lines: 100, branches: 100, functions: 100, statements: 100 },
