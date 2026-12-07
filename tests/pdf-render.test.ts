@@ -86,26 +86,22 @@ describe("renderPdfBackground", () => {
     expect(pngPixels(png).width).toBe(2400);
   });
 
-  it("draws non-embedded standard fonts", async () => {
+  it("draws non-embedded standard fonts from pdfjs-dist standard_fonts", async () => {
+    // pdf.js reads each font through fs/promises.readFile; system fonts would mask a missing directory
+    const fsp = process.getBuiltinModule("fs/promises");
+    const read = vi.spyOn(fsp, "readFile");
     const doc = await PDFDocument.create();
     const page = doc.addPage([300, 200]);
     page.drawText("HHHH", { x: 20, y: 50, size: 100, font: await doc.embedFont(StandardFonts.Helvetica) });
     const bg = await renderPdfBackground(await doc.save(), 1);
     const img = pngPixels(Buffer.from(bg!.href.split(",")[1], "base64"));
     expect(img.dark(150, 500, 600, 880)).toBeGreaterThan(5000);
-  });
-
-  it("logs a non-Error failure as unknown", async () => {
-    const unpdf = await import("unpdf");
-    const pdf = await pdfWithBox(300, 400, [0, 0, 1, 1]);
-    vi.spyOn(console, "warn").mockImplementation(() => {});
-    const spy = vi.spyOn(console, "warn");
-    vi.doMock("unpdf", () => ({ ...unpdf, renderPageAsImage: () => Promise.reject("boom") }));
-    vi.resetModules();
-    const { renderPdfBackground: render } = await import("@/lib/remarkable/pdf-render");
-    await expect(render(pdf, 1)).rejects.toMatchObject({ message: "pdf render failed" });
-    expect(spy).toHaveBeenCalledWith("render_page: pdf render failed", "unknown");
-    vi.doUnmock("unpdf");
+    const loaded = read.mock.calls.filter(
+      ([path], i) =>
+        String(path).endsWith("standard_fonts/LiberationSans-Regular.ttf") &&
+        read.mock.settledResults[i].type === "fulfilled",
+    );
+    expect(loaded).toHaveLength(1);
   });
 
   it("returns null past the last page", async () => {
@@ -208,14 +204,40 @@ describe("renderPage on PDF documents", () => {
   it("shows ink outside the PDF page", async () => {
     // 400x300 pt page is 942 ink units tall; this stroke sits at y = 1500 below it
     seedDoc({
-      pdf: await pdfWithBox(400, 300, [0, 0, 1, 1]),
+      pdf: await pdfWithBox(400, 300, [0, 0, 0, 0]),
       pages: [{ id: P1, redir: 0 }],
       rm: { [P1]: stroke(2, [702, 1500], [802, 1500]) },
     });
     const img = pngPixels((await renderPage(DOC, 1)).png);
     expect(img.height).toBe(1200);
     expect(img.dark(0, 1000, img.width, 1200)).toBeGreaterThan(30);
-    expect(img.dark(0, 0, img.width, 900)).toBeLessThan(img.width * 900);
+    // canvas is 1256 x 1502 ink units: the page area stays white and keeps its width
+    expect(img.width).toBe(Math.round((1256 / 1502) * 1200));
+    expect(img.dark(0, 0, img.width, 900)).toBe(0);
+  }, 20000);
+
+  it("clips a far-out ink point instead of collapsing the page", async () => {
+    seedDoc({
+      pdf: await pdfWithBox(400, 300, [0, 0, 0, 0]),
+      pages: [{ id: P1, redir: 0 }],
+      rm: { [P1]: stroke(2, [1e7, 100], [1e7 + 50, 100]) },
+    });
+    const img = pngPixels((await renderPage(DOC, 1)).png);
+    expect(img.width).toBeGreaterThanOrEqual(900);
+    expect(img.dark(0, 0, img.width, img.height)).toBe(0);
+  }, 20000);
+
+  it("logs and rethrows an unexpected render failure as unavailable", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    seedDoc({ pages: [{ id: P1 }], rm: { [P1]: stroke(2, [0, 0], [10, 10]) } });
+    const png = await import("@/lib/rm/png");
+    const svg = vi.spyOn(png, "svgToPng");
+    svg.mockRejectedValueOnce(new Error("Target size is zero"));
+    await expect(renderPage(DOC, 1)).rejects.toMatchObject({ code: "unavailable", message: "render failed" });
+    expect(warn).toHaveBeenCalledWith("render_page: render failed", "Error: Target size is zero");
+    svg.mockRejectedValueOnce("odd");
+    await expect(renderPage(DOC, 1)).rejects.toMatchObject({ message: "render failed" });
+    expect(warn).toHaveBeenCalledWith("render_page: render failed", "unknown");
   }, 20000);
 
   it("keeps EPUB ink-only with its text note and does not download the book", async () => {
@@ -225,7 +247,7 @@ describe("renderPage on PDF documents", () => {
       pages: [{ id: P1, redir: 0 }],
     });
     const { png, text } = await renderPage(DOC, 1);
-    expect(text).toBe("Journal page 1. book text is not included.");
+    expect(text).toBe("Journal page 1. Book text is not included.");
     expect(pngPixels(png).width).toBe(900);
     const epub = [...cloud.blobs.entries()].find(([, b]) => b.toString() === "epub bytes")![0];
     expect(cloud.requests.some((r) => r.url.endsWith(`/${epub}`))).toBe(false);

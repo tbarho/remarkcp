@@ -5,7 +5,7 @@
 ### Added
 
 - `render_page` draws the PDF page under the ink for PDF documents; `read_document` and `render_page` open source PDFs up to 200 MB (was 50 MB) and report `file too large` past the cap.
-- `render_page` output PNGs are at most 2400 px wide, and ink outside a PDF page is no longer cut off; EPUB pages say book text is not included.
+- `render_page` output PNGs are at most 2400 px wide, and ink outside a PDF page is no longer cut off; EPUB pages say book text is not included. Stray far-out ink is clipped and render failures are logged.
 - `create_folder`, `upload_document` (markdown, HTML, PDF, EPUB), and `move_document` write tools, off unless `REMARKCP_ENABLE_WRITES=true`; `status` reports `writesEnabled`. Writes fail closed on any index line they cannot parse strictly and refuse targets inside trash.
 - Write tools accept per-document v4 indexes (`0:<id>:N:S` header) and keep a moved document's index schema.
 - `search_pages` MCP tool: keyword plus vector (RRF) search over OCR and typed page text, one hit per page; `status` reports `pageSearchAvailable` once the schema is applied.

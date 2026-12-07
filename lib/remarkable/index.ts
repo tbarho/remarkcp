@@ -808,13 +808,18 @@ export async function renderPage(
       png: await svgToPng(strokesToSvg(strokes, background ?? undefined)),
       text:
         fileType === "epub"
-          ? `${name} page ${page}. book text is not included.`
+          ? `${name} page ${page}. Book text is not included.`
           : `${name} page ${page}`,
     };
   } catch (err) {
     if (err instanceof RmError) {
       throw new RemarkableError(err.code, 0, err.message);
     }
-    throw err;
+    if (err instanceof RemarkableError) throw err;
+    console.warn(
+      "render_page: render failed",
+      err instanceof Error ? `${err.name}: ${err.message}` : "unknown",
+    );
+    throw new RemarkableError("unavailable", 0, "render failed");
   }
 }

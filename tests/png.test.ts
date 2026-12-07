@@ -25,4 +25,12 @@ describe("svgToPng", () => {
     const mid = pngPixels(await svgToPng(svg(1600, 800)));
     expect([mid.width, mid.height]).toEqual([2400, 1200]);
   });
+
+  it("never requests less than 1 px", async () => {
+    const { svgToPng } = await import("@/lib/rm/png");
+    const tall = pngPixels(await svgToPng(svg(3, 14400)));
+    expect([tall.width, tall.height]).toEqual([1, 4800]);
+    const flat = pngPixels(await svgToPng(svg(100000, 3)));
+    expect([flat.width, flat.height]).toEqual([33333, 1]);
+  });
 });

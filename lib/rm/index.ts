@@ -417,6 +417,11 @@ export function strokesToSvg(
       `<polyline points="${d}" fill="none" stroke="${style.color}" stroke-width="${style.width}" stroke-opacity="${style.opacity}" stroke-linecap="round" stroke-linejoin="round"/>`,
     );
   }
+  // one far-out point must not collapse the page: clip ink beyond a page-sized margin
+  minX = Math.max(minX, -x0 - page.width);
+  maxX = Math.min(maxX, x0 + page.width);
+  minY = Math.max(minY, -page.height);
+  maxY = Math.min(maxY, 2 * page.height);
   const w = maxX - minX;
   const h = maxY - minY;
   const head = [
