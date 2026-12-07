@@ -34,4 +34,7 @@ jobs:
       - run: pnpm test:coverage
       - run: pnpm build
       - run: grep -q index_bg.wasm .next/server/app/api/index/route.js.nft.json
+      - run: grep -q index_bg.wasm .next/server/app/mcp/route.js.nft.json
+      - run: grep -q 'canvas.*\.node' .next/server/app/mcp/route.js.nft.json
+      - run: grep -q standard_fonts .next/server/app/mcp/route.js.nft.json
       - run: pnpm smoke:render

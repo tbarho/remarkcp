@@ -517,3 +517,23 @@ describe("strokesToSvg pen styles", () => {
     expect(style(2, 1, [{ ...p, x: Number.NaN }])).toBeNull();
   });
 });
+
+describe("strokesToSvg margin on small PDF pages", () => {
+  const ink = (x: number, y: number) => ({
+    tool: 2,
+    color: "black",
+    thickness: 1,
+    points: [{ x, y, speed: 0, direction: 0, width: 8, pressure: 0 }],
+  });
+  const page = { width: 314, height: 314, href: "data:image/png;base64,AA==" };
+  const box = (svg: string) => /viewBox="(\S+) (\S+) (\S+) (\S+)"/.exec(svg)!.slice(1).map(Number);
+
+  it("keeps ink within the device frame around the page, clips beyond it", () => {
+    const [x, y, w, h] = box(strokesToSvg([ink(1300, 1800)], page));
+    expect(x + w).toBeGreaterThan(1300);
+    expect(y + h).toBeGreaterThan(1800);
+    const [fx, fy, fw, fh] = box(strokesToSvg([ink(1e7, 1e7)], page));
+    expect([fx + fw, fy + fh]).toEqual([1404, 3744]);
+    expect(box(strokesToSvg([ink(-1e7, -1e7)], page)).slice(0, 2)).toEqual([-1404, -1872]);
+  });
+});

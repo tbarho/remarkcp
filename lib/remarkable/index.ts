@@ -131,14 +131,12 @@ async function requestUserToken(): Promise<string> {
   return token;
 }
 
+// takes a blob hash (null = root), never a URL, so the user token only goes to the storage host
 async function storageGet(
-  url: string,
+  hash: string | null,
   extraHeaders: Record<string, string> = {},
 ): Promise<Response> {
-  if (!url.startsWith(`${STORAGE_ORIGIN}/`)) {
-    throw new RemarkableError("unavailable");
-  }
-
+  const url = hash === null ? ROOT_URL : blobUrl(hash);
   const get = (userToken: string) =>
     send(url, {
       method: "GET",
@@ -177,7 +175,7 @@ export async function listDocumentFiles(
   hash: string,
   id: string,
 ): Promise<FileEntry[]> {
-  const res = await storageGet(blobUrl(hash), {
+  const res = await storageGet(hash, {
     "rm-filename": `${id}.docSchema`,
   });
   return parseIndex(await res.text());
@@ -202,7 +200,7 @@ export async function mapLimit<T, R>(
 }
 
 async function loadRootIndex(): Promise<FileEntry[]> {
-  const rootRes = await storageGet(ROOT_URL);
+  const rootRes = await storageGet(null);
   let root: { hash?: string };
   try {
     root = JSON.parse(await rootRes.text()) as { hash?: string };
@@ -210,7 +208,7 @@ async function loadRootIndex(): Promise<FileEntry[]> {
     throw new RemarkableError("unavailable");
   }
   if (!root.hash) throw new RemarkableError("unavailable");
-  const indexRes = await storageGet(blobUrl(root.hash), {
+  const indexRes = await storageGet(root.hash, {
     "rm-filename": "root.docSchema",
   });
   return parseIndex(await indexRes.text());
@@ -248,7 +246,7 @@ async function loadDocument(
 ): Promise<Document | "deleted" | null> {
   let files: FileEntry[];
   try {
-    const res = await storageGet(blobUrl(entry.hash), {
+    const res = await storageGet(entry.hash, {
       "rm-filename": `${entry.id}.docSchema`,
     });
     try {
@@ -265,7 +263,7 @@ async function loadDocument(
 
   let metadata: Record<string, unknown>;
   try {
-    const metaRes = await storageGet(blobUrl(metaEntry.hash), {
+    const metaRes = await storageGet(metaEntry.hash, {
       "rm-filename": metaEntry.id,
     });
     try {
@@ -475,6 +473,9 @@ export async function checkConnection(): Promise<{
 
 const PAGE_CAP = 20;
 const MAX_BLOB = 50 * 1024 * 1024;
+// Source PDF blobs are routinely larger than ink files. 200 MiB fits a Vercel
+// Hobby function (2 GB memory) with room for pdf.js, which holds the file plus its own copy.
+const MAX_SOURCE_BLOB = 200 * 1024 * 1024;
 
 export type ReadHighlight = {
   text: string;
@@ -500,10 +501,11 @@ export type ReadDocument = {
 };
 
 export async function getFile(file: FileEntry): Promise<Uint8Array> {
-  if (Number.isFinite(file.size) && file.size > MAX_BLOB) {
-    throw new RemarkableError("unavailable");
+  const cap = /\.pdf$/.test(file.id) ? MAX_SOURCE_BLOB : MAX_BLOB;
+  if (Number.isFinite(file.size) && file.size > cap) {
+    throw new RemarkableError("unavailable", 0, "file too large");
   }
-  const res = await storageGet(blobUrl(file.hash), { "rm-filename": file.id });
+  const res = await storageGet(file.hash, { "rm-filename": file.id });
   return new Uint8Array(await res.arrayBuffer());
 }
 
@@ -595,7 +597,7 @@ export function pageIdsFromContent(
   return files
     .filter((file) => file.id.endsWith(".rm"))
     .map((file) => ({ id: file.id.slice(0, -3), pdfPage: null as number | null }))
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
 }
 
 async function pdfPageText(
@@ -698,15 +700,14 @@ export async function readDocument(
     null;
   try {
     if (fileType === "pdf") {
-      const pdfFile = files.find((file) => file.id.endsWith(".pdf"));
-      if (pdfFile) {
-        try {
-          const { getDocumentProxy } = await import("unpdf");
-          pdf = await getDocumentProxy(await getFile(pdfFile));
-        } catch (err) {
-          if (err instanceof RemarkableError) throw err;
-          throw new RemarkableError("unavailable");
-        }
+      // inferFileType says pdf only when a .pdf file exists
+      const pdfFile = files.find((file) => file.id.endsWith(".pdf"))!;
+      try {
+        const { getDocumentProxy } = await import("unpdf");
+        pdf = await getDocumentProxy(await getFile(pdfFile));
+      } catch (err) {
+        if (err instanceof RemarkableError) throw err;
+        throw new RemarkableError("unavailable");
       }
     }
 
@@ -792,19 +793,31 @@ export async function renderPage(
   let strokes: RmStroke[] = [];
   try {
     if (rm) strokes = parseRm(await getFile(rm)).strokes;
+    // shortcut: the source PDF is downloaded on every render; cache it if renders get slow
+    // inferFileType says pdf only when a .pdf file exists
+    const pdfFile = files.find((file) => file.id.endsWith(".pdf"))!;
+    const pdfPage = ids[page - 1]?.pdfPage;
+    const background =
+      fileType === "pdf" && pdfPage
+        ? await (await import("./pdf-render")).renderPdfBackground(await getFile(pdfFile), pdfPage)
+        : null;
     const { svgToPng } = await import("../rm/png");
     return {
-      png: await svgToPng(strokesToSvg(strokes)),
-      // shortcut: PDF/EPUB pages omit the source page image, composite it when we add a page rasterizer
+      png: await svgToPng(strokesToSvg(strokes, background ?? undefined)),
       text:
-        fileType === "pdf" || fileType === "epub"
-          ? `${name} page ${page}. PDF background is not included.`
+        fileType === "epub"
+          ? `${name} page ${page}. Book text is not included.`
           : `${name} page ${page}`,
     };
   } catch (err) {
     if (err instanceof RmError) {
       throw new RemarkableError(err.code, 0, err.message);
     }
-    throw err;
+    if (err instanceof RemarkableError) throw err;
+    console.warn(
+      "render_page: render failed",
+      err instanceof Error ? `${err.name}: ${err.message}` : "unknown",
+    );
+    throw new RemarkableError("unavailable", 0, "render failed");
   }
 }
