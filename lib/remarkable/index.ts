@@ -135,10 +135,6 @@ async function storageGet(
   url: string,
   extraHeaders: Record<string, string> = {},
 ): Promise<Response> {
-  if (!url.startsWith(`${STORAGE_ORIGIN}/`)) {
-    throw new RemarkableError("unavailable");
-  }
-
   const get = (userToken: string) =>
     send(url, {
       method: "GET",
@@ -599,7 +595,7 @@ export function pageIdsFromContent(
   return files
     .filter((file) => file.id.endsWith(".rm"))
     .map((file) => ({ id: file.id.slice(0, -3), pdfPage: null as number | null }))
-    .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
 }
 
 async function pdfPageText(
@@ -702,15 +698,14 @@ export async function readDocument(
     null;
   try {
     if (fileType === "pdf") {
-      const pdfFile = files.find((file) => file.id.endsWith(".pdf"));
-      if (pdfFile) {
-        try {
-          const { getDocumentProxy } = await import("unpdf");
-          pdf = await getDocumentProxy(await getFile(pdfFile));
-        } catch (err) {
-          if (err instanceof RemarkableError) throw err;
-          throw new RemarkableError("unavailable");
-        }
+      // inferFileType says pdf only when a .pdf file exists
+      const pdfFile = files.find((file) => file.id.endsWith(".pdf"))!;
+      try {
+        const { getDocumentProxy } = await import("unpdf");
+        pdf = await getDocumentProxy(await getFile(pdfFile));
+      } catch (err) {
+        if (err instanceof RemarkableError) throw err;
+        throw new RemarkableError("unavailable");
       }
     }
 
