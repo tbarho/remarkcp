@@ -186,6 +186,9 @@ describe("read_document OCR fallback", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const doc = await readDocument(DOC);
     expect(doc.pages.map((p) => p.text)).toEqual(["", "x"]);
+    vi.mocked(transcribePage).mockRejectedValue("boom");
+    await readDocument(DOC);
+    expect(warn).toHaveBeenCalledWith("pdf_ocr failed", "unknown");
     expect(doc.message).toBe("some pages could not be OCRed");
     expect(await rows()).toEqual([]);
     expect(warn).toHaveBeenCalledWith("pdf_ocr failed", "Error");

@@ -2,7 +2,6 @@ import { hasCredentials } from "../page-index/credentials";
 import {
   type Sql,
   type VersionRef,
-  getSql,
   hashRmBytes,
   putLayers,
   putVersion,
@@ -44,15 +43,14 @@ export async function indexPageText(
 
 // OCR text for a rendered page (PDF background plus ink). The page index is the cache:
 // a version keyed by the PNG's SHA-256 with an ocr layer. null means it could not be done
-// (no database, schema missing, model failure); the caller treats that as no text. Text
+// (schema missing, model failure); the caller treats that as no text. Text
 // that looks like a credential comes back as ''. Failing to store the text never fails
 // the read. asset is null for pages whose id may not be used as a storage key.
 export async function ocrRenderedPage(
+  sql: Sql,
   png: Uint8Array,
   asset: PageAsset | null,
 ): Promise<string | null> {
-  const sql = getSql();
-  if (!sql) return null;
   const sha256 = hashRmBytes(png);
   try {
     if (asset) {

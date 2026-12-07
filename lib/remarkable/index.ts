@@ -769,17 +769,19 @@ export async function readDocument(
         const p = pdfPageOf(n);
         return p && p >= 1 && p <= doc.numPages && !pdfByPage.get(p)?.trim() ? [{ i, n, p }] : [];
       });
-      if (empty.length > 0 && !getSql()) {
+      const sql = empty.length > 0 ? getSql() : null;
+      if (empty.length > 0 && !sql) {
         // No database: nothing to cache or store, so skip the render too.
         for (const { i } of empty) ocrByIndex.set(i, null);
-      } else if (empty.length > 0) {
+      }
+      if (sql) {
         const { ocrRenderedPage } = await import("./pdf-ocr");
         const { rasterizePdfPage } = await import("./pdf-render");
         await mapLimit(empty, OCR_CONCURRENCY, async ({ i, n, p }) => {
           try {
             const png = await composePng(parsedPages[i].strokes, await rasterizePdfPage(doc, p));
             const assetId = pdfAssetId(id, ids[n - 1]?.id, p);
-            ocrByIndex.set(i, await ocrRenderedPage(png, assetId ? { assetId, notebookId: id } : null));
+            ocrByIndex.set(i, await ocrRenderedPage(sql, png, assetId ? { assetId, notebookId: id } : null));
           } catch (err) {
             console.warn(
               "read_document: pdf page render failed",
