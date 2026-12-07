@@ -13,6 +13,8 @@ const USER_TOKEN_URL =
   "https://webapp-prod.cloud.remarkable.engineering/token/json/2/user/new";
 const ROOT_URL = "https://internal.cloud.remarkable.com/sync/v4/root";
 const FILES_URL = "https://internal.cloud.remarkable.com/sync/v3/files";
+const pdfId = "44444444-4444-4444-4444-444444444444";
+const pdfPageId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbb1";
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 function walk(dir) {
@@ -41,7 +43,15 @@ function checkChunks() {
   }
 }
 
-function mockFetch() {
+async function mockFetch() {
+  const { PDFDocument } = await import("pdf-lib");
+  const doc = await PDFDocument.create();
+  doc.addPage([400, 300]);
+  const pdfBytes = await doc.save();
+  const pdfHash = "e".repeat(64);
+  const pdfDocHash = "f".repeat(64);
+  const pdfMetaHash = "1".repeat(64);
+  const pdfContentHash = "2".repeat(64);
   const rootHash = "a".repeat(64);
   const nbHash = "b".repeat(64);
   const metaHash = "c".repeat(64);
@@ -51,8 +61,24 @@ function mockFetch() {
     if (url === USER_TOKEN_URL) return new Response("fixture-user-token");
     if (url === ROOT_URL) return new Response(JSON.stringify({ hash: rootHash }));
     if (url === `${FILES_URL}/${rootHash}`) {
-      return new Response(`3\n${nbHash}:0:${nbId}:0:1\n`);
+      return new Response(`3\n${nbHash}:0:${nbId}:0:1\n${pdfDocHash}:0:${pdfId}:0:1\n`);
     }
+    if (url === `${FILES_URL}/${pdfDocHash}`) {
+      return new Response(
+        `3\n${pdfMetaHash}:0:${pdfId}.metadata:0:1\n${pdfContentHash}:0:${pdfId}.content:0:1\n${pdfHash}:0:${pdfId}.pdf:0:${pdfBytes.length}\n`,
+      );
+    }
+    if (url === `${FILES_URL}/${pdfMetaHash}`) {
+      return new Response(
+        JSON.stringify({ visibleName: "Smoke pdf", type: "DocumentType", parent: "", lastModified: "1700000000000", deleted: false }),
+      );
+    }
+    if (url === `${FILES_URL}/${pdfContentHash}`) {
+      return new Response(
+        JSON.stringify({ fileType: "pdf", cPages: { pages: [{ id: pdfPageId, idx: { value: "aa" }, redir: { value: 0 } }] } }),
+      );
+    }
+    if (url === `${FILES_URL}/${pdfHash}`) return new Response(pdfBytes);
     if (url === `${FILES_URL}/${nbHash}`) {
       return new Response(
         `3\n${metaHash}:0:${nbId}.metadata:0:1\n${contentHash}:0:${nbId}.content:0:1\n`,
@@ -187,6 +213,19 @@ async function main() {
       throw new Error("render_page did not return a PNG");
     }
     console.log("smoke-render-page: png ok");
+    // a 4:3 PDF page renders 1600x1200, not the 900x1200 frame of a notebook
+    const pdfBody = await rpc(port, {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "render_page", arguments: { id: pdfId, page: 1 } },
+    });
+    const pdfImage = pdfBody.result?.content?.find((part) => part.type === "image");
+    const pdfPng = Buffer.from(pdfImage?.data ?? "", "base64");
+    if (!pdfPng.subarray(0, 8).equals(PNG) || pdfPng.readUInt32BE(16) !== 1600) {
+      throw new Error(`render_page pdf failed: ${JSON.stringify(pdfBody.result ?? pdfBody).slice(0, 300)}`);
+    }
+    console.log("smoke-render-page: pdf background ok");
   } catch (err) {
     process.stderr.write(logs.join(""));
     throw err;
@@ -202,5 +241,5 @@ async function main() {
   }
 }
 
-if (process.env.REMARKCP_SMOKE === "preload") mockFetch();
+if (process.env.REMARKCP_SMOKE === "preload") await mockFetch();
 else await main();

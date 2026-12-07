@@ -379,16 +379,28 @@ function penStyle(stroke: RmStroke): {
   return { color, width, opacity };
 }
 
-export function strokesToSvg(strokes: RmStroke[]): string {
+export function strokesToSvg(
+  strokes: RmStroke[],
+  // PDF pages: ink-unit size of the page and its raster, drawn under the strokes
+  page: { width: number; height: number; href?: string } = {
+    width: RM_WIDTH,
+    height: RM_HEIGHT,
+  },
+): string {
   // shortcut: ignore scene group anchors, apply if strokes look shifted off the page
   let n = 0;
   for (const stroke of strokes) n += stroke.points.length;
   if (n > MAX_RENDER_POINTS) throw new RmError("too-large");
-  const x0 = RM_WIDTH / 2;
+  const x0 = page.width / 2;
   const lines: string[] = [
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${RM_WIDTH}" height="${RM_HEIGHT}" viewBox="${-x0} 0 ${RM_WIDTH} ${RM_HEIGHT}">`,
-    `<rect x="${-x0}" y="0" width="${RM_WIDTH}" height="${RM_HEIGHT}" fill="white"/>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${page.width}" height="${page.height}" viewBox="${-x0} 0 ${page.width} ${page.height}">`,
+    `<rect x="${-x0}" y="0" width="${page.width}" height="${page.height}" fill="white"/>`,
   ];
+  if (page.href) {
+    lines.push(
+      `<image x="${-x0}" y="0" width="${page.width}" height="${page.height}" href="${page.href}"/>`,
+    );
+  }
   for (const stroke of strokes) {
     const pts = stroke.points.filter(
       (p) => Number.isFinite(p.x) && Number.isFinite(p.y),

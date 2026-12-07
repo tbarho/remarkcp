@@ -117,7 +117,7 @@ const mcp = createMcpHandler(
       "render_page",
       {
         description:
-          "Render one page as PNG. id and page (1-based) are required. Notebooks draw ink. PDF and EPUB pages show annotation strokes on white; the PDF background is not included.",
+          "Render one page as PNG. id and page (1-based) are required. Notebooks draw ink. PDF pages show the PDF page with annotation strokes on top; EPUB pages show strokes on white without the book text.",
         inputSchema: z.object({
           id: z.string().min(1).max(80),
           page: z.number().int().min(1),

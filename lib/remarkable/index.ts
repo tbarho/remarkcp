@@ -475,6 +475,9 @@ export async function checkConnection(): Promise<{
 
 const PAGE_CAP = 20;
 const MAX_BLOB = 50 * 1024 * 1024;
+// Source PDF/EPUB blobs are routinely larger than ink files. 200 MiB fits a Vercel
+// Hobby function (2 GB memory) with room for pdf.js, which holds the file plus its own copy.
+const MAX_SOURCE_BLOB = 200 * 1024 * 1024;
 
 export type ReadHighlight = {
   text: string;
@@ -500,8 +503,9 @@ export type ReadDocument = {
 };
 
 export async function getFile(file: FileEntry): Promise<Uint8Array> {
-  if (Number.isFinite(file.size) && file.size > MAX_BLOB) {
-    throw new RemarkableError("unavailable");
+  const cap = /\.(pdf|epub)$/.test(file.id) ? MAX_SOURCE_BLOB : MAX_BLOB;
+  if (Number.isFinite(file.size) && file.size > cap) {
+    throw new RemarkableError("unavailable", 0, "file too large");
   }
   const res = await storageGet(blobUrl(file.hash), { "rm-filename": file.id });
   return new Uint8Array(await res.arrayBuffer());
@@ -792,12 +796,18 @@ export async function renderPage(
   let strokes: RmStroke[] = [];
   try {
     if (rm) strokes = parseRm(await getFile(rm)).strokes;
+    // shortcut: the source PDF is downloaded on every render; cache it if renders get slow
+    const pdfFile = files.find((file) => file.id.endsWith(".pdf"));
+    const pdfPage = ids[page - 1]?.pdfPage;
+    const background =
+      fileType === "pdf" && pdfFile && pdfPage
+        ? await (await import("./pdf-render")).renderPdfBackground(await getFile(pdfFile), pdfPage)
+        : null;
     const { svgToPng } = await import("../rm/png");
     return {
-      png: await svgToPng(strokesToSvg(strokes)),
-      // shortcut: PDF/EPUB pages omit the source page image, composite it when we add a page rasterizer
+      png: await svgToPng(strokesToSvg(strokes, background ?? undefined)),
       text:
-        fileType === "pdf" || fileType === "epub"
+        fileType === "epub"
           ? `${name} page ${page}. PDF background is not included.`
           : `${name} page ${page}`,
     };

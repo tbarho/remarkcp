@@ -15,6 +15,7 @@ import {
   searchDocuments,
   type Document,
 } from "@/lib/remarkable";
+import { PDFDocument } from "pdf-lib";
 import { pngPixels } from "./png-pixels";
 import { writeLegacyRm, writeLine, writeRm } from "./rm-write";
 
@@ -930,8 +931,15 @@ describe("readDocument", () => {
     });
   });
 
-  it("rejects blobs over 50MB without downloading them", async () => {
-    const id = "88888888-8888-8888-8888-888888888888";
+  // one document with a .content and a single oversize-capable file of the given name
+  function mockBigFile(
+    id: string,
+    name: string,
+    size: number,
+    fileType: string,
+    body: () => Response,
+    pages: string[] = [],
+  ) {
     const docHash = hex(0x990);
     const bigHash = hex(0x993);
     mockFetch((url) => {
@@ -945,20 +953,55 @@ describe("readDocument", () => {
           indexLines([
             { hash: hex(0x991), id: `${id}.metadata` },
             { hash: hex(0x992), id: `${id}.content` },
-            { hash: bigHash, id: `${id}.pdf`, size: 50 * 1024 * 1024 + 1 },
+            { hash: bigHash, id: `${id}${name}`, size },
           ]),
         );
       }
       if (url === `${FILES_URL}/${hex(0x991)}`) return json(metaJson("Huge"));
       if (url === `${FILES_URL}/${hex(0x992)}`) {
-        return json(JSON.stringify({ fileType: "pdf", pageCount: 1, pages: [] }));
+        return json(JSON.stringify({ fileType, pageCount: 1, pages }));
       }
-      if (url === `${FILES_URL}/${bigHash}`) {
-        throw new Error("downloaded oversized blob");
-      }
+      if (url === `${FILES_URL}/${bigHash}`) return body();
       throw new Error(`unexpected url ${url}`);
     });
-    await expect(readDocument(id)).rejects.toMatchObject({ code: "unavailable" });
+  }
+
+  const MIB = 1024 * 1024;
+  const neverDownloaded = () => {
+    throw new Error("downloaded oversized blob");
+  };
+
+  it("rejects a source PDF over 200MB without downloading it, saying why", async () => {
+    const id = "88888888-8888-8888-8888-888888888888";
+    mockBigFile(id, ".pdf", 200 * MIB + 1, "pdf", neverDownloaded);
+    await expect(readDocument(id)).rejects.toMatchObject({
+      code: "unavailable",
+      message: "file too large",
+    });
+  });
+
+  it("opens a source PDF between 50MB and 200MB", async () => {
+    const id = "88888888-8888-8888-8888-888888888889";
+    const doc = await PDFDocument.create();
+    doc.addPage();
+    const bytes = await doc.save();
+    mockBigFile(id, ".pdf", 55_193_124, "pdf", () => new Response(Buffer.from(bytes)));
+    await expect(readDocument(id)).resolves.toMatchObject({ name: "Huge", fileType: "pdf" });
+    mockBigFile(id, ".pdf", 200 * MIB, "pdf", () => new Response(Buffer.from(bytes)));
+    await expect(readDocument(id)).resolves.toMatchObject({ name: "Huge", fileType: "pdf" });
+  });
+
+  it("keeps the 50MB cap on page files", async () => {
+    const id = "88888888-8888-8888-8888-88888888888a";
+    const pageId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    const ok = writeLegacyRm(5, [[]]);
+    mockBigFile(id, `/${pageId}.rm`, 50 * MIB, "notebook", () => new Response(Buffer.from(ok)), [pageId]);
+    await expect(renderPage(id, 1)).resolves.toBeDefined();
+    mockBigFile(id, `/${pageId}.rm`, 50 * MIB + 1, "notebook", neverDownloaded, [pageId]);
+    await expect(renderPage(id, 1)).rejects.toMatchObject({
+      code: "unavailable",
+      message: "file too large",
+    });
   });
 });
 
