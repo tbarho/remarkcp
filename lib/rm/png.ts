@@ -27,15 +27,16 @@ export async function svgToPng(svg: string): Promise<Uint8Array> {
     new Resvg(svg, { fitTo, font: { loadSystemFonts: false } });
   let resvg = open({ mode: "height", value: MAX_HEIGHT });
   const ratio = resvg.width / resvg.height;
-  // very wide canvases fit to the width cap, very narrow or flat ones to 1 px: never request < 1 px
+  // very wide canvases fit to the width cap; a fitted side under 1 px is out of range
+  const wideHeight = MAX_WIDTH / ratio;
   const fitTo =
-    ratio * MAX_HEIGHT < 1
-      ? { mode: "width" as const, value: 1 }
-      : ratio * MAX_HEIGHT <= MAX_WIDTH
-        ? undefined
-        : MAX_WIDTH / ratio < 1
-          ? { mode: "height" as const, value: 1 }
-          : { mode: "width" as const, value: MAX_WIDTH };
+    ratio * MAX_HEIGHT <= MAX_WIDTH
+      ? undefined
+      : { mode: "width" as const, value: MAX_WIDTH };
+  if (ratio * MAX_HEIGHT < 1 || (fitTo && wideHeight < 1)) {
+    resvg.free();
+    throw new Error("canvas aspect out of range");
+  }
   if (fitTo) {
     resvg.free();
     resvg = open(fitTo);

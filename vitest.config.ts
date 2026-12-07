@@ -18,6 +18,7 @@ export default defineConfig({
         "app/mcp/write-tools.ts",
         "lib/auth.ts",
         "lib/page-index/**/*.ts",
+        "lib/remarkable/index.ts",
         "lib/remarkable/pdf.ts",
         "lib/remarkable/pdf-render.ts",
         "lib/remarkable/write.ts",

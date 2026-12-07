@@ -26,11 +26,12 @@ describe("svgToPng", () => {
     expect([mid.width, mid.height]).toEqual([2400, 1200]);
   });
 
-  it("never requests less than 1 px", async () => {
+  it("rejects canvases whose fitted side would be under 1 px", async () => {
     const { svgToPng } = await import("@/lib/rm/png");
-    const tall = pngPixels(await svgToPng(svg(3, 14400)));
-    expect([tall.width, tall.height]).toEqual([1, 4800]);
-    const flat = pngPixels(await svgToPng(svg(100000, 3)));
-    expect([flat.width, flat.height]).toEqual([33333, 1]);
+    await expect(svgToPng(svg(3, 14400))).rejects.toThrow("canvas aspect out of range");
+    await expect(svgToPng(svg(100000, 3))).rejects.toThrow("canvas aspect out of range");
+    await expect(svgToPng(svg(14400, 0.0001))).rejects.toThrow("canvas aspect out of range");
+    const edge = pngPixels(await svgToPng(svg(2400, 1200)));
+    expect([edge.width, edge.height]).toEqual([2400, 1200]);
   });
 });
