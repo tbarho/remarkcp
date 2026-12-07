@@ -8,18 +8,19 @@ import { writeLegacyRm } from "./rm-write";
 
 vi.mock("@/lib/page-index/models", async (orig) => ({
   ...(await orig<typeof import("@/lib/page-index/models")>()),
-  ocrPageWithUsage: vi.fn(),
+  transcribePage: vi.fn(),
+  embedText: vi.fn(async () => null),
 }));
 vi.mock("@/lib/remarkable/pdf-render", async (orig) => {
   const actual = await orig<typeof import("@/lib/remarkable/pdf-render")>();
   return { ...actual, rasterizePdfPage: vi.fn(actual.rasterizePdfPage) };
 });
 
-const { ocrPageWithUsage } = await import("@/lib/page-index/models");
+const { transcribePage, embedText } = await import("@/lib/page-index/models");
 const { rasterizePdfPage } = await import("@/lib/remarkable/pdf-render");
 
 const DOC = "80000000-0000-0000-0000-000000000000";
-const pageId = (i: number) => `8100000${i.toString().padStart(2, "0")}-0000-0000-0000-000000000000`;
+const pageId = (i: number) => `810000${i.toString().padStart(2, "0")}-0000-0000-0000-000000000000`;
 const sql = getSql()!;
 const sha = (png: Uint8Array) => createHash("sha256").update(png).digest("hex");
 
@@ -71,15 +72,18 @@ function seed(opts: {
 const install = (cloud: ReturnType<typeof fakeCloud>) => cloud;
 
 const ocr = (text: string, usage?: { inputTokens: number; outputTokens: number }) =>
-  vi.mocked(ocrPageWithUsage).mockResolvedValue({ object: { ocr: text }, usage });
-const rows = () => sql<{ sha256: string; text: string; restricted: boolean }[]>`SELECT sha256, text, restricted FROM pdf_page_ocr`;
+  vi.mocked(transcribePage).mockResolvedValue({ object: { ocr: text }, usage });
+// One row per indexed version: the ocr layer's text ('' when restricted)
+const rows = () => sql<{ asset_id: string; sha256: string; text: string | null; restricted: boolean }[]>`
+  SELECT v.asset_id, v.sha256, l.text, v.restricted FROM page_versions v
+  LEFT JOIN page_text_layers l ON l.version_id = v.id AND l.provenance = 'ocr' ORDER BY v.asset_id`;
 
 beforeEach(async () => {
   process.env.REMARKABLE_TOKEN = "fixture-device-token";
   resetRemarkableClient();
-  vi.mocked(ocrPageWithUsage).mockReset();
+  vi.mocked(transcribePage).mockReset();
   vi.mocked(rasterizePdfPage).mockClear();
-  await sql`DELETE FROM pdf_page_ocr`;
+  await sql`TRUNCATE page_chunks, page_text_layers, page_versions, page_assets`;
 });
 
 afterEach(() => {
@@ -102,11 +106,19 @@ describe("read_document OCR fallback", () => {
       { page: 2, text: "scanned words", source: "ocr" },
     ]);
     expect(doc.message).toBeUndefined();
-    expect(ocrPageWithUsage).toHaveBeenCalledTimes(1);
-    const [png, signal] = vi.mocked(ocrPageWithUsage).mock.calls[0];
+    expect(transcribePage).toHaveBeenCalledTimes(1);
+    const [png, signal] = vi.mocked(transcribePage).mock.calls[0];
     expect(signal).toBeInstanceOf(AbortSignal);
     expect(png).toEqual((await renderPage(DOC, 2)).png);
-    expect(await rows()).toEqual([{ sha256: sha(png), text: "scanned words", restricted: false }]);
+    expect(await rows()).toEqual([
+      { asset_id: `${DOC}/${pageId(1)}`, sha256: sha(png), text: "scanned words", restricted: false },
+    ]);
+    // searchable: current version of a visible asset, with a chunk and an embedding attempt
+    expect(
+      await sql`SELECT c.text FROM page_chunks c JOIN page_assets a ON a.current_version_id = c.version_id
+        WHERE NOT a.hidden AND a.notebook_id = ${DOC}`,
+    ).toEqual([{ text: "scanned words" }]);
+    expect(embedText).toHaveBeenCalledWith("scanned words", expect.any(AbortSignal));
     expect(log).toHaveBeenCalledWith("pdf_ocr usage", 1200, 34);
   });
 
@@ -118,7 +130,7 @@ describe("read_document OCR fallback", () => {
     expect(log).toHaveBeenCalledWith("pdf_ocr usage", 0, 0);
     const again = await readDocument(DOC);
     expect(again.pages[0]).toMatchObject({ text: "cached text", source: "ocr" });
-    expect(ocrPageWithUsage).toHaveBeenCalledTimes(1);
+    expect(transcribePage).toHaveBeenCalledTimes(1);
     expect(await rows()).toHaveLength(1);
   });
 
@@ -141,10 +153,11 @@ describe("read_document OCR fallback", () => {
     expect(doc.pages[0].text).toBe("");
     expect(doc.pages[0].source).toBeUndefined();
     expect(doc.message).toBeUndefined();
-    expect(await rows()).toMatchObject([{ text: "", restricted: true }]);
+    expect(await rows()).toMatchObject([{ text: null, restricted: true }]);
+    expect(await sql`SELECT 1 FROM page_chunks`).toEqual([]);
     // cached restricted: still ''
     expect((await readDocument(DOC)).pages[0].text).toBe("");
-    expect(ocrPageWithUsage).toHaveBeenCalledTimes(1);
+    expect(transcribePage).toHaveBeenCalledTimes(1);
   });
 
   it("caches a blank page as empty without a source marker", async () => {
@@ -153,6 +166,7 @@ describe("read_document OCR fallback", () => {
     const doc = await readDocument(DOC);
     expect(doc.pages[0]).toEqual({ page: 1, text: "", highlights: [] });
     expect(await rows()).toMatchObject([{ text: "", restricted: false }]);
+    expect(await sql`SELECT 1 FROM page_chunks`).toEqual([]);
   });
 
   it("does not OCR pages with PDF text, notebooks, EPUB or pages beyond the PDF", async () => {
@@ -163,16 +177,18 @@ describe("read_document OCR fallback", () => {
     await readDocument(DOC);
     install(seed({ fileType: "notebook", redirs: [undefined], rm: { 0: stroke } }));
     await readDocument(DOC);
-    expect(ocrPageWithUsage).not.toHaveBeenCalled();
+    expect(transcribePage).not.toHaveBeenCalled();
   });
 
   it("returns '' with a message when the model fails, and caches nothing", async () => {
     install(seed({ pdf: await pdfOf(["", "x"]), redirs: [0, 1] }));
-    vi.mocked(ocrPageWithUsage).mockRejectedValue(new Error("gateway down"));
+    vi.mocked(transcribePage).mockRejectedValue(new Error("gateway down"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const doc = await readDocument(DOC);
     expect(doc.pages.map((p) => p.text)).toEqual(["", "x"]);
     expect(doc.message).toBe("some pages could not be OCRed");
     expect(await rows()).toEqual([]);
+    expect(warn).toHaveBeenCalledWith("pdf_ocr failed", "Error");
   });
 
   it("returns '' with a message when the render fails", async () => {
@@ -189,7 +205,7 @@ describe("read_document OCR fallback", () => {
         ["read_document: pdf page render failed", "unknown"],
       ]),
     );
-    expect(ocrPageWithUsage).not.toHaveBeenCalled();
+    expect(transcribePage).not.toHaveBeenCalled();
   });
 
   it("skips OCR without a database", async () => {
@@ -200,23 +216,86 @@ describe("read_document OCR fallback", () => {
       const doc = await readDocument(DOC);
       expect(doc.pages[0].text).toBe("");
       expect(doc.message).toBe("some pages could not be OCRed");
-      expect(ocrPageWithUsage).not.toHaveBeenCalled();
+      expect(transcribePage).not.toHaveBeenCalled();
+      expect(rasterizePdfPage).not.toHaveBeenCalled();
     } finally {
       process.env.DATABASE_URL = url;
     }
   });
 
-  it("degrades when the cache table is missing", async () => {
-    await sql`ALTER TABLE pdf_page_ocr RENAME TO pdf_page_ocr_off`;
+  it("degrades and logs the error name when the page index tables are missing", async () => {
+    await sql`ALTER TABLE page_versions RENAME TO page_versions_off`;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     try {
       install(seed({ pdf: await pdfOf([""]), redirs: [0] }));
       ocr("text");
       const doc = await readDocument(DOC);
       expect(doc.pages[0].text).toBe("");
       expect(doc.message).toBe("some pages could not be OCRed");
+      expect(warn).toHaveBeenCalledWith("pdf_ocr failed", "PostgresError");
     } finally {
-      await sql`ALTER TABLE pdf_page_ocr_off RENAME TO pdf_page_ocr`;
+      await sql`ALTER TABLE page_versions_off RENAME TO page_versions`;
     }
+  });
+
+  it("still returns the text when writing it to the index fails, logging only the error name", async () => {
+    install(seed({ pdf: await pdfOf(["", ""]), redirs: [0, 1], rm: { 1: stroke } }));
+    ocr("scan");
+    vi.mocked(embedText).mockRejectedValueOnce(new Error("embed down")).mockRejectedValueOnce("boom");
+    const err = vi.spyOn(console, "error").mockImplementation(() => {});
+    const doc = await readDocument(DOC);
+    expect(doc.pages.map((p) => p.text)).toEqual(["scan", "scan"]);
+    expect(doc.message).toBeUndefined();
+    expect(err.mock.calls.map((c) => c[1]).sort()).toEqual(["Error", "unknown"]);
+    expect(err.mock.calls.every((c) => c[0] === "pdf_ocr index failed" && c.length === 2)).toBe(true);
+    expect(await rows()).toEqual([]);
+  });
+
+  it("re-OCRs a page when its ink changes and keeps both versions", async () => {
+    install(seed({ pdf: await pdfOf([""]), redirs: [0] }));
+    ocr("one");
+    await readDocument(DOC);
+    install(seed({ pdf: await pdfOf([""]), redirs: [0], rm: { 0: stroke } }));
+    ocr("two");
+    expect((await readDocument(DOC)).pages[0].text).toBe("two");
+    expect(transcribePage).toHaveBeenCalledTimes(2);
+    expect((await rows()).map((r) => r.text).sort()).toEqual(["one", "two"]);
+  });
+
+  it("OCRs without storing when the page id is not a UUID", async () => {
+    const files = {
+      [`${DOC}.content`]: JSON.stringify({ fileType: "pdf", cPages: { pages: [{ id: "../x", idx: { value: "a" }, redir: { value: 0 } }] } }),
+      [`${DOC}.pdf`]: await pdfOf([""]),
+    };
+    install(fakeCloud([{ id: DOC, meta: { visibleName: "J", type: "DocumentType", parent: "" }, files }]));
+    ocr("scan");
+    expect((await readDocument(DOC)).pages[0].text).toBe("scan");
+    await readDocument(DOC);
+    expect(transcribePage).toHaveBeenCalledTimes(2);
+    expect(await rows()).toEqual([]);
+  });
+
+  it("reads a PDF never opened on the device (no page ids) by PDF page number", async () => {
+    const files = {
+      [`${DOC}.content`]: JSON.stringify({ fileType: "pdf", pageCount: 2 }),
+      [`${DOC}.pdf`]: await pdfOf(["typed", ""]),
+    };
+    install(fakeCloud([{ id: DOC, meta: { visibleName: "J", type: "DocumentType", parent: "" }, files }]));
+    ocr("scan");
+    const doc = await readDocument(DOC);
+    expect(doc.pages.map(({ page, text, source }) => ({ page, text, source }))).toEqual([
+      { page: 1, text: "typed", source: undefined },
+      { page: 2, text: "scan", source: "ocr" },
+    ]);
+    expect((await rows()).map((r) => r.asset_id)).toEqual([`${DOC}/pdf-2`]);
+  });
+
+  it("ignores a negative redir", async () => {
+    install(seed({ pdf: await pdfOf([""]), redirs: [-2] }));
+    const doc = await readDocument(DOC);
+    expect(doc.pages[0].text).toBe("");
+    expect(doc.message).toBeUndefined();
+    expect(rasterizePdfPage).not.toHaveBeenCalled();
   });
 
   it("OCRs at most 20 pages and downloads the source PDF once", async () => {
@@ -230,7 +309,7 @@ describe("read_document OCR fallback", () => {
     expect(doc.pages).toHaveLength(20);
     expect(doc.truncated).toBe(true);
     expect(doc.nextPage).toBe(21);
-    expect(ocrPageWithUsage).toHaveBeenCalledTimes(20);
+    expect(transcribePage).toHaveBeenCalledTimes(20);
     expect(await rows()).toHaveLength(20);
     expect(rasterizePdfPage).toHaveBeenCalledTimes(20);
     const pdfFetches = cloud.requests.filter((r) => r.headers.get("rm-filename") === `${DOC}.pdf`);

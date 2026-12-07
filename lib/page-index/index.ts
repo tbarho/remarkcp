@@ -10,6 +10,8 @@ export type VersionState = {
   restricted: boolean;
   unsupported: boolean;
   hasOcr: boolean;
+  // any text layer (native or ocr)
+  hasText: boolean;
 };
 
 // Model rejections of one version before it is marked unsupported.
@@ -94,13 +96,15 @@ export async function loadVersions(sql: Sql): Promise<Map<string, VersionState>>
       restricted: boolean;
       unsupported: boolean;
       has_ocr: boolean;
+      has_text: boolean;
     }[]
   >`
     SELECT v.id, v.asset_id, v.sha256, v.entry_hash, v.restricted, v.unsupported,
       EXISTS (
         SELECT 1 FROM page_text_layers l
         WHERE l.version_id = v.id AND l.provenance = 'ocr'
-      ) AS has_ocr
+      ) AS has_ocr,
+      EXISTS (SELECT 1 FROM page_text_layers l WHERE l.version_id = v.id) AS has_text
     FROM page_versions v
   `;
   const map = new Map<string, VersionState>();
@@ -110,6 +114,7 @@ export async function loadVersions(sql: Sql): Promise<Map<string, VersionState>>
       restricted: row.restricted,
       unsupported: row.unsupported,
       hasOcr: row.has_ocr,
+      hasText: row.has_text,
     };
     map.set(`${row.asset_id}:${row.sha256}`, state);
     if (row.entry_hash) map.set(`${row.asset_id}:${row.entry_hash}`, state);

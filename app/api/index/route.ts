@@ -22,18 +22,24 @@ import {
   unembeddedChunks,
 } from "@/lib/page-index";
 import { embedText, modelRejected, ocrPage } from "@/lib/page-index/models";
+import { type TextLayer } from "@/lib/page-index/prepare";
 import { preparePage, withOcr } from "@/lib/page-index/prepare";
 import {
   type Document,
   type FileEntry,
+  composePng,
   findRmFile,
   getFile,
   isTrashed,
   listLibrary,
   mapLimit,
   pageIdsFromContent,
+  pdfAssetId,
+  pdfPageText,
 } from "@/lib/remarkable";
-import { RmError } from "@/lib/rm";
+import { indexPageText, transcribe } from "@/lib/remarkable/pdf-ocr";
+import { rasterizePdfPage } from "@/lib/remarkable/pdf-render";
+import { RmError, parseRm } from "@/lib/rm";
 
 export const maxDuration = 300;
 
@@ -51,6 +57,11 @@ const BLOB_RETRY_LIMIT = 20;
 const BACKFILL_MS = 20_000;
 const BACKFILL_LIMIT = 50;
 const CONTENT_CONCURRENCY = 8;
+const PDF_DOWNLOAD_TIMEOUT_MS = 60_000;
+// Same cap as getFile for source PDFs.
+const MAX_PDF_BYTES = 200 * 1024 * 1024;
+// Bounds the page list of a PDF whose .content has pageCount but no page ids.
+const MAX_PDF_PAGES = 5000;
 // Same cap as getFile; larger pages are marked unsupported without a download.
 const MAX_RM_BYTES = 50 * 1024 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -68,6 +79,19 @@ type Stats = {
 };
 
 type Outcome = "processed" | "skipped" | "restricted" | "unsupported";
+
+const outcomeOf = (known: VersionState): Outcome =>
+  known.restricted ? "restricted" : known.unsupported ? "unsupported" : "skipped";
+
+type PdfPage = {
+  assetId: string;
+  p: number;
+  rm: FileEntry | undefined;
+  // Names the inputs (PDF blob, page, .rm blob); stored as entry_hash so an unchanged
+  // page is skipped without a download or render.
+  key: string;
+};
+type PdfProxy = Awaited<ReturnType<typeof import("unpdf")["getDocumentProxy"]>>;
 
 export async function POST(request: Request): Promise<Response> {
   const denied = authorize(request);
@@ -160,7 +184,9 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
     (doc) => doc.fileType === "notebook" && !isTrashed(doc, byId),
   );
   const versions = await loadVersions(sql);
-  const contents = await mapLimit(notebooks, CONTENT_CONCURRENCY, readContent);
+  // Notebooks first, then PDFs; EPUBs have no page text to index.
+  const pdfs = library.documents.filter((doc) => doc.fileType === "pdf" && !isTrashed(doc, byId));
+  const contents = await mapLimit([...notebooks, ...pdfs], CONTENT_CONCURRENCY, readContent);
 
   let clean = library.complete;
   let attempts = 0;
@@ -190,7 +216,7 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
       // Known versions cost no download, so they never count against the deadline.
       const known = versions.get(`${assetId}:${rmFile.hash}`);
       if (known && (known.restricted || known.unsupported || known.hasOcr)) {
-        stats[known.restricted ? "restricted" : known.unsupported ? "unsupported" : "skipped"]++;
+        stats[outcomeOf(known)]++;
         seen.push(assetId);
         current.push([assetId, known.id]);
         continue;
@@ -211,8 +237,115 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
     }
   }
 
+  for (let j = 0; j < pdfs.length; j++) {
+    const doc = pdfs[j];
+    const content = contents[notebooks.length + j];
+    if (!content) {
+      clean = false;
+      continue;
+    }
+    const pdfFile = doc.files.find((file) => file.id.endsWith(".pdf"))!;
+    const pages = pdfPages(doc, content, pdfFile);
+    // A failed source download or render must not hide the document's pages.
+    seen.push(...pages.map((page) => page.assetId));
+    if (pdfFile.size > MAX_PDF_BYTES) {
+      console.warn(JSON.stringify({ event: "index_pdf_skipped", reason: "oversize", docId: doc.id, size: pdfFile.size }));
+      continue;
+    }
+    let opened: Promise<PdfProxy> | undefined;
+    const open = () => (opened ??= openPdf(pdfFile));
+    try {
+      for (const page of pages) {
+        const known = versions.get(`${page.assetId}:${page.key}`);
+        if (known && (known.restricted || known.unsupported || known.hasText)) {
+          stats[outcomeOf(known)]++;
+          current.push([page.assetId, known.id]);
+          continue;
+        }
+        if (Date.now() >= deadline || attempts >= limit) {
+          stats.documentsRemaining = notebooks.length + pdfs.length - (notebooks.length + j);
+          return finish(false);
+        }
+        attempts++;
+        try {
+          stats[await indexPdfPage(sql, versions, open, doc.id, page, deadline)]++;
+        } catch {
+          stats.failed++;
+          clean = false;
+        }
+      }
+    } finally {
+      await opened?.then((pdf) => pdf.loadingTask.destroy(), () => {});
+    }
+  }
+
   stats.done = true;
   return finish(clean);
+}
+
+// Image-and-ink pages of a PDF: the cPages ids that map to a PDF page, or every PDF page
+// when the document was never opened on the device (no ids).
+function pdfPages(doc: Document, content: Record<string, unknown>, pdfFile: FileEntry): PdfPage[] {
+  const ids = pageIdsFromContent(content, doc.files);
+  const count = typeof content.pageCount === "number" ? content.pageCount : 0;
+  const refs = ids.length
+    ? ids.map(({ id, pdfPage }) => ({ pageId: id as string | undefined, p: pdfPage }))
+    : Array.from({ length: Math.min(count, MAX_PDF_PAGES) }, (_, i) => ({ pageId: undefined, p: i + 1 }));
+  return refs.flatMap(({ pageId, p }) => {
+    const assetId = p ? pdfAssetId(doc.id, pageId, p) : null;
+    if (!p || !assetId) return [];
+    const rm = pageId ? findRmFile(doc.files, pageId) : undefined;
+    return [{ assetId, p, rm, key: `pdf:${pdfFile.hash}:${p}:${rm?.hash ?? ""}` }];
+  });
+}
+
+async function openPdf(file: FileEntry): Promise<PdfProxy> {
+  const { getDocumentProxy } = await import("unpdf");
+  return getDocumentProxy(await withTimeout(getFile(file), PDF_DOWNLOAD_TIMEOUT_MS, "download"));
+}
+
+// One PDF page: the render (PDF background plus ink, the PNG read_document OCRs) is the
+// version, keyed by its SHA-256. Pages with a PDF text layer store it as native text
+// without a model call; image-only pages are OCRed.
+async function indexPdfPage(
+  sql: Sql,
+  versions: Map<string, VersionState>,
+  open: () => Promise<PdfProxy>,
+  notebookId: string,
+  { assetId, p, rm, key }: PdfPage,
+  deadline: number,
+): Promise<Outcome> {
+  let strokes;
+  try {
+    strokes = rm ? parseRm(await download(rm)).strokes : [];
+  } catch (err) {
+    if (!(err instanceof RmError)) throw err;
+    await failVersion(sql, { assetId, notebookId, sha256: key, entryHash: key }, true);
+    return "unsupported";
+  }
+  const pdf = await open();
+  if (p > pdf.numPages) return "skipped";
+  const png = await composePng(strokes, await rasterizePdfPage(pdf, p));
+  const ref: VersionRef = { assetId, notebookId, sha256: hashRmBytes(png), entryHash: key };
+  const known = versions.get(`${assetId}:${ref.sha256}`);
+  if (known && (known.restricted || known.unsupported || known.hasText)) {
+    await putVersion(sql, ref, null);
+    return outcomeOf(known);
+  }
+
+  const hardLimit = deadline + DEADLINE_MARGIN_MS - HARD_MARGIN_MS;
+  const native = await pdfPageText(pdf, p);
+  let layer: TextLayer = { provenance: "native", text: native };
+  if (!native.trim()) {
+    try {
+      layer = { provenance: "ocr", text: await transcribe(png, timeout(hardLimit, MODEL_TIMEOUT_MS)) };
+    } catch (err) {
+      if (modelRejected(err) && (await failVersion(sql, ref, false))) return "unsupported";
+      throw err;
+    }
+  }
+  const stored = await indexPageText(sql, ref, png, layer, timeout(hardLimit, EMBED_TIMEOUT_MS));
+  return stored ? "processed" : "restricted";
 }
 
 // Retries chunks whose embedding failed in an earlier pass, in its own time budget.

@@ -73,16 +73,6 @@ UPDATE page_assets a SET current_version_id = (
   SELECT v.id FROM page_versions v WHERE v.asset_id = a.id ORDER BY v.created_at DESC, v.id LIMIT 1
 ) WHERE current_version_id IS NULL;
 
--- OCR cache for image-only PDF pages read through read_document, keyed by the SHA-256 of
--- the rendered PNG (PDF background plus ink). Independent of the page index tables.
--- restricted: the text tripped the credential screen; stored with text ''.
-CREATE TABLE IF NOT EXISTS pdf_page_ocr (
-  sha256 TEXT PRIMARY KEY,
-  text TEXT NOT NULL,
-  restricted BOOLEAN NOT NULL DEFAULT false,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
 -- One /api/index pass at a time. A lease row instead of an advisory lock: works
 -- through a transaction pooler and expires on its own if the function is killed.
 CREATE TABLE IF NOT EXISTS index_lease (
