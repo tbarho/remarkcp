@@ -1,7 +1,5 @@
 import { RemarkableError } from "./index";
 
-const RM_WIDTH = 1404;
-const RM_HEIGHT = 1872;
 const RENDER_HEIGHT = 1200;
 const MAX_RENDER_WIDTH = 2400;
 
@@ -13,15 +11,12 @@ export type PdfBackground = {
   height: number;
 };
 
-// Assumption: the tablet scales a PDF page uniformly so it covers the 1404x1872
-// frame (x centred on 0, y from the top). A 3:4 page fills the frame; a wider page is
-// fitted to the height so its ink reaches beyond -702..702; a taller page is fitted to
-// the width so its ink runs below 1872.
-// shortcut: customZoom*, zoomMode and orientation in .content are ignored, so pages the
-// user zoomed or rotated on the tablet may be offset.
+// Measured on device PDFs: the PDF page spans pt * 226/72 ink units in both directions
+// (226 DPI screen, 72 pt per inch, the scale rmc uses), x centred on 0, y from 0 at the top.
+// shortcut: customZoom*, zoomMode and orientation in .content are ignored; only portrait
+// pages were verified on device.
 export function inkPageSize(pdfWidth: number, pdfHeight: number): { width: number; height: number } {
-  const scale = Math.max(RM_WIDTH / pdfWidth, RM_HEIGHT / pdfHeight);
-  return { width: pdfWidth * scale, height: pdfHeight * scale };
+  return { width: (pdfWidth * 226) / 72, height: (pdfHeight * 226) / 72 };
 }
 
 // Returns null when the PDF has no such page (an inserted blank page).

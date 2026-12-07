@@ -64,21 +64,18 @@ function seedDoc(opts: {
 }
 
 describe("inkPageSize", () => {
-  it("fills the frame for 3:4, fits height when wider, width when taller", () => {
-    expect(inkPageSize(300, 400)).toEqual({ width: 1404, height: 1872 });
-    const wide = inkPageSize(400, 300);
-    expect(wide.height).toBeCloseTo(1872);
-    expect(wide.width).toBeCloseTo(2496);
-    const tall = inkPageSize(300, 600);
-    expect(tall.width).toBeCloseTo(1404);
-    expect(tall.height).toBeCloseTo(2808);
+  it("scales points by 226/72 in both directions", () => {
+    expect(inkPageSize(72, 144)).toEqual({ width: 226, height: 452 });
+    const a = inkPageSize(1053.12, 1404);
+    expect(a.width).toBeCloseTo(3305.63, 2);
+    expect(a.height).toBeCloseTo(4407, 2);
   });
 });
 
 describe("renderPdfBackground", () => {
   it("rasterizes a page to a PNG data URI with the ink-space page size", async () => {
     const bg = await renderPdfBackground(await pdfWithBox(300, 400, [30, 300, 60, 80]), 1);
-    expect(bg).toMatchObject({ width: 1404, height: 1872 });
+    expect(bg).toMatchObject({ width: (300 * 226) / 72, height: (400 * 226) / 72 });
     expect(bg?.href.startsWith("data:image/png;base64,")).toBe(true);
   });
 
@@ -101,13 +98,14 @@ describe("renderPdfBackground", () => {
 });
 
 describe("renderPage on PDF documents", () => {
-  it("draws a 3:4 page under the ink", async () => {
+  it("draws a 3:4 page under the ink at the 226/72 scale", async () => {
     // box: 20..100pt from the top-left of a 300x400 page => 60..300 px at 3 px/pt
     const pdf = await pdfWithBox(300, 400, [30, 300, 60, 80]);
+    // pt (200, 300) from the top-left => ink x 200*226/72 - 470.83 = 156.94, y 941.67; device x = ink + 702
     seedDoc({
       pdf,
       pages: [{ id: P1, redir: 0 }],
-      rm: { [P1]: stroke(2, [1000, 1500], [1200, 1700]) },
+      rm: { [P1]: stroke(2, [838.94, 941.67], [878.94, 941.67]) },
     });
     const { png, text } = await renderPage(DOC, 1);
     expect(text).toBe("Journal page 1");
@@ -116,21 +114,28 @@ describe("renderPage on PDF documents", () => {
     // PDF box: x 90..270, y 60..300 (all dark)
     expect(img.dark(100, 70, 260, 290)).toBe(160 * 220);
     expect(img.dark(280, 0, 900, 600)).toBe(0);
-    // ink diagonal at about (641..769, 961..1089)
-    expect(img.dark(630, 950, 780, 1100)).toBeGreaterThan(50);
-    expect(img.dark(0, 600, 600, 1200)).toBe(0);
+    // ink lands at px (600, 900)
+    expect(img.dark(570, 885, 630, 915)).toBeGreaterThan(30);
+    expect(img.dark(0, 600, 540, 1200)).toBe(0);
+    expect(img.dark(660, 600, 900, 1200)).toBe(0);
   }, 20000);
 
-  it("keeps ink that lies left of the 1404 frame on a wide page", async () => {
-    // 400x300 page => 2496x1872 ink units, 1600x1200 px; box at pdf y 220..280 => px y 80..320
+  it("draws a 4:3 page under the ink at the 226/72 scale", async () => {
+    // 400x300 page => 1600x1200 px at 4 px/pt; box at pdf y 220..280 => px y 80..320
     const pdf = await pdfWithBox(400, 300, [20, 220, 40, 60]);
-    // device x -398..-298 is ink x -1100..-1000 (left of -702), px x about 95..159
-    seedDoc({ pdf, pages: [{ id: P1, redir: 0 }], rm: { [P1]: stroke(2, [-398, 1500], [-298, 1600]) } });
+    // pt (320, 150) from the top-left => ink x 320*226/72 - 627.78 = 376.67, y 470.83
+    seedDoc({
+      pdf,
+      pages: [{ id: P1, redir: 0 }],
+      rm: { [P1]: stroke(2, [1058.67, 470.83], [1098.67, 470.83]) },
+    });
     const img = pngPixels((await renderPage(DOC, 1)).png);
     expect([img.width, img.height]).toEqual([1600, 1200]);
     expect(img.dark(85, 90, 235, 310)).toBe(150 * 220);
-    expect(img.dark(85, 950, 175, 1040)).toBeGreaterThan(30);
-    expect(img.dark(300, 0, 1600, 1200)).toBe(0);
+    // ink lands at px (1280, 600)
+    expect(img.dark(1230, 580, 1330, 620)).toBeGreaterThan(30);
+    expect(img.dark(300, 0, 1200, 1200)).toBe(0);
+    expect(img.dark(1340, 0, 1600, 1200)).toBe(0);
   }, 20000);
 
   it("composites ink on top of the PDF", async () => {
@@ -138,8 +143,8 @@ describe("renderPage on PDF documents", () => {
     seedDoc({ pdf, pages: [{ id: P1, redir: 0 }] });
     const before = pngPixels((await renderPage(DOC, 1)).png).dark(90, 60, 270, 300);
     resetRemarkableClient();
-    // an eraser (white) stroke across the box, device (140..260, 120..120) => px y about 77
-    seedDoc({ pdf, pages: [{ id: P1, redir: 0 }], rm: { [P1]: stroke(6, [160, 150], [250, 150]) } });
+    // an eraser (white) stroke across the box, device (400..500, 188) => px (about 150..250, 180)
+    seedDoc({ pdf, pages: [{ id: P1, redir: 0 }], rm: { [P1]: stroke(6, [400, 188], [500, 188]) } });
     const after = pngPixels((await renderPage(DOC, 1)).png).dark(90, 60, 270, 300);
     expect(before).toBe(180 * 240);
     expect(after).toBeLessThan(before);
