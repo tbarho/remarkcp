@@ -23,6 +23,7 @@ const ID = "11111111-1111-1111-1111-111111111111";
 beforeEach(() => {
   process.env.REMARKABLE_TOKEN = "fixture-device-token";
   resetRemarkableClient();
+  items.fail = false;
 });
 
 afterEach(() => {
@@ -51,5 +52,4 @@ it("fails as unavailable when a PDF page's text cannot be read", async () => {
   items.fail = true;
   seed();
   await expect(readDocument(ID)).rejects.toMatchObject({ code: "unavailable", message: "unavailable" });
-  items.fail = false;
 });

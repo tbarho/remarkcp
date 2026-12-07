@@ -131,10 +131,12 @@ async function requestUserToken(): Promise<string> {
   return token;
 }
 
+// takes a blob hash (null = root), never a URL, so the user token only goes to the storage host
 async function storageGet(
-  url: string,
+  hash: string | null,
   extraHeaders: Record<string, string> = {},
 ): Promise<Response> {
+  const url = hash === null ? ROOT_URL : blobUrl(hash);
   const get = (userToken: string) =>
     send(url, {
       method: "GET",
@@ -173,7 +175,7 @@ export async function listDocumentFiles(
   hash: string,
   id: string,
 ): Promise<FileEntry[]> {
-  const res = await storageGet(blobUrl(hash), {
+  const res = await storageGet(hash, {
     "rm-filename": `${id}.docSchema`,
   });
   return parseIndex(await res.text());
@@ -198,7 +200,7 @@ export async function mapLimit<T, R>(
 }
 
 async function loadRootIndex(): Promise<FileEntry[]> {
-  const rootRes = await storageGet(ROOT_URL);
+  const rootRes = await storageGet(null);
   let root: { hash?: string };
   try {
     root = JSON.parse(await rootRes.text()) as { hash?: string };
@@ -206,7 +208,7 @@ async function loadRootIndex(): Promise<FileEntry[]> {
     throw new RemarkableError("unavailable");
   }
   if (!root.hash) throw new RemarkableError("unavailable");
-  const indexRes = await storageGet(blobUrl(root.hash), {
+  const indexRes = await storageGet(root.hash, {
     "rm-filename": "root.docSchema",
   });
   return parseIndex(await indexRes.text());
@@ -244,7 +246,7 @@ async function loadDocument(
 ): Promise<Document | "deleted" | null> {
   let files: FileEntry[];
   try {
-    const res = await storageGet(blobUrl(entry.hash), {
+    const res = await storageGet(entry.hash, {
       "rm-filename": `${entry.id}.docSchema`,
     });
     try {
@@ -261,7 +263,7 @@ async function loadDocument(
 
   let metadata: Record<string, unknown>;
   try {
-    const metaRes = await storageGet(blobUrl(metaEntry.hash), {
+    const metaRes = await storageGet(metaEntry.hash, {
       "rm-filename": metaEntry.id,
     });
     try {
@@ -503,7 +505,7 @@ export async function getFile(file: FileEntry): Promise<Uint8Array> {
   if (Number.isFinite(file.size) && file.size > cap) {
     throw new RemarkableError("unavailable", 0, "file too large");
   }
-  const res = await storageGet(blobUrl(file.hash), { "rm-filename": file.id });
+  const res = await storageGet(file.hash, { "rm-filename": file.id });
   return new Uint8Array(await res.arrayBuffer());
 }
 
@@ -792,10 +794,11 @@ export async function renderPage(
   try {
     if (rm) strokes = parseRm(await getFile(rm)).strokes;
     // shortcut: the source PDF is downloaded on every render; cache it if renders get slow
-    const pdfFile = files.find((file) => file.id.endsWith(".pdf"));
+    // inferFileType says pdf only when a .pdf file exists
+    const pdfFile = files.find((file) => file.id.endsWith(".pdf"))!;
     const pdfPage = ids[page - 1]?.pdfPage;
     const background =
-      fileType === "pdf" && pdfFile && pdfPage
+      fileType === "pdf" && pdfPage
         ? await (await import("./pdf-render")).renderPdfBackground(await getFile(pdfFile), pdfPage)
         : null;
     const { svgToPng } = await import("../rm/png");
