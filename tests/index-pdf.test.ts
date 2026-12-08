@@ -30,7 +30,7 @@ vi.mock("@/lib/remarkable/pdf-render", async () => {
 });
 
 // Records the pdf.js pages and loading tasks the route touches, with unchanged behaviour.
-const pdfjs = vi.hoisted(() => ({ cleaned: [] as number[], destroyed: 0, onGetPage: null as null | ((n: number) => void) }));
+const pdfjs = vi.hoisted(() => ({ cleaned: [] as number[], destroyed: 0, onGetPage: null as null | ((n: number) => void), nul: false }));
 vi.mock("unpdf", async () => {
   const actual = await vi.importActual<typeof import("unpdf")>("unpdf");
   return {
@@ -44,6 +44,14 @@ vi.mock("unpdf", async () => {
         const page = await getPage(n);
         if (!seen.has(page)) {
           seen.add(page);
+          if (pdfjs.nul) {
+            const getTextContent = page.getTextContent.bind(page);
+            page.getTextContent = async (...a: Parameters<typeof getTextContent>) => {
+              const content = await getTextContent(...a);
+              for (const item of content.items) if ("str" in item) item.str = `${item.str}\0`;
+              return content;
+            };
+          }
           const cleanup = page.cleanup.bind(page);
           page.cleanup = (...a: Parameters<typeof cleanup>) => {
             pdfjs.cleaned.push(n);
@@ -659,6 +667,31 @@ describe.skipIf(!hasDatabase)("POST /api/index over PDF documents", () => {
     expect(await sql`SELECT * FROM page_versions`).toEqual([]);
     expect(failedLogs().map((l) => l.reason)).toEqual(Array(4).fill("storage"));
     expect(await pass()).toMatchObject({ processed: 1, failed: 0 });
+  });
+
+  it("strips NUL from PDF text, which Postgres rejects", async () => {
+    fakeCloud([pdfSeed({ id: TEXT, pdf: await pdfOf(["typed words"]), redirs: [0] })]);
+    pdfjs.nul = true;
+    try {
+      expect(await pass()).toMatchObject({ processed: 1, failed: 0 });
+    } finally {
+      pdfjs.nul = false;
+    }
+    expect(await sql`SELECT text FROM page_text_layers`).toEqual([{ text: "typed words" }]);
+  });
+
+  it("counts a Postgres data error (SQLSTATE 22xxx) instead of treating it as storage", async () => {
+    fakeCloud([pdfSeed({ id: TEXT, pdf: await pdfOf(["typed words"]), redirs: [0] })]);
+    await sql`CREATE FUNCTION bad_data() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'bad data' USING ERRCODE = '22021'; END $$`;
+    await sql`CREATE TRIGGER bad_data BEFORE INSERT ON page_text_layers FOR EACH ROW EXECUTE FUNCTION bad_data()`;
+    try {
+      for (let i = 0; i < 3; i++) expect(await pass()).toMatchObject({ failed: 1, processed: 0 });
+    } finally {
+      await sql`DROP TRIGGER bad_data ON page_text_layers`;
+      await sql`DROP FUNCTION bad_data()`;
+    }
+    expect(failedLogs().map((l) => l.reason)).toEqual(Array(3).fill("error"));
+    expect(await sql`SELECT failures, unsupported FROM page_versions`).toEqual([{ failures: 3, unsupported: true }]);
   });
 
   it("stops a PDF that cannot be opened after one log line, without counting its pages or using up the limit", async () => {

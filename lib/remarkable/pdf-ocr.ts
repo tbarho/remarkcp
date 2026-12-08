@@ -19,7 +19,7 @@ export type PageAsset = { assetId: string; notebookId: string };
 export async function transcribe(png: Uint8Array, signal: AbortSignal): Promise<string> {
   const { object, usage } = await transcribePage(png, signal);
   console.log("pdf_ocr usage", usage?.inputTokens ?? 0, usage?.outputTokens ?? 0);
-  return object.ocr.trim();
+  return object.ocr.replace(/\u0000/g, "").trim();
 }
 
 // Writes one text layer of a rendered page into the page index (version, layer, chunk,

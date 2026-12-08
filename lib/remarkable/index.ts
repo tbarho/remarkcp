@@ -628,6 +628,7 @@ export async function pdfPageText(
       return row.hasEOL ? `${row.str}\n` : row.str;
     })
     .join("")
+    .replace(/\u0000/g, "") // Postgres text cannot hold NUL
     .trimEnd();
 }
 

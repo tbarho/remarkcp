@@ -191,6 +191,9 @@ async function guard<T>(reason: "storage" | "render", step: Promise<T>): Promise
   try {
     return await step;
   } catch (err) {
+    // A Postgres data error (SQLSTATE 22xxx) comes from the page's own content: keep it counted.
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string" && code.startsWith("22")) throw err;
     throw new PageFailure(reason, err);
   }
 }
