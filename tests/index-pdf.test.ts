@@ -30,7 +30,7 @@ vi.mock("@/lib/remarkable/pdf-render", async () => {
 });
 
 // Records the pdf.js pages and loading tasks the route touches, with unchanged behaviour.
-const pdfjs = vi.hoisted(() => ({ cleaned: [] as number[], destroyed: 0 }));
+const pdfjs = vi.hoisted(() => ({ cleaned: [] as number[], destroyed: 0, onGetPage: null as null | ((n: number) => void) }));
 vi.mock("unpdf", async () => {
   const actual = await vi.importActual<typeof import("unpdf")>("unpdf");
   return {
@@ -40,6 +40,7 @@ vi.mock("unpdf", async () => {
       const getPage = doc.getPage.bind(doc);
       const seen = new WeakSet<object>();
       doc.getPage = async (n: number) => {
+        pdfjs.onGetPage?.(n);
         const page = await getPage(n);
         if (!seen.has(page)) {
           seen.add(page);
@@ -63,6 +64,7 @@ vi.mock("unpdf", async () => {
 
 const { POST } = await import("@/app/api/index/route");
 const { listLibrary, readDocument, resetRemarkableClient, renderPage } = await import("@/lib/remarkable");
+const { getDocumentProxy } = await import("unpdf");
 const { rasterizePdfPage } = await import("@/lib/remarkable/pdf-render");
 const { transcribePage, embedText } = await import("@/lib/page-index/models");
 const { searchPages } = await import("@/lib/page-index/search");
@@ -163,6 +165,7 @@ describe.skipIf(!hasDatabase)("POST /api/index over PDF documents", () => {
     vi.mocked(rasterizePdfPage).mockReset();
     pdfjs.cleaned = [];
     pdfjs.destroyed = 0;
+    pdfjs.onGetPage = null;
     vi.mocked(transcribePage).mockReset();
     vi.mocked(embedText).mockClear();
     vi.spyOn(console, "log").mockImplementation(() => {});
@@ -556,7 +559,7 @@ describe.skipIf(!hasDatabase)("POST /api/index over PDF documents", () => {
       await sql`UPDATE index_lease SET holder = 'other'`;
       return { object: { ocr: "x" }, usage: {} } as never;
     });
-    await expect(pass()).rejects.toThrow("lease lost");
+    expect(await pass()).toEqual({ error: "busy" });
     expect(pdfjs.destroyed).toBe(2);
   });
 
@@ -574,11 +577,10 @@ describe.skipIf(!hasDatabase)("POST /api/index over PDF documents", () => {
       pdfSeed({ id: SCAN, pdf: await pdfOf(["", ""]), redirs: [0, 1], rm: { 0: bad } }),
     ]);
     ocr("good page");
-    const real = vi.mocked(rasterizePdfPage).getMockImplementation()!;
-    vi.mocked(rasterizePdfPage).mockImplementation(async (doc, p) => {
-      if (p === 1) throw new TypeError("canvas gone");
-      return real(doc, p);
-    });
+    // pdf.js cannot read page 1: about the page, so counted
+    pdfjs.onGetPage = (n) => {
+      if (n === 1) throw new TypeError("bad page");
+    };
     const failures = () => sql<{ asset_id: string; sha256: string; entry_hash: string; failures: number; unsupported: boolean }[]>`
       SELECT asset_id, sha256, entry_hash, failures, unsupported FROM page_versions WHERE failures > 0`;
 
@@ -603,7 +605,10 @@ describe.skipIf(!hasDatabase)("POST /api/index over PDF documents", () => {
   it("a PDF page that failed once and then succeeds is current, searchable and skipped without a render", async () => {
     fakeCloud([pdfSeed({ id: SCAN, pdf: await pdfOf([""]), redirs: [0] })]);
     ocr("recovered words");
-    vi.mocked(rasterizePdfPage).mockRejectedValueOnce(new Error("oom"));
+    pdfjs.onGetPage = () => {
+      pdfjs.onGetPage = null;
+      throw new Error("bad page");
+    };
     expect(await pass()).toMatchObject({ failed: 1 });
     expect(await pass()).toMatchObject({ processed: 1, failed: 0 });
     expect((await searchPages("recovered", 5)).map((h) => h.pageId)).toEqual([page(0)]);
@@ -624,5 +629,62 @@ describe.skipIf(!hasDatabase)("POST /api/index over PDF documents", () => {
     }
     expect(await sql`SELECT * FROM page_versions WHERE unsupported OR failures > 0`).toEqual([]);
     expect(failedLogs().map((l) => l.reason)).toEqual(Array(4).fill("model_error"));
+  });
+
+  it("does not count render errors, and a failing cleanup does not replace the real error", async () => {
+    fakeCloud([pdfSeed({ id: SCAN, pdf: await pdfOf([""]), redirs: [0] })]);
+    for (let i = 0; i < 4; i++) {
+      let calls = 0;
+      // the second getPage is the cleanup in the finally
+      pdfjs.onGetPage = () => {
+        if (++calls === 2) throw new Error("cleanup boom");
+      };
+      vi.mocked(rasterizePdfPage).mockRejectedValueOnce(Object.assign(new Error("canvas gone"), { name: "RenderBoom" }));
+      expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
+    }
+    expect(await sql`SELECT * FROM page_versions`).toEqual([]);
+    expect(failedLogs()).toEqual(Array(4).fill(expect.objectContaining({ reason: "render", error: "RenderBoom" })));
+  });
+
+  it("does not count a Blob or database failure while storing a PDF page", async () => {
+    fakeCloud([pdfSeed({ id: TEXT, pdf: await pdfOf(["typed words"]), redirs: [0] })]);
+    await sql`CREATE FUNCTION fail_insert() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'disk full'; END $$`;
+    await sql`CREATE TRIGGER fail_insert BEFORE INSERT ON page_versions FOR EACH ROW EXECUTE FUNCTION fail_insert()`;
+    try {
+      for (let i = 0; i < 4; i++) expect(await pass()).toMatchObject({ failed: 1, processed: 0 });
+    } finally {
+      await sql`DROP TRIGGER fail_insert ON page_versions`;
+      await sql`DROP FUNCTION fail_insert()`;
+    }
+    expect(await sql`SELECT * FROM page_versions`).toEqual([]);
+    expect(failedLogs().map((l) => l.reason)).toEqual(Array(4).fill("storage"));
+    expect(await pass()).toMatchObject({ processed: 1, failed: 0 });
+  });
+
+  it("stops a PDF that cannot be opened after one log line, without counting its pages or using up the limit", async () => {
+    fakeCloud([
+      pdfSeed({ id: SCAN, pdf: await pdfOf(["", ""]), redirs: [0, 1] }),
+      pdfSeed({ id: TEXT, pdf: await pdfOf(["typed words"]), redirs: [0] }),
+    ]);
+    vi.mocked(getDocumentProxy).mockRejectedValueOnce(new RangeError("Array buffer allocation failed"));
+    expect(await pass({ limit: 1 })).toMatchObject({ failed: 1, processed: 1, done: true });
+    expect(vi.mocked(rasterizePdfPage)).not.toHaveBeenCalled();
+    expect(await sql`SELECT * FROM page_versions WHERE failures > 0 OR unsupported`).toEqual([]);
+    expect(vi.mocked(console.warn).mock.calls.map((c) => JSON.parse(c[0] as string))).toEqual([
+      { event: "index_pdf_failed", docId: SCAN, error: "RangeError" },
+    ]);
+    // the failed PDF's pages stay visible, and it is tried again next pass
+    expect(await hidden()).toEqual([]);
+    ocr("scan words");
+    expect(await pass()).toMatchObject({ processed: 2, skipped: 1, failed: 0, done: true });
+  });
+
+  it("logs an id-less PDF that fails while its pages are counted", async () => {
+    fakeCloud([pdfSeed({ id: SCAN, pdf: await pdfOf(["a"]), content: { fileType: "pdf" } })]);
+    vi.mocked(getDocumentProxy).mockRejectedValueOnce(new RangeError("alloc"));
+    expect(await pass()).toMatchObject({ failed: 1, done: true });
+    expect(vi.mocked(console.warn).mock.calls.map((c) => JSON.parse(c[0] as string))).toEqual([
+      { event: "index_pdf_failed", docId: SCAN, error: "RangeError" },
+    ]);
   });
 });

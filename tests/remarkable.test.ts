@@ -991,6 +991,16 @@ describe("readDocument", () => {
     await expect(readDocument(id)).resolves.toMatchObject({ name: "Huge", fileType: "pdf" });
   });
 
+  it("reports a body that drops mid-download as unavailable", async () => {
+    const id = "88888888-8888-8888-8888-88888888888b";
+    mockBigFile(id, ".pdf", 100, "pdf", () => {
+      const res = new Response("x");
+      vi.spyOn(res, "arrayBuffer").mockRejectedValue(new TypeError("terminated"));
+      return res;
+    });
+    await expect(readDocument(id)).rejects.toMatchObject({ code: "unavailable" });
+  });
+
   it("keeps the 50MB cap on page files", async () => {
     const id = "88888888-8888-8888-8888-88888888888a";
     const pageId = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";

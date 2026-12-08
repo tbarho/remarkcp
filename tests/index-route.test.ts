@@ -179,6 +179,8 @@ async function pass(body?: unknown) {
 }
 
 // Parsed console.warn lines; beforeEach silences them.
+const failedLogs = () => warned().filter((w) => w.event === "index_page_failed");
+
 function warned(): Record<string, unknown>[] {
   return vi.mocked(console.warn).mock.calls.map(([line]) => JSON.parse(line as string));
 }
@@ -863,17 +865,31 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     ]);
   });
 
-  it("transient model errors are never counted toward unsupported; render errors are", async () => {
+  it("transient model and render errors are never counted toward unsupported", async () => {
     vi.mocked(ocrPage).mockRejectedValue(new GatewayInternalServerError({ statusCode: 503 }));
     setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
     for (let i = 0; i < 4; i++) expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
     expect(await versions("nb1/p1")).toEqual([]);
 
-    // a render error is about the page: counted, so a page that always crashes ends unsupported
     vi.mocked(svgToPng).mockRejectedValue(new Error("wasm failed"));
-    expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
-    expect(await versions("nb1/p1")).toEqual([expect.objectContaining({ failures: 1, unsupported: false })]);
-    vi.mocked(svgToPng).mockReset();
+    try {
+      for (let i = 0; i < 4; i++) expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
+    } finally {
+      vi.mocked(svgToPng).mockReset();
+    }
+    expect(await versions("nb1/p1")).toEqual([]);
+    expect(failedLogs().slice(4).map((w) => w.reason)).toEqual(Array(4).fill("render"));
+  });
+
+  it("does not count Blob or database failures while storing a page", async () => {
+    setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+    vi.mocked(put).mockRejectedValue(new Error("blob outage"));
+    for (let i = 0; i < 4; i++) expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
+    expect(await versions("nb1/p1")).toEqual([expect.objectContaining({ failures: 0, unsupported: false })]);
+    expect(failedLogs().map((w) => w.reason)).toEqual(Array(4).fill("storage"));
+
+    vi.mocked(put).mockResolvedValue({ url: "https://blob.invalid/x" } as Awaited<ReturnType<typeof put>>);
+    expect(await pass()).toMatchObject({ processed: 1, failed: 0 });
   });
 
   it("gateway auth and rate-limit errors never mark pages unsupported or block a later index", async () => {
@@ -1079,7 +1095,6 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     expect((await searchPages("plan", 10)).map((h) => h.snippet)).toEqual(["alpha plan"]);
   });
   describe("failed pages", () => {
-    const failedLogs = () => warned().filter((w) => w.event === "index_page_failed");
     const lose = (bytes: Uint8Array) => cloud.blobs.delete(sha(bytes));
     // The next pass reads .content first, then the .rm: the .rm download fails.
     const failNextRm = (err: unknown) =>
@@ -1125,6 +1140,26 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
       expect((await searchPages("late", 5)).map((h) => h.pageId)).toEqual([uid("p1")]);
     });
 
+    it("keeps an edited page's earlier text searchable through one failed attempt", async () => {
+      const before = ink(1);
+      setLibrary([notebook("nb1", [{ id: "p1", bytes: before }])]);
+      vi.mocked(ocrPage).mockResolvedValue({ ocr: "original roadmap" });
+      expect(await pass()).toMatchObject({ processed: 1 });
+
+      setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(2) }])]);
+      failNextRm(new Error("socket hang up"));
+      expect(await pass()).toMatchObject({ failed: 1 });
+      expect((await searchPages("roadmap", 5)).map((h) => h.snippet)).toEqual(["original roadmap"]);
+      expect(await versions("nb1/p1")).toHaveLength(2);
+
+      // an unsupported page stops showing stale text
+      for (let i = 0; i < 2; i++) {
+        failNextRm(new Error("socket hang up"));
+        await pass();
+      }
+      expect(await searchPages("roadmap", 5)).toEqual([]);
+    });
+
     it("does not count cloud errors, download timeouts or non-rejecting model errors, but logs them", async () => {
       setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
       failNextRm(new RemarkableError("unavailable", 503));
@@ -1163,6 +1198,53 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
   });
 
   describe("lease", () => {
+    const stealLease = () => sql`UPDATE index_lease SET holder = 'other'`;
+
+    it("is checked after the listing and before hiding, so a pass that lost it does not hide pages", async () => {
+      setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+      await pass();
+      setLibrary([]);
+      vi.mocked(listLibrary).mockImplementationOnce(async () => {
+        await stealLease();
+        return cloud.library;
+      });
+      expect((await post()).status).toBe(409);
+      expect(await hidden()).toEqual({ "nb1/p1": false });
+
+      await sql`TRUNCATE index_lease`;
+      setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+      vi.mocked(getFile).mockImplementationOnce(async () => {
+        await stealLease();
+        throw new Error("content gone");
+      });
+      expect((await post()).status).toBe(409);
+      expect(await hidden()).toEqual({ "nb1/p1": false });
+    });
+
+    it("is checked before OCR and is not counted as a page failure", async () => {
+      setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+      const real = vi.mocked(svgToPng).getMockImplementation()!;
+      vi.mocked(svgToPng).mockImplementationOnce(async (svg) => {
+        await stealLease();
+        return real(svg);
+      });
+      expect((await post()).status).toBe(409);
+      expect(ocrPage).not.toHaveBeenCalled();
+      expect(await versions("nb1/p1")).toEqual([]);
+      expect(failedLogs()).toEqual([]);
+    });
+
+    it("is checked before the pass finishes, after the last page", async () => {
+      setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+      vi.mocked(ocrPage).mockImplementation(async () => {
+        await stealLease();
+        return { ocr: "x" };
+      });
+      expect((await post()).status).toBe(409);
+      expect(await sql`SELECT holder FROM index_lease`).toEqual([{ holder: "other" }]);
+      expect(await hidden()).toEqual({ "nb1/p1": false });
+    });
+
     const expiresIn = async () =>
       (await sql<{ s: number }[]>`SELECT EXTRACT(EPOCH FROM expires_at - NOW())::float AS s FROM index_lease`)[0]?.s;
 
@@ -1194,13 +1276,14 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
       expect(during).toBe(409);
     });
 
-    it("stops with an error when the lease was lost, leaving the new holder's lease alone", async () => {
+    it("stops with 409 busy when the lease was lost, leaving the new holder's lease alone", async () => {
       setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }, { id: "p2", bytes: ink(2) }])]);
       vi.mocked(ocrPage).mockImplementation(async () => {
         await sql`UPDATE index_lease SET holder = 'other'`;
         return { ocr: "x" };
       });
-      await expect(post()).rejects.toThrow("lease lost");
+      const res = await post();
+      expect([res.status, await res.json()]).toEqual([409, { error: "busy" }]);
       expect(vi.mocked(ocrPage)).toHaveBeenCalledTimes(1);
       expect(await sql`SELECT holder FROM index_lease`).toEqual([{ holder: "other" }]);
     });

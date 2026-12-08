@@ -219,7 +219,8 @@ export async function failVersion(
     if (version.unsupported) await dropText(tx, version.id);
     return version;
   });
-  await setCurrent(sql, [[ref.assetId, row.id]]);
+  // A failed attempt must not hide the page's earlier text; only an unsupported page stops showing it.
+  if (row.unsupported) await setCurrent(sql, [[ref.assetId, row.id]]);
   if (row.unsupported && row.blob_key) await deleteBlob(sql, row.id, row.blob_key);
   return row.unsupported;
 }
