@@ -512,7 +512,12 @@ export async function getFile(file: FileEntry): Promise<Uint8Array> {
     throw new RemarkableError("unavailable", 0, "file too large");
   }
   const res = await storageGet(file.hash, { "rm-filename": file.id });
-  return new Uint8Array(await res.arrayBuffer());
+  try {
+    return new Uint8Array(await res.arrayBuffer());
+  } catch {
+    // A body that drops mid-download is a cloud failure, like a failed fetch.
+    throw new RemarkableError("unavailable");
+  }
 }
 
 function pageRange(
@@ -623,6 +628,7 @@ export async function pdfPageText(
       return row.hasEOL ? `${row.str}\n` : row.str;
     })
     .join("")
+    .replace(/\u0000/g, "") // Postgres text cannot hold NUL
     .trimEnd();
 }
 

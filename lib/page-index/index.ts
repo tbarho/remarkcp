@@ -16,7 +16,9 @@ export type VersionState = {
 
 // Model rejections of one version before it is marked unsupported.
 export const MAX_FAILURES = 3;
-const LEASE = "6 minutes";
+// A pass renews the lease around every page, so a killed instance frees it within this
+// time; it must outlast the longest gap between renewals (one download plus OCR).
+const LEASE = "2 minutes";
 
 export type VersionRef = {
   assetId: string;
@@ -70,6 +72,7 @@ export async function schemaReady(sql: Sql): Promise<boolean> {
 }
 
 // One pass at a time. Returns false while another unexpired lease is held.
+// The holder keeps it alive with renewLease.
 export async function acquireLease(sql: Sql, holder: string): Promise<boolean> {
   const rows = await sql`
     INSERT INTO index_lease (id, holder, expires_at)
@@ -77,6 +80,14 @@ export async function acquireLease(sql: Sql, holder: string): Promise<boolean> {
     ON CONFLICT (id) DO UPDATE SET holder = EXCLUDED.holder, expires_at = EXCLUDED.expires_at
     WHERE index_lease.expires_at < NOW()
     RETURNING holder
+  `;
+  return rows.length === 1;
+}
+
+// Pushes the expiry out again. false: the lease was lost (expired and taken by another pass).
+export async function renewLease(sql: Sql, holder: string): Promise<boolean> {
+  const rows = await sql`
+    UPDATE index_lease SET expires_at = NOW() + ${LEASE}::interval WHERE holder = ${holder} RETURNING id
   `;
   return rows.length === 1;
 }
@@ -107,17 +118,27 @@ export async function loadVersions(sql: Sql): Promise<Map<string, VersionState>>
       EXISTS (SELECT 1 FROM page_text_layers l WHERE l.version_id = v.id) AS has_text
     FROM page_versions v
   `;
-  const map = new Map<string, VersionState>();
-  for (const row of rows) {
-    const state = {
+  const states = rows.map((row) => ({
+    row,
+    state: {
       id: row.id,
       restricted: row.restricted,
       unsupported: row.unsupported,
       hasOcr: row.has_ocr,
       hasText: row.has_text,
-    };
-    map.set(`${row.asset_id}:${row.sha256}`, state);
-    if (row.entry_hash) map.set(`${row.asset_id}:${row.entry_hash}`, state);
+    },
+  }));
+  const map = new Map<string, VersionState>();
+  for (const { row, state } of states) map.set(`${row.asset_id}:${row.sha256}`, state);
+  // An entry hash alias never displaces a version that settled the page (text, restricted,
+  // unsupported): a failed attempt is recorded under the input key, and a later success of
+  // the same input has its own sha256 but the same entry hash.
+  const settled = (v: VersionState) => v.restricted || v.unsupported || v.hasText;
+  for (const { row, state } of states) {
+    if (!row.entry_hash) continue;
+    const key = `${row.asset_id}:${row.entry_hash}`;
+    const existing = map.get(key);
+    if (!existing || (!settled(existing) && settled(state))) map.set(key, state);
   }
   return map;
 }
@@ -198,7 +219,8 @@ export async function failVersion(
     if (version.unsupported) await dropText(tx, version.id);
     return version;
   });
-  await setCurrent(sql, [[ref.assetId, row.id]]);
+  // A failed attempt must not hide the page's earlier text; only an unsupported page stops showing it.
+  if (row.unsupported) await setCurrent(sql, [[ref.assetId, row.id]]);
   if (row.unsupported && row.blob_key) await deleteBlob(sql, row.id, row.blob_key);
   return row.unsupported;
 }

@@ -29,16 +29,23 @@ export async function rasterizePdfPage(
 ): Promise<PdfBackground | null> {
   if (pageNumber > doc.numPages) return null;
   const { renderPageAsImage } = await import("unpdf");
-  const viewport = (await doc.getPage(pageNumber)).getViewport({ scale: 1 });
-  const scale = Math.min(RENDER_HEIGHT / viewport.height, MAX_RENDER_WIDTH / viewport.width);
-  const png = await renderPageAsImage(doc, pageNumber, {
-    canvasImport: () => import("@napi-rs/canvas"),
-    scale,
-  });
-  return {
-    href: `data:image/png;base64,${Buffer.from(png).toString("base64")}`,
-    ...inkPageSize(viewport.width, viewport.height),
-  };
+  const page = await doc.getPage(pageNumber);
+  try {
+    const viewport = page.getViewport({ scale: 1 });
+    const scale = Math.min(RENDER_HEIGHT / viewport.height, MAX_RENDER_WIDTH / viewport.width);
+    const png = await renderPageAsImage(doc, pageNumber, {
+      canvasImport: () => import("@napi-rs/canvas"),
+      scale,
+    });
+    return {
+      href: `data:image/png;base64,${Buffer.from(png).toString("base64")}`,
+      ...inkPageSize(viewport.width, viewport.height),
+    };
+  } finally {
+    // pdf.js keeps every decoded image of a rendered page until cleanup; a scan holds tens
+    // of MB per page.
+    page.cleanup();
+  }
 }
 
 export async function renderPdfBackground(
