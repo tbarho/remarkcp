@@ -22,7 +22,6 @@ import {
   unembeddedChunks,
 } from "@/lib/page-index";
 import { embedText, modelRejected, ocrPage } from "@/lib/page-index/models";
-import { type TextLayer } from "@/lib/page-index/prepare";
 import { preparePage, withOcr } from "@/lib/page-index/prepare";
 import {
   type Document,
