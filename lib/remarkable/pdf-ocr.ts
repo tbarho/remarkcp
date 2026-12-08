@@ -28,7 +28,7 @@ export async function transcribe(png: Uint8Array, signal: AbortSignal): Promise<
 export async function indexPageText(
   sql: Sql,
   ref: VersionRef,
-  png: Uint8Array,
+  png: Uint8Array | null,
   layer: TextLayer,
   signal: AbortSignal = AbortSignal.timeout(EMBED_TIMEOUT_MS),
 ): Promise<boolean> {

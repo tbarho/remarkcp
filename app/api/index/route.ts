@@ -223,7 +223,7 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
       }
 
       if (Date.now() >= deadline || attempts >= limit) {
-        stats.documentsRemaining = notebooks.length - i;
+        stats.documentsRemaining = notebooks.length - i + pdfs.length;
         return finish(false);
       }
       attempts++;
@@ -245,16 +245,30 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
       continue;
     }
     const pdfFile = doc.files.find((file) => file.id.endsWith(".pdf"))!;
-    const pages = pdfPages(doc, content, pdfFile);
-    // A failed source download or render must not hide the document's pages.
-    seen.push(...pages.map((page) => page.assetId));
-    if (pdfFile.size > MAX_PDF_BYTES) {
-      console.warn(JSON.stringify({ event: "index_pdf_skipped", reason: "oversize", docId: doc.id, size: pdfFile.size }));
-      continue;
-    }
+    const ids = pageIdsFromContent(content, doc.files);
+    const oversize = pdfFile.size > MAX_PDF_BYTES;
     let opened: Promise<PdfProxy> | undefined;
     const open = () => (opened ??= openPdf(pdfFile));
     try {
+      // Without page ids (never opened on the device) the PDF itself says how many pages it has.
+      let count = 0;
+      if (!ids.length && !oversize) {
+        try {
+          count = Math.min((await open()).numPages, MAX_PDF_PAGES);
+        } catch (err) {
+          if (!unreadablePdf(err)) {
+            stats.failed++;
+            clean = false;
+          }
+        }
+      }
+      const pages = pdfPages(doc, ids, pdfFile, count);
+      // A failed source download or render must not hide the document's pages.
+      seen.push(...pages.map((page) => page.assetId));
+      if (oversize) {
+        console.warn(JSON.stringify({ event: "index_pdf_skipped", reason: "oversize", docId: doc.id, size: pdfFile.size }));
+        continue;
+      }
       for (const page of pages) {
         const known = versions.get(`${page.assetId}:${page.key}`);
         if (known && (known.restricted || known.unsupported || known.hasText)) {
@@ -263,7 +277,7 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
           continue;
         }
         if (Date.now() >= deadline || attempts >= limit) {
-          stats.documentsRemaining = notebooks.length + pdfs.length - (notebooks.length + j);
+          stats.documentsRemaining = pdfs.length - j;
           return finish(false);
         }
         attempts++;
@@ -283,14 +297,17 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
   return finish(clean);
 }
 
-// Image-and-ink pages of a PDF: the cPages ids that map to a PDF page, or every PDF page
+// Image-and-ink pages of a PDF: the cPages ids that map to a PDF page, or pages 1..count
 // when the document was never opened on the device (no ids).
-function pdfPages(doc: Document, content: Record<string, unknown>, pdfFile: FileEntry): PdfPage[] {
-  const ids = pageIdsFromContent(content, doc.files);
-  const count = typeof content.pageCount === "number" ? content.pageCount : 0;
+function pdfPages(
+  doc: Document,
+  ids: ReturnType<typeof pageIdsFromContent>,
+  pdfFile: FileEntry,
+  count: number,
+): PdfPage[] {
   const refs = ids.length
     ? ids.map(({ id, pdfPage }) => ({ pageId: id as string | undefined, p: pdfPage }))
-    : Array.from({ length: Math.min(count, MAX_PDF_PAGES) }, (_, i) => ({ pageId: undefined, p: i + 1 }));
+    : Array.from({ length: count }, (_, i) => ({ pageId: undefined, p: i + 1 }));
   return refs.flatMap(({ pageId, p }) => {
     const assetId = p ? pdfAssetId(doc.id, pageId, p) : null;
     if (!p || !assetId) return [];
@@ -304,9 +321,14 @@ async function openPdf(file: FileEntry): Promise<PdfProxy> {
   return getDocumentProxy(await withTimeout(getFile(file), PDF_DOWNLOAD_TIMEOUT_MS, "download"));
 }
 
-// One PDF page: the render (PDF background plus ink, the PNG read_document OCRs) is the
-// version, keyed by its SHA-256. Pages with a PDF text layer store it as native text
-// without a model call; image-only pages are OCRed.
+// The PDF bytes arrived but cannot be opened; fails the same way every time (a download
+// timeout or 5xx has a different error and is retried).
+const unreadablePdf = (err: unknown) =>
+  err instanceof Error && ["InvalidPDFException", "PasswordException", "FormatError"].includes(err.name);
+
+// One PDF page. Pages with a PDF text layer are stored as native text keyed by the input
+// key, with no render and no PNG. Image-only pages are rendered (PDF background plus ink,
+// the PNG read_document OCRs); that version is keyed by the PNG's SHA-256.
 async function indexPdfPage(
   sql: Sql,
   versions: Map<string, VersionState>,
@@ -315,16 +337,39 @@ async function indexPdfPage(
   { assetId, p, rm, key }: PdfPage,
   deadline: number,
 ): Promise<Outcome> {
+  const marked = (outcome: "restricted" | "unsupported", reason: string) => {
+    console.warn(JSON.stringify({ event: "index_page_marked", outcome, reason, assetId, entryHash: key }));
+    return outcome;
+  };
+  const unsupported = async (reason: string) => {
+    await failVersion(sql, { assetId, notebookId, sha256: key, entryHash: key }, true);
+    return marked("unsupported", reason);
+  };
+  if (p < 1) return unsupported("page_out_of_range");
+  let pdf: PdfProxy;
+  try {
+    pdf = await open();
+  } catch (err) {
+    if (!unreadablePdf(err)) throw err;
+    return unsupported("pdf_unreadable");
+  }
+  if (p > pdf.numPages) return unsupported("page_out_of_range");
+
+  const hardLimit = deadline + DEADLINE_MARGIN_MS - HARD_MARGIN_MS;
+  const native = await pdfPageText(pdf, p);
+  if (native.trim()) {
+    const stored = await indexPageText(sql, { assetId, notebookId, sha256: key, entryHash: key }, null, { provenance: "native", text: native }, timeout(hardLimit, EMBED_TIMEOUT_MS));
+    return stored ? "processed" : marked("restricted", "credentials");
+  }
+
   let strokes;
+  if (rm && rm.size > MAX_RM_BYTES) return unsupported("rm_oversize");
   try {
     strokes = rm ? parseRm(await download(rm)).strokes : [];
   } catch (err) {
     if (!(err instanceof RmError)) throw err;
-    await failVersion(sql, { assetId, notebookId, sha256: key, entryHash: key }, true);
-    return "unsupported";
+    return unsupported("rm_error");
   }
-  const pdf = await open();
-  if (p > pdf.numPages) return "skipped";
   const png = await composePng(strokes, await rasterizePdfPage(pdf, p));
   const ref: VersionRef = { assetId, notebookId, sha256: hashRmBytes(png), entryHash: key };
   const known = versions.get(`${assetId}:${ref.sha256}`);
@@ -333,19 +378,15 @@ async function indexPdfPage(
     return outcomeOf(known);
   }
 
-  const hardLimit = deadline + DEADLINE_MARGIN_MS - HARD_MARGIN_MS;
-  const native = await pdfPageText(pdf, p);
-  let layer: TextLayer = { provenance: "native", text: native };
-  if (!native.trim()) {
-    try {
-      layer = { provenance: "ocr", text: await transcribe(png, timeout(hardLimit, MODEL_TIMEOUT_MS)) };
-    } catch (err) {
-      if (modelRejected(err) && (await failVersion(sql, ref, false))) return "unsupported";
-      throw err;
-    }
+  let text;
+  try {
+    text = await transcribe(png, timeout(hardLimit, MODEL_TIMEOUT_MS));
+  } catch (err) {
+    if (modelRejected(err) && (await failVersion(sql, ref, false))) return marked("unsupported", "model_rejected");
+    throw err;
   }
-  const stored = await indexPageText(sql, ref, png, layer, timeout(hardLimit, EMBED_TIMEOUT_MS));
-  return stored ? "processed" : "restricted";
+  const stored = await indexPageText(sql, ref, png, { provenance: "ocr", text }, timeout(hardLimit, EMBED_TIMEOUT_MS));
+  return stored ? "processed" : marked("restricted", "credentials");
 }
 
 // Retries chunks whose embedding failed in an earlier pass, in its own time budget.

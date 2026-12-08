@@ -119,7 +119,6 @@ describe.skipIf(!hasDatabase)("POST /api/index over PDF documents", () => {
     process.env.REMARKCP_AUTH_SECRET = "test-secret";
     process.env.REMARKABLE_TOKEN = "device-token";
     process.env.DATABASE_URL = DATABASE_URL;
-    delete process.env.BLOB_STORE_ID;
     resetRemarkableClient();
     vi.mocked(transcribePage).mockReset();
     vi.mocked(embedText).mockClear();
@@ -212,25 +211,106 @@ describe.skipIf(!hasDatabase)("POST /api/index over PDF documents", () => {
     expect(await pass()).toMatchObject({ processed: 0, skipped: 2 });
   });
 
-  it("indexes nothing for a PDF without pages and bounds a huge pageCount", async () => {
-    fakeCloud([pdfSeed({ id: SCAN, pdf: await pdfOf([""]), content: { fileType: "pdf" } })]);
-    expect(await pass()).toMatchObject({ processed: 0, done: true });
-    expect(await versions()).toEqual([]);
+  it("indexes an id-less PDF with pageCount 0 or missing by its page count, and keeps the pages read_document wrote", async () => {
+    fakeCloud([pdfSeed({ id: SCAN, pdf: await pdfOf(["", "typed"]), content: { fileType: "pdf", pageCount: 0 } })]);
+    ocr("blank scan");
+    await readDocument(SCAN, "1");
+    expect((await versions()).map((v) => v.asset_id)).toEqual([`${SCAN}/pdf-1`]);
+    expect(await pass()).toMatchObject({ processed: 1, skipped: 1, done: true });
+    expect(await hidden()).toEqual([]);
+    expect((await searchPages("blank", 5)).map((h) => [h.pageId, h.provenance])).toEqual([["pdf-1", "ocr"]]);
+    expect((await searchPages("typed", 5)).map((h) => h.pageId)).toEqual(["pdf-2"]);
+
+    resetRemarkableClient();
+    fakeCloud([pdfSeed({ id: TEXT, pdf: await pdfOf(["one", "two"]), content: { fileType: "pdf" } })]);
+    expect(await pass()).toMatchObject({ processed: 2, done: true });
   });
 
-  it("skips page ids that are not UUIDs and pages beyond the PDF", async () => {
+  it("opens an id-less PDF lazily: a corrupt one adds nothing and stays clean, a failing download is failed, an oversize one is skipped", async () => {
+    fakeCloud([pdfSeed({ id: SCAN, pdf: new Uint8Array([1, 2, 3]), content: { fileType: "pdf" } })]);
+    expect(await pass()).toMatchObject({ processed: 0, failed: 0, done: true });
+    expect(await versions()).toEqual([]);
+
+    resetRemarkableClient();
+    const cloud = fakeCloud([pdfSeed({ id: SCAN, pdf: await pdfOf(["a"]), content: { fileType: "pdf" } })]);
+    const real = cloud.fetchMock.getMockImplementation()!;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) =>
+      new Headers(init?.headers).get("rm-filename") === `${SCAN}.pdf` ? new Response("", { status: 500 }) : real(input, init)));
+    expect(await pass()).toMatchObject({ failed: 1, processed: 0 });
+
+    resetRemarkableClient();
+    const big = fakeCloud([pdfSeed({ id: SCAN, pdf: await pdfOf(["a"]), content: { fileType: "pdf" } })]);
+    const actual = await vi.importActual<typeof import("@/lib/remarkable")>("@/lib/remarkable");
+    vi.mocked(listLibrary).mockImplementationOnce(async () => {
+      const lib = await actual.listLibrary();
+      const doc = lib.documents.find((d) => d.id === SCAN) as Document;
+      doc.files = doc.files.map((f) => (f.id.endsWith(".pdf") ? { ...f, size: 201 * 1024 * 1024 } : f));
+      return lib;
+    });
+    expect(await pass()).toMatchObject({ processed: 0, failed: 0, done: true });
+    expect(pdfGets(big, SCAN)).toHaveLength(0);
+  });
+
+  it("stores a text-layer page without rendering or a PNG, keyed by its input key, and skips it without a download", async () => {
+    const cloud = fakeCloud([pdfSeed({ id: TEXT, pdf: await pdfOf(["typed words", ""]), redirs: [0, 1], rm: { 0: ink(5) } })]);
+    ocr("scan");
+    expect(await pass()).toMatchObject({ processed: 2, failed: 0, done: true });
+    const rows = await sql<{ asset_id: string; sha256: string; entry_hash: string; blob_key: string | null }[]>`
+      SELECT asset_id, sha256, entry_hash, blob_key FROM page_versions ORDER BY asset_id`;
+    expect(rows[0]).toEqual({ asset_id: `${TEXT}/${page(0)}`, sha256: rows[0].entry_hash, entry_hash: expect.stringMatching(/^pdf:/), blob_key: null });
+    expect(rows[1].sha256).not.toBe(rows[1].entry_hash);
+    expect(vi.mocked(transcribePage)).toHaveBeenCalledTimes(1);
+    // the ink of the text page was never downloaded
+    expect(cloud.requests.filter((r) => r.headers.get("rm-filename") === `${TEXT}/${page(0)}.rm`)).toHaveLength(0);
+    expect(await pass()).toMatchObject({ processed: 0, skipped: 2 });
+  });
+
+  it("restricts a text-layer page with credential-looking text", async () => {
+    fakeCloud([pdfSeed({ id: TEXT, pdf: await pdfOf(["password: hunter2"]), redirs: [0] })]);
+    expect(await pass()).toMatchObject({ restricted: 1, processed: 0, done: true });
+    expect(JSON.parse(vi.mocked(console.warn).mock.calls.at(-1)![0] as string)).toMatchObject({ event: "index_page_marked", reason: "credentials", outcome: "restricted" });
+  });
+
+  it("marks an ink .rm over the size cap unsupported without downloading it", async () => {
+    const cloud = fakeCloud([pdfSeed({ id: SCAN, pdf: await pdfOf([""]), rm: { 0: ink(4) } })]);
+    const actual = await vi.importActual<typeof import("@/lib/remarkable")>("@/lib/remarkable");
+    vi.mocked(listLibrary).mockImplementationOnce(async () => {
+      const lib = await actual.listLibrary();
+      const doc = lib.documents.find((d) => d.id === SCAN) as Document;
+      doc.files = doc.files.map((f) => (f.id.endsWith(".rm") ? { ...f, size: 60 * 1024 * 1024 } : f));
+      return lib;
+    });
+    expect(await pass()).toMatchObject({ unsupported: 1, failed: 0, done: true });
+    expect(cloud.requests.filter((r) => r.headers.get("rm-filename")?.endsWith(".rm"))).toHaveLength(0);
+    expect(JSON.parse(vi.mocked(console.warn).mock.calls.at(-1)![0] as string)).toMatchObject({ reason: "rm_oversize" });
+  });
+
+  it("counts PDFs in documentsRemaining when a limited pass stops in the notebook loop", async () => {
+    fakeCloud([nbSeed, pdfSeed({ id: SCAN, pdf: await pdfOf(["x"]), redirs: [0] })]);
+    expect(await pass({ limit: 1 })).toMatchObject({ processed: 1, done: false });
+    vi.mocked(console.warn).mockClear();
+    await sql`TRUNCATE page_chunks, page_text_layers, page_versions, page_assets`;
+    expect(await pass({ limit: 1 })).toMatchObject({ documentsRemaining: 1 });
+  });
+
+  it("skips page ids that are not UUIDs and marks pages beyond the PDF or before its first unsupported", async () => {
     const files = {
       id: SCAN,
       pdf: await pdfOf([""]),
       content: { cPages: { pages: [
         { id: "../x", idx: { value: "a" }, redir: { value: 0 } },
         { id: page(1), idx: { value: "b" }, redir: { value: 5 } },
+        { id: page(2), idx: { value: "c" }, redir: { value: -2 } },
       ] } },
     };
     fakeCloud([pdfSeed(files)]);
-    expect(await pass()).toMatchObject({ processed: 0, skipped: 1, done: true });
+    expect(await pass()).toMatchObject({ unsupported: 2, processed: 0, skipped: 0, failed: 0, done: true });
     expect(vi.mocked(transcribePage)).not.toHaveBeenCalled();
-    expect(await versions()).toEqual([]);
+    expect((await versions()).map((v) => [v.asset_id, v.unsupported])).toEqual([
+      [`${SCAN}/${page(1)}`, true],
+      [`${SCAN}/${page(2)}`, true],
+    ]);
+    expect(await pass()).toMatchObject({ unsupported: 2, done: true });
   });
 
   it("hides a PDF's pages when it is trashed or deleted, but not when its walk fails", async () => {
@@ -269,18 +349,30 @@ describe.skipIf(!hasDatabase)("POST /api/index over PDF documents", () => {
     expect(await sql`SELECT hidden FROM page_assets WHERE id = ${`${NB}/${page(1)}`}`).toEqual([{ hidden: false }]);
   });
 
-  it("keeps pages visible when the PDF is corrupt or its content is unreadable", async () => {
+  it("marks pages of a corrupt PDF unsupported without blocking hiding of a deleted notebook, and keeps pages visible when content is unreadable", async () => {
     fakeCloud([nbSeed, pdfSeed({ id: SCAN, pdf: await pdfOf(["", ""]), redirs: [0, 1] })]);
     ocr("x");
     await pass();
     resetRemarkableClient();
-    fakeCloud([nbSeed, pdfSeed({ id: SCAN, pdf: new Uint8Array([1, 2, 3]), redirs: [0, 1] })]);
-    expect(await pass()).toMatchObject({ failed: 2 });
-    expect(await hidden()).toEqual([]);
+    const broken = new Uint8Array([1, 2, 3]);
+    fakeCloud([pdfSeed({ id: SCAN, pdf: broken, redirs: [0, 1] })]);
+    expect(await pass()).toMatchObject({ unsupported: 2, failed: 0, done: true });
+    expect(await hidden()).toEqual([`${NB}/${page(1)}`]);
+    const unsupported = await sql`SELECT count(*)::int AS n FROM page_versions WHERE unsupported AND entry_hash LIKE 'pdf:%'`;
+    expect(unsupported).toEqual([{ n: 2 }]);
+    expect(await pass()).toMatchObject({ unsupported: 2, failed: 0 });
     resetRemarkableClient();
     fakeCloud([nbSeed, pdfSeed({ id: SCAN, pdf: await pdfOf(["", ""]), content: null })]);
     expect(await pass()).toMatchObject({ failed: 0, done: true });
     expect(await hidden()).toEqual([]);
+  });
+
+  it("does not let one broken PDF stop later PDFs in a limited pass", async () => {
+    fakeCloud([
+      pdfSeed({ id: SCAN, pdf: new Uint8Array([1, 2, 3]), redirs: [0, 1] }),
+      pdfSeed({ id: TEXT, pdf: await pdfOf(["typed words"]), redirs: [0] }),
+    ]);
+    expect(await pass({ limit: 3 })).toMatchObject({ unsupported: 2, processed: 1, failed: 0, done: true });
   });
 
   it("marks an unparseable .rm unsupported without retrying it", async () => {
@@ -288,7 +380,7 @@ describe.skipIf(!hasDatabase)("POST /api/index over PDF documents", () => {
     expect(await pass()).toMatchObject({ unsupported: 1, done: true });
     expect(await pass()).toMatchObject({ unsupported: 1, processed: 0 });
     expect(cloud.requests.filter((r) => r.headers.get("rm-filename")?.endsWith(".rm"))).toHaveLength(1);
-    expect(pdfGets(cloud, SCAN)).toHaveLength(0);
+    expect(pdfGets(cloud, SCAN)).toHaveLength(1);
   });
 
   it("stores credential-looking OCR as restricted, and counts model rejections until unsupported", async () => {
