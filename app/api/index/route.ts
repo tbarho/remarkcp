@@ -13,6 +13,7 @@ import {
   putLayers,
   putVersion,
   releaseLease,
+  renewLease,
   restrictVersion,
   retryBlobDeletes,
   schemaReady,
@@ -28,6 +29,7 @@ import {
   type FileEntry,
   composePng,
   findRmFile,
+  RemarkableError,
   getFile,
   isTrashed,
   listLibrary,
@@ -56,6 +58,10 @@ const BLOB_RETRY_LIMIT = 20;
 const BACKFILL_MS = 20_000;
 const BACKFILL_LIMIT = 50;
 const CONTENT_CONCURRENCY = 8;
+// PDF pages attempted per pass. pdf.js is cleaned up after every page, but a scan page
+// decodes to tens of MB and the function has little memory, so a pass ends cleanly
+// (done false, documentsRemaining set) instead of running a 100-page scan to the OOM kill.
+const MAX_PDF_PAGES_PER_PASS = 40;
 const PDF_DOWNLOAD_TIMEOUT_MS = 60_000;
 // Same cap as getFile for source PDFs.
 const MAX_PDF_BYTES = 200 * 1024 * 1024;
@@ -110,7 +116,7 @@ export async function POST(request: Request): Promise<Response> {
     return Response.json({ error: "busy" }, { status: 409 });
   }
   try {
-    return Response.json(await indexPass(sql, limit, deadline));
+    return Response.json(await indexPass(sql, limit, deadline, () => renewLease(sql, holder)));
   } finally {
     await releaseLease(sql, holder);
   }
@@ -163,7 +169,44 @@ async function readContent(doc: Document): Promise<Record<string, unknown> | nul
   }
 }
 
-async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Stats> {
+// A model call that failed. Rejections were already counted by failVersion; the rest
+// (auth, quota, rate limit, 5xx, timeouts) say nothing about the page.
+class ModelFailure extends Error {
+  constructor(readonly reason: "model_rejected" | "model_error", readonly cause: unknown) {
+    super(reason);
+    this.name = "ModelFailure";
+  }
+}
+
+// Logs why a page failed (ids and error names only, never page text or messages) and counts
+// the attempt against its version, so after MAX_FAILURES the page is unsupported and later
+// passes skip it. Not counted: model failures that are not about the page, and cloud or
+// download failures (an outage hits every page of the pass; counting would mark healthy
+// pages unsupported for good).
+async function failedPage(sql: Sql, ref: VersionRef, err: unknown): Promise<void> {
+  const cause = err instanceof ModelFailure ? err.cause : err;
+  let reason = "error";
+  if (err instanceof ModelFailure) reason = err.reason;
+  else if (err instanceof RemarkableError) reason = "cloud";
+  else if (err instanceof Error && ["download timeout", "truncated download"].includes(err.message)) reason = "download";
+  console.warn(
+    JSON.stringify({
+      event: "index_page_failed",
+      reason,
+      error: cause instanceof Error ? cause.name : "unknown",
+      assetId: ref.assetId,
+      entryHash: ref.entryHash,
+    }),
+  );
+  if (reason === "error") await failVersion(sql, ref, false);
+}
+
+async function indexPass(
+  sql: Sql,
+  limit: number,
+  deadline: number,
+  renew: () => Promise<boolean>,
+): Promise<Stats> {
   const stats: Stats = {
     processed: 0,
     skipped: 0,
@@ -189,6 +232,12 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
 
   let clean = library.complete;
   let attempts = 0;
+  let pdfAttempts = 0;
+  // Renewed before every page; a lost lease (expired, taken by another pass) stops this one.
+  const keepLease = async () => {
+    if (!(await renew())) throw new Error("lease lost");
+  };
+  await keepLease();
   const seen: string[] = [];
   const current: [string, string][] = [];
   const finish = async (hideUnseen: boolean) => {
@@ -227,11 +276,13 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
       }
       attempts++;
       seen.push(assetId);
+      await keepLease();
       try {
-        stats[await indexPage(sql, versions, doc.id, assetId, rmFile, deadline)]++;
-      } catch {
+        stats[await indexPage(sql, versions, doc.id, assetId, rmFile, deadline, renew)]++;
+      } catch (err) {
         stats.failed++;
         clean = false;
+        await failedPage(sql, { assetId, notebookId: doc.id, sha256: rmFile.hash, entryHash: rmFile.hash }, err);
       }
     }
   }
@@ -281,16 +332,19 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
           current.push([page.assetId, known.id]);
           continue;
         }
-        if (Date.now() >= deadline || attempts >= limit) {
+        if (Date.now() >= deadline || attempts >= limit || pdfAttempts >= MAX_PDF_PAGES_PER_PASS) {
           stats.documentsRemaining = pdfs.length - j;
           return finish(false);
         }
         attempts++;
+        pdfAttempts++;
+        await keepLease();
         try {
-          stats[await indexPdfPage(sql, versions, open, doc.id, page, deadline)]++;
-        } catch {
+          stats[await indexPdfPage(sql, versions, open, doc.id, page, deadline, renew)]++;
+        } catch (err) {
           stats.failed++;
           clean = false;
+          await failedPage(sql, { assetId: page.assetId, notebookId: doc.id, sha256: page.key, entryHash: page.key }, err);
         }
       }
     } finally {
@@ -344,6 +398,7 @@ async function indexPdfPage(
   notebookId: string,
   { assetId, p, rm, key }: PdfPage,
   deadline: number,
+  renew: () => Promise<boolean>,
 ): Promise<Outcome> {
   const marked = (outcome: "restricted" | "unsupported", reason: string) => {
     console.warn(JSON.stringify({ event: "index_page_marked", outcome, reason, assetId, entryHash: key }));
@@ -363,38 +418,45 @@ async function indexPdfPage(
   }
   if (p > pdf.numPages) return unsupported("page_out_of_range");
 
-  const hardLimit = deadline + DEADLINE_MARGIN_MS - HARD_MARGIN_MS;
-  const native = await pdfPageText(pdf, p);
-  if (native.trim()) {
-    const stored = await indexPageText(sql, { assetId, notebookId, sha256: key, entryHash: key }, null, { provenance: "native", text: native }, timeout(hardLimit, EMBED_TIMEOUT_MS));
+  try {
+    const hardLimit = deadline + DEADLINE_MARGIN_MS - HARD_MARGIN_MS;
+    const native = await pdfPageText(pdf, p);
+    if (native.trim()) {
+      const stored = await indexPageText(sql, { assetId, notebookId, sha256: key, entryHash: key }, null, { provenance: "native", text: native }, timeout(hardLimit, EMBED_TIMEOUT_MS));
+      return stored ? "processed" : marked("restricted", "credentials");
+    }
+
+    let strokes;
+    if (rm && rm.size > MAX_RM_BYTES) return unsupported("rm_oversize");
+    try {
+      strokes = rm ? parseRm(await download(rm)).strokes : [];
+    } catch (err) {
+      if (!(err instanceof RmError)) throw err;
+      return unsupported("rm_error");
+    }
+    const png = await composePng(strokes, await rasterizePdfPage(pdf, p));
+    const ref: VersionRef = { assetId, notebookId, sha256: hashRmBytes(png), entryHash: key };
+    const known = versions.get(`${assetId}:${ref.sha256}`);
+    if (known && (known.restricted || known.unsupported || known.hasText)) {
+      await putVersion(sql, ref, null);
+      return outcomeOf(known);
+    }
+
+    await renew();
+    let text;
+    try {
+      text = await transcribe(png, timeout(hardLimit, MODEL_TIMEOUT_MS));
+    } catch (err) {
+      if (!modelRejected(err)) throw new ModelFailure("model_error", err);
+      if (await failVersion(sql, ref, false)) return marked("unsupported", "model_rejected");
+      throw new ModelFailure("model_rejected", err);
+    }
+    const stored = await indexPageText(sql, ref, png, { provenance: "ocr", text }, timeout(hardLimit, EMBED_TIMEOUT_MS));
     return stored ? "processed" : marked("restricted", "credentials");
+  } finally {
+    // Frees the page's decoded images and text content (pdf.js keeps them until cleanup).
+    (await pdf.getPage(p)).cleanup();
   }
-
-  let strokes;
-  if (rm && rm.size > MAX_RM_BYTES) return unsupported("rm_oversize");
-  try {
-    strokes = rm ? parseRm(await download(rm)).strokes : [];
-  } catch (err) {
-    if (!(err instanceof RmError)) throw err;
-    return unsupported("rm_error");
-  }
-  const png = await composePng(strokes, await rasterizePdfPage(pdf, p));
-  const ref: VersionRef = { assetId, notebookId, sha256: hashRmBytes(png), entryHash: key };
-  const known = versions.get(`${assetId}:${ref.sha256}`);
-  if (known && (known.restricted || known.unsupported || known.hasText)) {
-    await putVersion(sql, ref, null);
-    return outcomeOf(known);
-  }
-
-  let text;
-  try {
-    text = await transcribe(png, timeout(hardLimit, MODEL_TIMEOUT_MS));
-  } catch (err) {
-    if (modelRejected(err) && (await failVersion(sql, ref, false))) return marked("unsupported", "model_rejected");
-    throw err;
-  }
-  const stored = await indexPageText(sql, ref, png, { provenance: "ocr", text }, timeout(hardLimit, EMBED_TIMEOUT_MS));
-  return stored ? "processed" : marked("restricted", "credentials");
 }
 
 // Retries chunks whose embedding failed in an earlier pass, in its own time budget.
@@ -414,6 +476,7 @@ async function indexPage(
   assetId: string,
   rmFile: FileEntry,
   deadline: number,
+  renew: () => Promise<boolean>,
 ): Promise<Outcome> {
   // One log line per page marked, so prod shows why: ids, hashes, sizes and codes only.
   const marked = (outcome: "restricted" | "unsupported", reason: string, extra: object = {}) => {
@@ -474,14 +537,14 @@ async function indexPage(
 
   // Started before the soft deadline, so the page may use time up to the hard limit.
   const hardLimit = deadline + DEADLINE_MARGIN_MS - HARD_MARGIN_MS;
+  await renew();
   let ocr;
   try {
     ocr = await ocrPage(page.pngBytes, timeout(hardLimit, MODEL_TIMEOUT_MS));
   } catch (err) {
-    if (modelRejected(err) && (await failVersion(sql, ref, false))) {
-      return marked("unsupported", "model_rejected", ids);
-    }
-    throw err;
+    if (!modelRejected(err)) throw new ModelFailure("model_error", err);
+    if (await failVersion(sql, ref, false)) return marked("unsupported", "model_rejected", ids);
+    throw new ModelFailure("model_rejected", err);
   }
   const layers = withOcr(page.layers, ocr);
   if (!layers) {
