@@ -44,7 +44,7 @@ vi.mock("@vercel/blob", () => ({
 const { POST } = await import("@/app/api/index/route");
 const { searchPages } = await import("@/lib/page-index/search");
 const { retryBlobDeletes } = await import("@/lib/page-index");
-const { getFile, listLibrary } = await import("@/lib/remarkable");
+const { RemarkableError, getFile, listLibrary } = await import("@/lib/remarkable");
 const { ocrPage, embedText } = await import("@/lib/page-index/models");
 const { put, del } = await import("@vercel/blob");
 const { svgToPng } = await import("@/lib/rm/png");
@@ -325,7 +325,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     expect(await sql`SELECT * FROM index_lease`).toEqual([]);
   });
 
-  it("holds a 6 minute lease during the pass", async () => {
+  it("holds a 2 minute lease during the pass", async () => {
     let lease: { holder: string; minutes: number }[] = [];
     vi.mocked(listLibrary).mockImplementationOnce(async () => {
       lease = await sql`
@@ -334,7 +334,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
       return cloud.library;
     });
     expect((await post()).status).toBe(200);
-    expect(lease).toEqual([{ holder: expect.stringMatching(/^[0-9a-f-]{36}$/), minutes: 6 }]);
+    expect(lease).toEqual([{ holder: expect.stringMatching(/^[0-9a-f-]{36}$/), minutes: 2 }]);
   });
 
   it("releases the lease when the cloud listing throws", async () => {
@@ -863,15 +863,17 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     ]);
   });
 
-  it("transient model and render errors are never counted toward unsupported", async () => {
+  it("transient model errors are never counted toward unsupported; render errors are", async () => {
     vi.mocked(ocrPage).mockRejectedValue(new GatewayInternalServerError({ statusCode: 503 }));
     setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
     for (let i = 0; i < 4; i++) expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
     expect(await versions("nb1/p1")).toEqual([]);
 
-    vi.mocked(svgToPng).mockRejectedValueOnce(new Error("wasm failed"));
+    // a render error is about the page: counted, so a page that always crashes ends unsupported
+    vi.mocked(svgToPng).mockRejectedValue(new Error("wasm failed"));
     expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
-    expect(await versions("nb1/p1")).toEqual([]);
+    expect(await versions("nb1/p1")).toEqual([expect.objectContaining({ failures: 1, unsupported: false })]);
+    vi.mocked(svgToPng).mockReset();
   });
 
   it("gateway auth and rate-limit errors never mark pages unsupported or block a later index", async () => {
@@ -1075,6 +1077,133 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
     setLibrary([notebook("nb1", [{ id: "p1", bytes: a }])]);
     expect(await pass()).toMatchObject({ skipped: 1, processed: 0 });
     expect((await searchPages("plan", 10)).map((h) => h.snippet)).toEqual(["alpha plan"]);
+  });
+  describe("failed pages", () => {
+    const failedLogs = () => warned().filter((w) => w.event === "index_page_failed");
+    const lose = (bytes: Uint8Array) => cloud.blobs.delete(sha(bytes));
+    // The next pass reads .content first, then the .rm: the .rm download fails.
+    const failNextRm = (err: unknown) =>
+      vi
+        .mocked(getFile)
+        .mockImplementationOnce(async (entry) => cloud.blobs.get(entry.hash)!)
+        .mockRejectedValueOnce(err);
+
+    it("logs why a page failed, counts each attempt, and after 3 marks it unsupported so a limited pass moves on", async () => {
+      const bad = ink(1);
+      setLibrary([notebook("nb1", [{ id: "p1", bytes: bad }, { id: "p2", bytes: ink(2) }])]);
+      lose(bad);
+
+      for (const n of [1, 2]) {
+        expect(await pass({ limit: 1 })).toMatchObject({ failed: 1, processed: 0, done: false });
+        expect(await versions("nb1/p1")).toEqual([expect.objectContaining({ failures: n, unsupported: false })]);
+      }
+      expect(failedLogs()).toEqual(
+        Array(2).fill({ event: "index_page_failed", reason: "error", error: "Error", assetId: asset("nb1/p1"), entryHash: sha(bad) }),
+      );
+
+      // third failure: unsupported, and the limit is no longer used up by it
+      expect(await pass({ limit: 1 })).toMatchObject({ failed: 1, processed: 0 });
+      expect(await versions("nb1/p1")).toEqual([expect.objectContaining({ failures: 3, unsupported: true })]);
+      vi.mocked(ocrPage).mockResolvedValue({ ocr: "second page" });
+      expect(await pass({ limit: 1 })).toMatchObject({ unsupported: 1, processed: 1, failed: 0, done: true });
+      expect(failedLogs()).toHaveLength(3);
+      expect((await searchPages("second", 5)).map((h) => h.pageId)).toEqual([uid("p2")]);
+    });
+
+    it("a page that fails and then succeeds becomes the current, searchable version", async () => {
+      const bytes = ink(1);
+      setLibrary([notebook("nb1", [{ id: "p1", bytes }])]);
+      failNextRm(new Error("socket hang up"));
+      vi.mocked(ocrPage).mockResolvedValue({ ocr: "late success" });
+
+      expect(await pass()).toMatchObject({ failed: 1 });
+      expect(await pass()).toMatchObject({ processed: 1, failed: 0 });
+      const [row] = await versions("nb1/p1");
+      expect(row).toMatchObject({ failures: 1, unsupported: false });
+      const [asset1] = await sql`SELECT current_version_id FROM page_assets WHERE id = ${asset("nb1/p1")}`;
+      expect(asset1.current_version_id).toBe(row.id);
+      expect((await searchPages("late", 5)).map((h) => h.pageId)).toEqual([uid("p1")]);
+    });
+
+    it("does not count cloud errors, download timeouts or non-rejecting model errors, but logs them", async () => {
+      setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+      failNextRm(new RemarkableError("unavailable", 503));
+      expect(await pass()).toMatchObject({ failed: 1 });
+      failNextRm(new Error("truncated download"));
+      expect(await pass()).toMatchObject({ failed: 1 });
+      vi.mocked(ocrPage).mockRejectedValueOnce(new GatewayInternalServerError({ statusCode: 503 }));
+      expect(await pass()).toMatchObject({ failed: 1 });
+      vi.mocked(ocrPage).mockRejectedValueOnce(5);
+      expect(await pass()).toMatchObject({ failed: 1 });
+
+      expect(await versions("nb1/p1")).toEqual([]);
+      expect(failedLogs().map((w) => [w.reason, w.error])).toEqual([
+        ["cloud", "RemarkableError"],
+        ["download", "Error"],
+        ["model_error", "GatewayInternalServerError"],
+        ["model_error", "unknown"],
+      ]);
+    });
+
+    it("counts a model rejection once and logs it", async () => {
+      setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+      vi.mocked(ocrPage).mockRejectedValueOnce(rejected());
+      expect(await pass()).toMatchObject({ failed: 1 });
+      expect(await versions("nb1/p1")).toEqual([expect.objectContaining({ failures: 1 })]);
+      expect(failedLogs()).toEqual([expect.objectContaining({ reason: "model_rejected", error: "GatewayInvalidRequestError" })]);
+    });
+
+    it("never logs page content or error messages", async () => {
+      const bytes = ink(1);
+      setLibrary([notebook("nb1", [{ id: "p1", bytes }])]);
+      failNextRm(new Error("secret page text"));
+      await pass();
+      expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).not.toContain("secret page text");
+    });
+  });
+
+  describe("lease", () => {
+    const expiresIn = async () =>
+      (await sql<{ s: number }[]>`SELECT EXTRACT(EPOCH FROM expires_at - NOW())::float AS s FROM index_lease`)[0]?.s;
+
+    it("is renewed before every page, so a long pass stays held and a killed one lapses within 2 minutes", async () => {
+      setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }, { id: "p2", bytes: ink(2) }])]);
+      const seen: number[] = [];
+      vi.mocked(ocrPage).mockImplementation(async () => {
+        seen.push(await expiresIn());
+        // pretend this page took long: only 10 s are left on the lease
+        await sql`UPDATE index_lease SET expires_at = NOW() + interval '10 seconds'`;
+        return { ocr: "x" };
+      });
+      expect(await pass()).toMatchObject({ processed: 2 });
+      // page 2 started with a fresh lease, not the 10 s the first page left
+      expect(seen[0]).toBeGreaterThan(100);
+      expect(seen[1]).toBeGreaterThan(100);
+      expect(seen[1]).toBeLessThanOrEqual(120);
+      expect(await sql`SELECT * FROM index_lease`).toEqual([]);
+    });
+
+    it("never overlaps a live pass: a second call is busy while the first is mid-page", async () => {
+      setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }])]);
+      let during = 0;
+      vi.mocked(ocrPage).mockImplementation(async () => {
+        during = (await post()).status;
+        return { ocr: "x" };
+      });
+      expect(await pass()).toMatchObject({ processed: 1 });
+      expect(during).toBe(409);
+    });
+
+    it("stops with an error when the lease was lost, leaving the new holder's lease alone", async () => {
+      setLibrary([notebook("nb1", [{ id: "p1", bytes: ink(1) }, { id: "p2", bytes: ink(2) }])]);
+      vi.mocked(ocrPage).mockImplementation(async () => {
+        await sql`UPDATE index_lease SET holder = 'other'`;
+        return { ocr: "x" };
+      });
+      await expect(post()).rejects.toThrow("lease lost");
+      expect(vi.mocked(ocrPage)).toHaveBeenCalledTimes(1);
+      expect(await sql`SELECT holder FROM index_lease`).toEqual([{ holder: "other" }]);
+    });
   });
 });
 

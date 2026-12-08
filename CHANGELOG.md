@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- `/api/index` frees pdf.js pages after use and stops a pass after 40 PDF pages (scanned PDFs ran out of memory), renews a 2 minute lease before every page (a killed pass no longer blocks for 6 minutes), logs every failed page as `index_page_failed` and marks pages that fail 3 times unsupported so limited batches reach PDFs.
 - Rendered pages and OCR now show dots, full stops and decimal points (one-point strokes).
 - `/api/index` logs one JSON `console.warn` line (ids, hashes, sizes, reason code, `.rm` header version; no page text) per page it marks unsupported or restricted; `scripts/reset-unsupported.sql` clears single-failure unsupported marks so those pages are retried.
 - `read_document` and `render_page` find notebook ink at `<documentUuid>/<pageUuid>.rm`, not only a bare `<pageUuid>.rm`.

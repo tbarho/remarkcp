@@ -1,7 +1,8 @@
 import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemarkableError, renderPage, resetRemarkableClient } from "@/lib/remarkable";
-import { inkPageSize, renderPdfBackground } from "@/lib/remarkable/pdf-render";
+import { getDocumentProxy, renderPageAsImage } from "unpdf";
+import { inkPageSize, rasterizePdfPage, renderPdfBackground } from "@/lib/remarkable/pdf-render";
 import { fakeCloud } from "./fake-cloud";
 import { pngPixels } from "./png-pixels";
 import { writeLegacyRm } from "./rm-write";
@@ -77,6 +78,40 @@ describe("renderPdfBackground", () => {
     const bg = await renderPdfBackground(await pdfWithBox(300, 400, [30, 300, 60, 80]), 1);
     expect(bg).toMatchObject({ width: (300 * 226) / 72, height: (400 * 226) / 72 });
     expect(bg?.href.startsWith("data:image/png;base64,")).toBe(true);
+  });
+
+  it("renders the same pixels as before and cleans the pdf.js page up afterwards", async () => {
+    const bytes = await pdfWithBox(300, 400, [50, 50, 100, 100]);
+    const doc = await getDocumentProxy(new Uint8Array(bytes));
+    try {
+      const page = await doc.getPage(1);
+      const cleanup = vi.spyOn(page, "cleanup");
+      const bg = await rasterizePdfPage(doc, 1);
+      // 1200 px high: scale 3
+      const reference = await renderPageAsImage(doc, 1, {
+        canvasImport: () => import("@napi-rs/canvas"),
+        scale: 1200 / 400,
+      });
+      expect(bg?.href).toBe(`data:image/png;base64,${Buffer.from(reference).toString("base64")}`);
+      expect(cleanup).toHaveBeenCalledTimes(1);
+    } finally {
+      await doc.loadingTask.destroy();
+    }
+  });
+
+  it("cleans the page up when the render fails", async () => {
+    const doc = await getDocumentProxy(new Uint8Array(await pdfWithBox(300, 400, [0, 0, 10, 10])));
+    try {
+      const page = await doc.getPage(1);
+      const cleanup = vi.spyOn(page, "cleanup");
+      vi.spyOn(page, "render").mockImplementation(() => {
+        throw new Error("render failed");
+      });
+      await expect(rasterizePdfPage(doc, 1)).rejects.toThrow("render failed");
+      expect(cleanup).toHaveBeenCalledTimes(1);
+    } finally {
+      await doc.loadingTask.destroy();
+    }
   });
 
   it("caps the raster width for very wide pages", async () => {
