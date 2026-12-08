@@ -371,7 +371,7 @@ describe.skipIf(!hasDatabase)("POST /api/index", () => {
       folder("binned", "trash"),
       notebook("nb3", [{ id: "t1", bytes: ink(9) }], { parent: "binned" }),
       notebook("nb4", [{ id: "t2", bytes: ink(11) }], { parent: "trash" }),
-      { ...notebook("pdf1", [{ id: "r1", bytes: ink(13) }]), fileType: "pdf" },
+      { ...notebook("epub1", [{ id: "r1", bytes: ink(13) }]), fileType: "epub" },
     ]);
 
     const stats = await pass();

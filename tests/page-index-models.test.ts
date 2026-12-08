@@ -62,3 +62,29 @@ describe("embedText", () => {
     expect(await embedText("hi")).toBeNull();
   });
 });
+
+describe("transcribePage", () => {
+  it("asks for all printed and handwritten text, schema ocr only, and returns the usage", async () => {
+    const { transcribePage } = await import("@/lib/page-index/models");
+    vi.mocked(generateObject).mockResolvedValue({
+      object: { ocr: "hi" },
+      usage: { inputTokens: 10, outputTokens: 2 },
+    } as never);
+    const signal = AbortSignal.timeout(1000);
+    expect(await transcribePage(new Uint8Array([1]), signal)).toEqual({
+      object: { ocr: "hi" },
+      usage: { inputTokens: 10, outputTokens: 2 },
+    });
+    const args = vi.mocked(generateObject).mock.calls[0][0] as unknown as {
+      abortSignal: AbortSignal;
+      schema: { safeParse: (v: unknown) => { success: boolean } };
+      messages: { content: { type: string; text?: string }[] }[];
+    };
+    expect(args.abortSignal).toBe(signal);
+    expect(args.messages[0].content[1].text).toContain(
+      "transcribe all text on the page, printed and handwritten, verbatim",
+    );
+    expect(args.schema.safeParse({ ocr: "x" }).success).toBe(true);
+    expect(args.schema.safeParse({ summary: "x" }).success).toBe(false);
+  });
+});

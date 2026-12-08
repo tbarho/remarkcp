@@ -1,4 +1,7 @@
+import type { getDocumentProxy } from "unpdf";
 import { RemarkableError } from "./index";
+
+type PDFDocumentProxy = Awaited<ReturnType<typeof getDocumentProxy>>;
 
 const RENDER_HEIGHT = 1200;
 const MAX_RENDER_WIDTH = 2400;
@@ -20,25 +23,33 @@ export function inkPageSize(pdfWidth: number, pdfHeight: number): { width: numbe
 }
 
 // Returns null when the PDF has no such page (an inserted blank page).
+export async function rasterizePdfPage(
+  doc: PDFDocumentProxy,
+  pageNumber: number,
+): Promise<PdfBackground | null> {
+  if (pageNumber > doc.numPages) return null;
+  const { renderPageAsImage } = await import("unpdf");
+  const viewport = (await doc.getPage(pageNumber)).getViewport({ scale: 1 });
+  const scale = Math.min(RENDER_HEIGHT / viewport.height, MAX_RENDER_WIDTH / viewport.width);
+  const png = await renderPageAsImage(doc, pageNumber, {
+    canvasImport: () => import("@napi-rs/canvas"),
+    scale,
+  });
+  return {
+    href: `data:image/png;base64,${Buffer.from(png).toString("base64")}`,
+    ...inkPageSize(viewport.width, viewport.height),
+  };
+}
+
 export async function renderPdfBackground(
   pdf: Uint8Array,
   pageNumber: number,
 ): Promise<PdfBackground | null> {
-  const { getDocumentProxy, renderPageAsImage } = await import("unpdf");
-  let doc: Awaited<ReturnType<typeof getDocumentProxy>> | undefined;
+  const { getDocumentProxy } = await import("unpdf");
+  let doc: PDFDocumentProxy | undefined;
   try {
     doc = await getDocumentProxy(pdf);
-    if (pageNumber > doc.numPages) return null;
-    const viewport = (await doc.getPage(pageNumber)).getViewport({ scale: 1 });
-    const scale = Math.min(RENDER_HEIGHT / viewport.height, MAX_RENDER_WIDTH / viewport.width);
-    const png = await renderPageAsImage(doc, pageNumber, {
-      canvasImport: () => import("@napi-rs/canvas"),
-      scale,
-    });
-    return {
-      href: `data:image/png;base64,${Buffer.from(png).toString("base64")}`,
-      ...inkPageSize(viewport.width, viewport.height),
-    };
+    return await rasterizePdfPage(doc, pageNumber);
   } catch (err) {
     console.warn(
       "render_page: pdf render failed",

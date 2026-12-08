@@ -7,13 +7,46 @@ const ocrSchema = z.object({
   summary: z.string().optional(),
 });
 
+const transcribeSchema = z.object({ ocr: z.string() });
+
+export type OcrUsage = { inputTokens?: number; outputTokens?: number };
+
 export async function ocrPage(
   pngBytes: Uint8Array,
   abortSignal?: AbortSignal,
 ): Promise<{ ocr: string; summary?: string }> {
+  return (
+    await vision(
+      pngBytes,
+      ocrSchema,
+      "Return ocr (verbatim handwriting transcription) and summary (one index line plus a short layout description when the page is a sketch/diagram).",
+      abortSignal,
+    )
+  ).object;
+}
+
+// PDF pages: printed and handwritten text, no summary.
+export async function transcribePage(
+  pngBytes: Uint8Array,
+  abortSignal?: AbortSignal,
+): Promise<{ object: { ocr: string }; usage?: OcrUsage }> {
+  return vision(
+    pngBytes,
+    transcribeSchema,
+    "Return ocr: transcribe all text on the page, printed and handwritten, verbatim.",
+    abortSignal,
+  );
+}
+
+async function vision(
+  pngBytes: Uint8Array,
+  schema: z.ZodType<{ ocr: string; summary?: string }>,
+  prompt: string,
+  abortSignal?: AbortSignal,
+): Promise<{ object: { ocr: string; summary?: string }; usage?: OcrUsage }> {
   const result = await generateObject({
     model: "google/gemini-2.5-flash",
-    schema: ocrSchema,
+    schema,
     abortSignal,
     maxRetries: 1,
     messages: [
@@ -21,15 +54,12 @@ export async function ocrPage(
         role: "user",
         content: [
           { type: "image", image: pngBytes },
-          {
-            type: "text",
-            text: "Return ocr (verbatim handwriting transcription) and summary (one index line plus a short layout description when the page is a sketch/diagram).",
-          },
+          { type: "text", text: prompt },
         ],
       },
     ],
   });
-  return result.object;
+  return { object: result.object, usage: result.usage };
 }
 
 // Errors that repeat for the same page: unusable output, or the gateway

@@ -20,6 +20,7 @@ export default defineConfig({
         "lib/page-index/**/*.ts",
         "lib/remarkable/index.ts",
         "lib/remarkable/pdf.ts",
+        "lib/remarkable/pdf-ocr.ts",
         "lib/remarkable/pdf-render.ts",
         "lib/remarkable/write.ts",
         "lib/rm/index.ts",
