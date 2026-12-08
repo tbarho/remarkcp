@@ -250,9 +250,15 @@ async function indexPass(sql: Sql, limit: number, deadline: number): Promise<Sta
     const open = () => (opened ??= openPdf(pdfFile));
     try {
       // Without page ids (never opened on the device) the PDF itself says how many pages it has.
+      // The device's pageCount is used when positive; only a count of 0 or none needs a download.
       let count = 0;
       if (!ids.length && !oversize) {
-        try {
+        const declared = content.pageCount;
+        if (typeof declared === "number" && declared > 0) count = Math.min(Math.floor(declared), MAX_PDF_PAGES);
+        else if (Date.now() >= deadline) {
+          stats.documentsRemaining = pdfs.length - j;
+          return finish(false);
+        } else try {
           count = Math.min((await open()).numPages, MAX_PDF_PAGES);
         } catch (err) {
           if (!unreadablePdf(err)) {
@@ -317,13 +323,16 @@ function pdfPages(
 
 async function openPdf(file: FileEntry): Promise<PdfProxy> {
   const { getDocumentProxy } = await import("unpdf");
-  return getDocumentProxy(await withTimeout(getFile(file), PDF_DOWNLOAD_TIMEOUT_MS, "download"));
+  const bytes = await withTimeout(getFile(file), PDF_DOWNLOAD_TIMEOUT_MS, "download");
+  // A short body would look like a corrupt PDF; it is a transient download failure.
+  if (Number.isFinite(file.size) && bytes.length !== file.size) throw new Error("truncated download");
+  return getDocumentProxy(bytes);
 }
 
 // The PDF bytes arrived but cannot be opened; fails the same way every time (a download
 // timeout or 5xx has a different error and is retried).
 const unreadablePdf = (err: unknown) =>
-  err instanceof Error && ["InvalidPDFException", "PasswordException", "FormatError"].includes(err.name);
+  err instanceof Error && ["InvalidPDFException", "PasswordException"].includes(err.name);
 
 // One PDF page. Pages with a PDF text layer are stored as native text keyed by the input
 // key, with no render and no PNG. Image-only pages are rendered (PDF background plus ink,

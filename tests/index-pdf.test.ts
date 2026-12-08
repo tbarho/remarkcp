@@ -24,8 +24,14 @@ vi.mock("@/lib/remarkable", async () => {
   return { ...actual, listLibrary: vi.fn(actual.listLibrary) };
 });
 
+vi.mock("@/lib/remarkable/pdf-render", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/remarkable/pdf-render")>("@/lib/remarkable/pdf-render");
+  return { ...actual, rasterizePdfPage: vi.fn(actual.rasterizePdfPage) };
+});
+
 const { POST } = await import("@/app/api/index/route");
 const { listLibrary, readDocument, resetRemarkableClient, renderPage } = await import("@/lib/remarkable");
+const { rasterizePdfPage } = await import("@/lib/remarkable/pdf-render");
 const { transcribePage, embedText } = await import("@/lib/page-index/models");
 const { searchPages } = await import("@/lib/page-index/search");
 const { NoObjectGeneratedError } = await import("ai");
@@ -119,7 +125,9 @@ describe.skipIf(!hasDatabase)("POST /api/index over PDF documents", () => {
     process.env.REMARKCP_AUTH_SECRET = "test-secret";
     process.env.REMARKABLE_TOKEN = "device-token";
     process.env.DATABASE_URL = DATABASE_URL;
+    delete process.env.BLOB_STORE_ID;
     resetRemarkableClient();
+    vi.mocked(rasterizePdfPage).mockClear();
     vi.mocked(transcribePage).mockReset();
     vi.mocked(embedText).mockClear();
     vi.spyOn(console, "log").mockImplementation(() => {});
@@ -251,6 +259,48 @@ describe.skipIf(!hasDatabase)("POST /api/index over PDF documents", () => {
     expect(pdfGets(big, SCAN)).toHaveLength(0);
   });
 
+  it("downloads an id-less PDF only when its page count is unknown, and not at all past the deadline", async () => {
+    // a positive pageCount needs no download, however many passes run
+    const known = fakeCloud([pdfSeed({ id: TEXT, pdf: await pdfOf(["one", "two"]), content: { fileType: "pdf", pageCount: 2 } })]);
+    expect(await pass()).toMatchObject({ processed: 2, done: true });
+    expect(pdfGets(known, TEXT)).toHaveLength(1); // fetched once to read the page text
+    expect(await pass()).toMatchObject({ processed: 0, skipped: 2, done: true });
+    expect(pdfGets(known, TEXT)).toHaveLength(1);
+
+    // past the deadline an unknown count is not opened; the pages stay visible
+    resetRemarkableClient();
+    const zero = fakeCloud([pdfSeed({ id: SCAN, pdf: await pdfOf(["", "typed"]), content: { fileType: "pdf", pageCount: 0 } })]);
+    ocr("blank scan");
+    await readDocument(SCAN, "1");
+    const before = pdfGets(zero, SCAN).length;
+    const actual = await vi.importActual<typeof import("@/lib/remarkable")>("@/lib/remarkable");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.mocked(listLibrary).mockImplementationOnce(async () => {
+      const lib = await actual.listLibrary();
+      vi.setSystemTime(Date.now() + 10 * 60 * 1000);
+      return lib;
+    });
+    try {
+      expect(await pass()).toMatchObject({ processed: 0, done: false, documentsRemaining: 1 });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(pdfGets(zero, SCAN)).toHaveLength(before);
+    expect(await hidden()).toEqual([]);
+    expect(await pass()).toMatchObject({ processed: 1, skipped: 1, done: true });
+  });
+
+  it("treats a truncated PDF download as transient, not as an unreadable PDF", async () => {
+    const cloud = fakeCloud([pdfSeed({ id: SCAN, pdf: await pdfOf(["a"]), redirs: [0] })]);
+    const real = cloud.fetchMock.getMockImplementation()!;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await real(input, init);
+      return new Headers(init?.headers).get("rm-filename") === `${SCAN}.pdf` ? new Response((await res.arrayBuffer()).slice(0, 10)) : res;
+    }));
+    expect(await pass()).toMatchObject({ failed: 1, unsupported: 0 });
+    expect(await versions()).toEqual([]);
+  });
+
   it("stores a text-layer page without rendering or a PNG, keyed by its input key, and skips it without a download", async () => {
     const cloud = fakeCloud([pdfSeed({ id: TEXT, pdf: await pdfOf(["typed words", ""]), redirs: [0, 1], rm: { 0: ink(5) } })]);
     ocr("scan");
@@ -260,6 +310,8 @@ describe.skipIf(!hasDatabase)("POST /api/index over PDF documents", () => {
     expect(rows[0]).toEqual({ asset_id: `${TEXT}/${page(0)}`, sha256: rows[0].entry_hash, entry_hash: expect.stringMatching(/^pdf:/), blob_key: null });
     expect(rows[1].sha256).not.toBe(rows[1].entry_hash);
     expect(vi.mocked(transcribePage)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(rasterizePdfPage)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(rasterizePdfPage).mock.calls[0][1]).toBe(2);
     // the ink of the text page was never downloaded
     expect(cloud.requests.filter((r) => r.headers.get("rm-filename") === `${TEXT}/${page(0)}.rm`)).toHaveLength(0);
     expect(await pass()).toMatchObject({ processed: 0, skipped: 2 });
