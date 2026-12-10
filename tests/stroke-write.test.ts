@@ -315,22 +315,27 @@ describe("write_page_strokes", () => {
     };
   };
 
-  it("W11a: a lost root PUT acknowledgement that landed is verified as committed", async () => {
+  it("W11a: a lost root PUT acknowledgement that landed is verified as committed, even after a tablet write", async () => {
     const c = setup();
     const real = globalThis.fetch;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       const res = await real(input, init);
-      if (String(input) === ROOT_PUT_URL) throw new TypeError("network down");
+      if (String(input) === ROOT_PUT_URL) {
+        // the tablet syncs another document before our check
+        c.tabletWrite(OTHER, `${OTHER}.content`, '{"w":1}');
+        throw new TypeError("network down");
+      }
       return res;
     });
     const res = await write();
-    expect(res).toMatchObject({ verified: true, restored: false, attempts: 1, generation: c.state.generation, newRootHash: c.state.hash });
+    expect(res).toMatchObject({ verified: true, restored: false, restoreVerified: null, attempts: 1, generation: c.state.generation });
+    expect(res.newRootHash).not.toBe(c.state.hash);
     expect(events("committed")).toHaveLength(1);
     expect(events("verified")).toHaveLength(1);
     expect(events("error")).toHaveLength(0);
   });
 
-  it("W11c: a lost acknowledgement that did not land fails after the backed_up log", async () => {
+  it("W11c: a lost acknowledgement that did not land fails after the backed_up log, with the backupId", async () => {
     const c = setup();
     const rootBefore = c.state.hash;
     const real = globalThis.fetch;
@@ -338,10 +343,64 @@ describe("write_page_strokes", () => {
       if (String(input) === ROOT_PUT_URL) throw new TypeError("network down");
       return real(input, init);
     });
-    await expect(write()).rejects.toMatchObject({ code: "unavailable" });
+    const err = await write().catch((e) => e);
+    expect(err).toMatchObject({ code: "unavailable" });
+    expect(err.message).toContain(`; backupId ${events("backed_up")[0].backupId}`);
     expect(events("backed_up")).toHaveLength(1);
     expect(events("error")).toHaveLength(1);
     expect(c.state.hash).toBe(rootBefore);
+  });
+
+  it("W11d: when the lost-ack check itself fails the original error is rethrown and logged", async () => {
+    setup();
+    const real = globalThis.fetch;
+    let down = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === ROOT_PUT_URL) {
+        down = true;
+        return new Response("", { status: 500 });
+      }
+      if (down && String(input) === ROOT_GET_URL) throw new TypeError("still down");
+      return real(input, init);
+    });
+    await expect(write()).rejects.toMatchObject({ code: "unavailable", status: 500, message: expect.stringContaining("; backupId ") });
+    expect(events("error")).toEqual([expect.objectContaining({ backupId: events("backed_up")[0].backupId })]);
+    expect(events("verified")).toHaveLength(0);
+  });
+
+  it("W20: every post-backup error carries the backupId, foreign errors included", async () => {
+    setup();
+    vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+      const l = JSON.parse(String(line));
+      logs.push(l);
+      if (l.outcome === "committed") throw new Error("secret detail");
+    });
+    const err = await write().catch((e) => e);
+    expect(err).toBeInstanceOf(RemarkableError);
+    expect(err).toMatchObject({ code: "unavailable", message: `unexpected error; backupId ${events("backed_up")[0].backupId}` });
+    expect(err.message).not.toContain("secret");
+  });
+
+  it("W22: a restore refused because the document moved is neither restored nor restoreVerified", async () => {
+    const c = setup();
+    tamperReadBack(c, () => c.tabletWrite(DOC, RM1, tabletPage));
+    expect(await write()).toMatchObject({ verified: false, restored: false, restoreVerified: false });
+  });
+
+  it("W21: a restore whose read-back does not show it is restored but not restoreVerified", async () => {
+    const c = setup();
+    let hash = "";
+    let puts = 0;
+    let committed: { hash: string; generation: number } | undefined;
+    c.state.intercept = (req) => {
+      if (req.method === "PUT" && req.headers.get("rm-filename") === RM1) hash = sha256(req.body);
+      if (req.method === "PUT" && req.url === ROOT_PUT_URL) puts++;
+      if (req.method === "GET" && req.url === ROOT_GET_URL && puts === 1) committed ??= { hash: c.state.hash, generation: c.state.generation };
+      if (req.method === "GET" && req.url === ROOT_GET_URL && puts === 2) return Response.json(committed);
+      if (req.method === "GET" && hash && req.url.endsWith(`/${hash}`)) return new Response("tampered");
+      return undefined;
+    };
+    expect(await write()).toMatchObject({ verified: false, restored: true, restoreVerified: false });
   });
 
   it("W17: layer existing (default) appends only line blocks under the last line's parent", async () => {
@@ -386,7 +445,7 @@ describe("write_page_strokes", () => {
       logs.push(l);
       if (l.outcome === "backed_up") clock = t0 + 151_000;
     });
-    await expect(write()).rejects.toMatchObject({ code: "unavailable", message: "deadline; nothing committed" });
+    await expect(write()).rejects.toMatchObject({ code: "unavailable", message: expect.stringContaining("deadline; nothing committed; backupId ") });
     expect(c.puts()).toHaveLength(0);
     expect(events("deadline")).toEqual([expect.objectContaining({ backupId: events("backed_up")[0].backupId })]);
   });
@@ -423,7 +482,7 @@ describe("write_page_strokes", () => {
     const otherLine = line(c, OTHER);
     tamperReadBack(c);
     const res = await write();
-    expect(res).toMatchObject({ verified: false, restored: true, reason: "error", nonWhiteAfter: null });
+    expect(res).toMatchObject({ verified: false, restored: true, restoreVerified: true, reason: "error", nonWhiteAfter: null });
     expect(line(c, DOC)).toEqual(lineBefore);
     expect(line(c, OTHER)).toEqual(otherLine);
     expect(events("verify_failed")).toHaveLength(1);
@@ -461,7 +520,7 @@ describe("write_page_strokes", () => {
       return undefined;
     };
     const res = await write();
-    expect(res).toMatchObject({ verified: false, restored: false, reason: "doc_changed", prefixIdentical: false });
+    expect(res).toMatchObject({ verified: false, restored: false, restoreVerified: null, reason: "doc_changed", prefixIdentical: false });
     expect(rootPuts(c)).toHaveLength(1);
     expect(c.file(DOC, RM1).equals(tabletPage)).toBe(true);
     expect(logs.filter((l) => l.reason === "doc_changed")).toHaveLength(1);
@@ -473,7 +532,7 @@ describe("write_page_strokes", () => {
       c.state.conflicts = 2;
     });
     const res = await write();
-    expect(res).toMatchObject({ verified: false, restored: false });
+    expect(res).toMatchObject({ verified: false, restored: false, restoreVerified: null });
     expect(events("restore_failed")).toHaveLength(1);
   });
 

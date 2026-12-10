@@ -216,6 +216,13 @@ async function verify(id: string, pageId: string, docHash: string, b: Built, new
   return { ok, prefixIdentical, nonWhiteAfter };
 }
 
+// Every failure after the backup names it, so the caller has an undo handle.
+function withBackupId(err: unknown, backupId: string): RemarkableError {
+  const suffix = `; backupId ${backupId}`;
+  if (err instanceof RemarkableError) return new RemarkableError(err.code, err.status, err.message + suffix);
+  return new RemarkableError("unavailable", 0, "unexpected error" + suffix);
+}
+
 export async function writePageStrokes(input: WriteInput) {
   const { id, page } = input;
   const started = Date.now();
@@ -239,70 +246,84 @@ export async function writePageStrokes(input: WriteInput) {
     const built = await build(snap, ref.rm.id, text, input);
     const { backupId } = await saveBackup(snap);
     log("backed_up", { backupId });
-    if (Date.now() - started > DEADLINE_MS) {
-      log("deadline", { backupId });
-      throw new RemarkableError("unavailable", 0, "deadline; nothing committed");
-    }
-    const newPageHash = sha256(built.next);
-    const rmEntry = await putBlob(ref.rm.id, built.next);
-    const doc = await putDocument(id, snap.files.map((f) => (f.id === ref.rm!.id ? rmEntry : f)), snap.schema);
-    const { hash: newRootHash } = await putBlob(
-      "root.docSchema",
-      rootIndex(root0.entries.map((e) => (e.id === id ? doc : e))),
-    );
-    // root and page must still be what this attempt read; a page change moves the root hash
-    if ((await rootHead()).hash !== root0.hash) {
-      log("root_changed", { backupId });
-      continue;
-    }
-    let generation: number | null;
     try {
-      generation = await putRoot(newRootHash, root0.generation);
-    } catch (err) {
-      // a lost acknowledgement: the root may hold our write already
-      const head = await rootHead();
-      if (head.hash !== newRootHash) {
-        log("error", { backupId });
-        throw err;
+      if (Date.now() - started > DEADLINE_MS) {
+        log("deadline", { backupId });
+        throw new RemarkableError("unavailable", 0, "deadline; nothing committed");
       }
-      generation = head.generation;
-    }
-    if (generation === null) {
-      log("conflict_412", { backupId });
-      continue;
-    }
-    log("committed", { backupId, newPageHash, newRootHash, generation });
-    const v = await verify(id, ref.pageId, doc.hash, built, newPageHash);
-    log(v.ok ? "verified" : "verify_failed", { backupId, reason: v.reason, newPageHash, generation });
-    let restored = false;
-    if (!v.ok && v.reason !== "doc_changed") {
+      const newPageHash = sha256(built.next);
+      const rmEntry = await putBlob(ref.rm.id, built.next);
+      const doc = await putDocument(id, snap.files.map((f) => (f.id === ref.rm!.id ? rmEntry : f)), snap.schema);
+      const { hash: newRootHash } = await putBlob(
+        "root.docSchema",
+        rootIndex(root0.entries.map((e) => (e.id === id ? doc : e))),
+      );
+      // root and page must still be what this attempt read; a page change moves the root hash
+      if ((await rootHead()).hash !== root0.hash) {
+        log("root_changed", { backupId });
+        continue;
+      }
+      let generation: number | null;
       try {
-        restored = (await restoreDocument(backupId, { expectDocHash: doc.hash })).restored;
-      } catch {
-        log("restore_failed", { backupId });
+        generation = await putRoot(newRootHash, root0.generation);
+      } catch (err) {
+        // a lost acknowledgement: only our write can give this document our docSchema hash
+        let landed: number | null = null;
+        try {
+          const now = await loadRoot();
+          if (now.entries.find((e) => e.id === id)?.hash === doc.hash) landed = now.generation;
+        } catch {
+          // the check failed too; the original error is what is reported
+        }
+        if (landed === null) {
+          log("error", { backupId });
+          throw err;
+        }
+        generation = landed;
       }
+      if (generation === null) {
+        log("conflict_412", { backupId });
+        continue;
+      }
+      log("committed", { backupId, newPageHash, newRootHash, generation });
+      const v = await verify(id, ref.pageId, doc.hash, built, newPageHash);
+      log(v.ok ? "verified" : "verify_failed", { backupId, reason: v.reason, newPageHash, generation });
+      let restored = false;
+      let restoreVerified: boolean | null = null;
+      if (!v.ok && v.reason !== "doc_changed") {
+        try {
+          const r = await restoreDocument(backupId, { expectDocHash: doc.hash });
+          restored = r.restored;
+          restoreVerified = r.restored ? r.verified !== false : false;
+        } catch {
+          log("restore_failed", { backupId });
+        }
+      }
+      return {
+        backupId,
+        pageId: ref.pageId,
+        attempts: attempt,
+        originalStrokes: built.parsed.strokes.length,
+        newStrokes: built.added,
+        totalStrokes: built.parsed.strokes.length + built.added,
+        prefixIdentical: v.prefixIdentical,
+        oldPageHash,
+        newPageHash,
+        oldRootHash: root0.hash,
+        newRootHash,
+        generation,
+        nonWhiteBefore: built.nonWhiteBefore,
+        nonWhiteAfter: v.nonWhiteAfter,
+        verified: v.ok,
+        reason: v.reason,
+        restored,
+        restoreVerified,
+        layer: built.layer,
+        bbox: built.bbox,
+      };
+    } catch (err) {
+      throw withBackupId(err, backupId);
     }
-    return {
-      backupId,
-      pageId: ref.pageId,
-      attempts: attempt,
-      originalStrokes: built.parsed.strokes.length,
-      newStrokes: built.added,
-      totalStrokes: built.parsed.strokes.length + built.added,
-      prefixIdentical: v.prefixIdentical,
-      oldPageHash,
-      newPageHash,
-      oldRootHash: root0.hash,
-      newRootHash,
-      generation,
-      nonWhiteBefore: built.nonWhiteBefore,
-      nonWhiteAfter: v.nonWhiteAfter,
-      verified: v.ok,
-      reason: v.reason,
-      restored,
-      layer: built.layer,
-      bbox: built.bbox,
-    };
   }
   logWrite({ tool: "write_page_strokes", docId: id, outcome: "gave_up" });
   throw new RemarkableError("unavailable", 412, "generation conflict; nothing committed after 3 attempts");
