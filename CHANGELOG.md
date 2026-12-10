@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- `write_page_strokes` no longer refuses pages whose author block lacks the notebook's first content uuid: it falls back to the author of the page's highest line id (PR 210 allocate_ids restricted to line item ids, plus a registered-author check), requires it to be >= 1 and registered when an author block exists, and reports `authorSource` (`content` or `lines`). The refusal adds counts and flags only.
 - `/api/index` frees pdf.js pages after use and stops a pass after 40 PDF pages (scanned PDFs ran out of memory), renews a 2 minute lease before every page (a killed pass no longer blocks for 6 minutes), logs every failed page as `index_page_failed` and marks pages that fail 3 times with a page-specific error unsupported so limited batches reach PDFs (cloud, download, model, Blob/Postgres and render errors are not counted; a PDF that cannot be opened is skipped for the pass; `scripts/reset-unsupported.sql` has an opt-in block to retry pages counted by mistake); a counted or model failure no longer hides a page's earlier text, and a pass that loses its lease returns 409.
 - Rendered pages and OCR now show dots, full stops and decimal points (one-point strokes).
 - `/api/index` logs one JSON `console.warn` line (ids, hashes, sizes, reason code, `.rm` header version; no page text) per page it marks unsupported or restricted; `scripts/reset-unsupported.sql` clears single-failure unsupported marks so those pages are retried.

@@ -145,6 +145,9 @@ export type Scan = {
   hasRootGroup: boolean;
   // parent of the last line block, PR 210 find_target_layer
   lastLineParent?: Id;
+  // max id by (part1, part2) over the line item ids: PR 210 allocate_ids restricted to line items
+  maxLineId?: Id;
+  hasAuthorBlock: boolean;
   paper: { w: number; h: number } | null;
 };
 
@@ -186,7 +189,7 @@ export function scanV6(bytes: Uint8Array): Scan {
   if (bytes.length < HEADER_LEN || !HEADER.test(Buffer.from(bytes.subarray(0, HEADER_LEN)).toString("latin1"))) {
     fail("unsupported");
   }
-  const scan: Scan = { authors: new Map(), maxCounter: 0, hasRootGroup: false, paper: null };
+  const scan: Scan = { authors: new Map(), maxCounter: 0, hasRootGroup: false, hasAuthorBlock: false, paper: null };
   const see = ([, n]: Id) => {
     scan.maxCounter = Math.max(scan.maxCounter, n);
   };
@@ -200,6 +203,7 @@ export function scanV6(bytes: Uint8Array): Scan {
     if (unknown !== 0 || min > current || !KNOWN.has(type)) fail("unsupported");
     const body = new Cur(cur.bytes(size));
     if (type === 0x09) {
+      scan.hasAuthorBlock = true;
       const n = body.varuint();
       for (let i = 0; i < n; i++) {
         const entry = body.sub(0);
@@ -242,9 +246,15 @@ export function scanV6(bytes: Uint8Array): Scan {
           if (index === 5) deleted = n;
         },
       );
+      if (type === 0x05 && seen.length < 2) fail("unsupported");
       // a deleted run k > 0 covers ids id .. id + k - 1
       if (deleted > 0) see([seen[1][0], seen[1][1] + deleted - 1]);
-      if (type === 0x05) scan.lastLineParent = seen[0];
+      if (type === 0x05) {
+        scan.lastLineParent = seen[0];
+        const [a, b] = seen[1];
+        const max = scan.maxLineId;
+        if (!max || a > max[0] || (a === max[0] && b > max[1])) scan.maxLineId = [a, b];
+      }
     } else {
       let node: Id | undefined;
       walk(body, (id) => {

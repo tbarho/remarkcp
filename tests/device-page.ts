@@ -36,6 +36,9 @@ export function devicePage(
   opts: {
     uuid?: string;
     author?: number;
+    // author part of the stroke line ids
+    lineAuthor?: number;
+    noAuthorBlock?: boolean;
     strokes?: Pt[][];
     paper?: [number, number];
     text?: string;
@@ -52,7 +55,7 @@ export function devicePage(
   const [w, h] = opts.paper ?? [1404, 1872];
   const parts = [
     HEADER,
-    block(0x09, 1, Buffer.concat([varuint(1), sub(0, entry)])),
+    ...(opts.noAuthorBlock ? [] : [block(0x09, 1, Buffer.concat([varuint(1), sub(0, entry)]))]),
     block(0x00, 1, Buffer.concat([taggedId(1, [1, 1]), taggedBool(2, true)])),
     block(0x0a, 1, Buffer.concat([taggedU32(1, 1), taggedU32(2, 2), taggedBool(3, false)])),
     block(0x0d, 1, Buffer.concat([sub(1, Buffer.concat([taggedId(1, [0, 0]), taggedId(2, [0, 11])])), sub(5, Buffer.concat([u32(w), u32(h)]))])),
@@ -71,7 +74,7 @@ export function devicePage(
         sub(6, Buffer.concat([u8(2), taggedId(2, [0, 11])])),
       ]),
     ),
-    ...(opts.strokes ?? []).map((pts, i) => lineBlock([0, 11], [1, 20 + i], pts)),
+    ...(opts.strokes ?? []).map((pts, i) => lineBlock([0, 11], [opts.lineAuthor ?? 1, 20 + i], pts)),
     ...(opts.text ? [writeRm({ paragraphs: [{ text: opts.text }] }).subarray(HEADER.length) as Buffer] : []),
     ...(opts.extra ?? []),
   ];
