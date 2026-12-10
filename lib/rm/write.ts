@@ -145,7 +145,7 @@ export type Scan = {
   hasRootGroup: boolean;
   // parent of the last line block, PR 210 find_target_layer
   lastLineParent?: Id;
-  // max id by (part1, part2) over the line items, PR 210 allocate_ids
+  // max id by (part1, part2) over the line item ids: PR 210 allocate_ids restricted to line items
   maxLineId?: Id;
   hasAuthorBlock: boolean;
   paper: { w: number; h: number } | null;
@@ -246,6 +246,7 @@ export function scanV6(bytes: Uint8Array): Scan {
           if (index === 5) deleted = n;
         },
       );
+      if (type === 0x05 && seen.length < 2) fail("unsupported");
       // a deleted run k > 0 covers ids id .. id + k - 1
       if (deleted > 0) see([seen[1][0], seen[1][1] + deleted - 1]);
       if (type === 0x05) {

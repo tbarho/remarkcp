@@ -111,8 +111,8 @@ const authorShape = z.looseObject({
 });
 
 // The tablet's own author: first cPages.uuids entry, registered in the page's author block.
-// Otherwise PR 210 parity: the author of the page's highest line id, which must be a real
-// author (>= 1) and registered when the page has an author block.
+// Otherwise the author of the page's highest line item id: PR 210 allocate_ids restricted to
+// line item ids, plus a registered-author check (>= 1, and registered when an author block exists).
 function authorFor(scan: Scan, content: Record<string, unknown>): { author: number; source: "content" | "lines" } {
   const parsed = authorShape.safeParse(content);
   if (parsed.success) {

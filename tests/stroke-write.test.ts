@@ -3,7 +3,7 @@ import { RemarkableError, renderPage, resetRemarkableClient } from "@/lib/remark
 import { assertAllowed, backupDocument, restoreDocument, strokeWriteIds } from "@/lib/remarkable/backup";
 import { writePageStrokes } from "@/lib/remarkable/stroke-write";
 import { parseRm } from "@/lib/rm";
-import { encodeLinesAppend } from "@/lib/rm/write";
+import { block, encodeLinesAppend, lineBlock, sub, taggedId, taggedU32 } from "@/lib/rm/write";
 import { nonWhitePixels } from "@/lib/rm/png";
 import { ROOT_GET_URL, ROOT_PUT_URL, fakeCloud, sha256, type Seed } from "./fake-cloud";
 import { blobCalls, blobFail, blobHook, blobStore, resetBlob } from "./fake-blob";
@@ -414,6 +414,46 @@ describe("write_page_strokes", () => {
     const mine = parseRm(c.file(DOC, RM1)).strokes.slice(2);
     const rebuilt = encodeLinesAppend([0, 11], 2, 22, mine.map((st) => st.points.map((p) => ({ x: p.x, y: p.y }))));
     expect(c.file(DOC, RM1).subarray(orig.length).toString("hex")).toBe(rebuilt.toString("hex"));
+  });
+
+  it("W16d: the line author is the max by (part1, part2), not the last, first or highest part2", async () => {
+    const content = { fileType: "notebook", cPages: { pages: [{ id: PAGE1, idx: { value: "a" } }], uuids: [{ first: AUTHOR, second: 1 }] } };
+    const pt = bar(0, 8, 0);
+    // ids [1,21] [2,20] [2,5] [1,22]: the max is [2,20]; the last line, the first line and the highest part2 all say author 1
+    const extra = [lineBlock([0, 11], [1, 21], pt), lineBlock([0, 11], [2, 20], pt), lineBlock([0, 11], [2, 5], pt), lineBlock([0, 11], [1, 22], pt)];
+    const c = setup({ content, pages: { [PAGE1]: devicePage({ uuid: OTHER, author: 2, extra }) } });
+    const orig = Buffer.from(c.file(DOC, RM1));
+    const before = parseRm(orig).strokes.length;
+    expect(await write()).toMatchObject({ authorSource: "lines", verified: true });
+    const mine = parseRm(c.file(DOC, RM1)).strokes.slice(before);
+    const rebuilt = encodeLinesAppend([0, 11], 2, 23, mine.map((st) => st.points.map((p) => ({ x: p.x, y: p.y }))));
+    expect(c.file(DOC, RM1).subarray(orig.length).toString("hex")).toBe(rebuilt.toString("hex"));
+  });
+
+  it("W16e: a deleted line block counts for the line author", async () => {
+    const content = { fileType: "notebook", cPages: { pages: [{ id: PAGE1, idx: { value: "a" } }], uuids: [{ first: AUTHOR, second: 1 }] } };
+    // deleted run of 3 starting at [2,30]; the only live line is [1,21]
+    const deleted = block(
+      0x05,
+      2,
+      Buffer.concat([taggedId(1, [0, 11]), taggedId(2, [2, 30]), taggedId(3, [0, 0]), taggedId(4, [0, 0]), taggedU32(5, 3)]),
+    );
+    const c = setup({ content, pages: { [PAGE1]: devicePage({ uuid: OTHER, author: 2, lineAuthor: 1, strokes: [bar(0, 8, 0)], extra: [deleted] }) } });
+    const orig = Buffer.from(c.file(DOC, RM1));
+    const before = parseRm(orig).strokes.length;
+    expect(await write()).toMatchObject({ authorSource: "lines", verified: true });
+    const mine = parseRm(c.file(DOC, RM1)).strokes.slice(before);
+    const rebuilt = encodeLinesAppend([0, 11], 2, 33, mine.map((st) => st.points.map((p) => ({ x: p.x, y: p.y }))));
+    expect(c.file(DOC, RM1).subarray(orig.length).toString("hex")).toBe(rebuilt.toString("hex"));
+  });
+
+  it("W16f: a mismatched content second still writes as the registered line author; a line block without an item id is unsupported", async () => {
+    const content = { fileType: "notebook", cPages: { pages: [{ id: PAGE1, idx: { value: "a" } }], uuids: [{ first: AUTHOR, second: 2 }] } };
+    setup({ content, pages: { [PAGE1]: devicePage({ strokes: [bar(0, 8, 0)] }) } });
+    expect(await write()).toMatchObject({ authorSource: "lines", verified: true });
+    const broken = block(0x05, 2, taggedId(1, [0, 11]));
+    setup({ pages: { [PAGE1]: devicePage({ extra: [broken] }) } });
+    await expect(write()).rejects.toMatchObject({ message: "unsupported page" });
   });
 
   it("W16c: no author block and line author 1 writes as author 1; the content uuid wins when registered", async () => {
