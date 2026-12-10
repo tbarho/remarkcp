@@ -475,6 +475,7 @@ export async function checkConnection(): Promise<{
 
 const PAGE_CAP = 20;
 const OCR_CONCURRENCY = 4;
+const STORED_OCR_TIMEOUT_MS = 3000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_BLOB = 50 * 1024 * 1024;
 // Source PDF blobs are routinely larger than ink files. 200 MiB fits a Vercel
@@ -802,17 +803,34 @@ export async function readDocument(
 
     // Notebook handwriting: the ocr layer /api/index stored for these exact .rm bytes.
     // Read only; a page edited since the last index pass has a new hash and no text yet.
+    // Page ids that are not UUIDs are never indexed (same rule as /api/index).
     const indexed = selected.flatMap((n, i) => {
       const sha256 = parsedPages[i].sha256;
-      return sha256 ? [{ i, assetId: `${id}/${ids[n - 1].id}`, sha256 }] : [];
+      const pageId = ids[n - 1]?.id;
+      return sha256 && pageId && UUID.test(pageId) ? [{ i, assetId: `${id}/${pageId}`, sha256 }] : [];
     });
     const indexSql = indexed.length > 0 ? getSql() : null;
     if (indexSql) {
+      // Bounded: an unreachable database must not stall a read that only wants extra text.
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const stored = await storedOcr(indexSql, indexed);
+        const stored = await Promise.race([
+          storedOcr(indexSql, indexed.map(({ assetId, sha256 }) => ({ assetId, sha256 }))),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(Object.assign(new Error("timeout"), { name: "TimeoutError" })),
+              STORED_OCR_TIMEOUT_MS,
+            );
+            timer.unref();
+          }),
+        ]);
         for (const { i, assetId } of indexed) ocrByIndex.set(i, stored.get(assetId) ?? "");
       } catch (err) {
         console.warn("read_document: stored ocr lookup failed", err instanceof Error ? err.name : "unknown");
+        // Unknown is not blank: report it like a failed PDF page OCR.
+        for (const { i } of indexed) ocrByIndex.set(i, null);
+      } finally {
+        clearTimeout(timer);
       }
     }
     const ocrFailed = [...ocrByIndex.values()].some((text) => text === null);

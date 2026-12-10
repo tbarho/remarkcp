@@ -15,6 +15,12 @@ vi.mock("@/lib/page-index/models", async (orig) => ({
   embedText: vi.fn(async () => null),
 }));
 
+vi.mock("@vercel/blob", () => ({
+  put: vi.fn(async () => ({ url: "https://blob.invalid/x" })),
+  del: vi.fn(async () => undefined),
+}));
+
+const { POST } = await import("@/app/api/index/route");
 const { getSql, putLayers, putVersion, restrictVersion, storedOcr } = await import("@/lib/page-index");
 const { transcribePage, ocrPage, embedText } = await import("@/lib/page-index/models");
 
@@ -66,6 +72,7 @@ afterEach(() => {
   delete process.env.REMARKABLE_TOKEN;
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+  delete process.env.REMARKCP_AUTH_SECRET;
   vi.restoreAllMocks();
 });
 
@@ -81,10 +88,6 @@ describe("read_document notebook handwriting from the page index", () => {
       { page: 3, text: "", source: undefined },
     ]);
     expect(storedOcr).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(storedOcr).mock.calls[0][1]).toEqual([
-      { i: 0, assetId: asset(0), sha256: sha(ink) },
-      { i: 1, assetId: asset(1), sha256: sha(inkEdited) },
-    ]);
     // read only: no model call, nothing written
     expect(transcribePage).not.toHaveBeenCalled();
     expect(ocrPage).not.toHaveBeenCalled();
@@ -124,7 +127,7 @@ describe("read_document notebook handwriting from the page index", () => {
     await indexed(1, ink, "second page");
     seed([typed, ink]);
     expect(await pages("2")).toEqual([{ page: 2, text: "second page", source: "ocr" }]);
-    expect(vi.mocked(storedOcr).mock.calls[0][1]).toEqual([{ i: 0, assetId: asset(1), sha256: sha(ink) }]);
+    expect(storedOcr).toHaveBeenCalledTimes(1);
   });
 
   it("returns typed text without a database", async () => {
@@ -141,7 +144,7 @@ describe("read_document notebook handwriting from the page index", () => {
     seed([typed]);
     const doc = await readDocument(DOC);
     expect(doc.pages.map(({ text, source }) => ({ text, source }))).toEqual([{ text: "Typed line", source: undefined }]);
-    expect(doc.message).toBeUndefined();
+    expect(doc.message).toBe("some pages could not be OCRed");
     expect(warn.mock.calls).toEqual([["read_document: stored ocr lookup failed", "PostgresError"]]);
   });
 
@@ -163,5 +166,80 @@ describe("read_document notebook handwriting from the page index", () => {
       await sql`ALTER TABLE page_text_layers_away RENAME TO page_text_layers`;
     }
     expect(warn.mock.calls).toEqual([["read_document: stored ocr lookup failed", "PostgresError"]]);
+  });
+
+  it("reports a failed lookup as unknown, not blank, for a page with only ink", async () => {
+    vi.mocked(storedOcr).mockRejectedValueOnce(new Error("down"));
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    seed([ink]);
+    const doc = await readDocument(DOC);
+    expect(doc.pages.map(({ text }) => text)).toEqual([""]);
+    expect(doc.message).toBe("some pages could not be OCRed");
+  });
+
+  it("gives up on a lookup that takes over 3 s and still returns typed text", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(storedOcr).mockReturnValueOnce(new Promise(() => {}));
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      seed([typed]);
+      const read = readDocument(DOC);
+      await vi.advanceTimersByTimeAsync(3000);
+      const doc = await read;
+      expect(doc.pages.map(({ text }) => text)).toEqual(["Typed line"]);
+      expect(doc.message).toBe("some pages could not be OCRed");
+      expect(warn.mock.calls).toEqual([["read_document: stored ocr lookup failed", "TimeoutError"]]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears the timer after a fast lookup", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await indexed(0, ink, "quick");
+      seed([ink]);
+      expect(await pages()).toEqual([{ page: 1, text: "quick", source: "ocr" }]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not look up pages whose id is not a UUID", async () => {
+    fakeCloud([
+      {
+        id: DOC,
+        meta: { visibleName: "Journal", type: "DocumentType", parent: "" },
+        files: {
+          [`${DOC}.content`]: JSON.stringify({
+            fileType: "notebook",
+            cPages: { pages: [{ id: "not-a-uuid", idx: { value: "a" } }] },
+          }),
+          [`${DOC}/not-a-uuid.rm`]: ink,
+        },
+      },
+    ]);
+    expect(await pages()).toEqual([{ page: 1, text: "", source: undefined }]);
+    expect(storedOcr).not.toHaveBeenCalled();
+  });
+
+  it("returns what /api/index stored, and nothing once the page bytes change", async () => {
+    vi.mocked(ocrPage).mockResolvedValue({ ocr: "hand words" });
+    process.env.REMARKCP_AUTH_SECRET = "test-secret";
+    seed([ink]);
+    const res = await POST(
+      new Request("http://localhost/api/index", {
+        method: "POST",
+        headers: { authorization: "Bearer test-secret", "content-type": "application/json" },
+      }),
+    );
+    expect(res.status).toBe(200);
+    expect(ocrPage).toHaveBeenCalledTimes(1);
+    expect(await pages()).toEqual([{ page: 1, text: "hand words", source: "ocr" }]);
+
+    seed([inkEdited]);
+    expect(await pages()).toEqual([{ page: 1, text: "", source: undefined }]);
   });
 });

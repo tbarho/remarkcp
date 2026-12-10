@@ -338,7 +338,8 @@ export async function syncVisibility(
 }
 
 // Stored ocr layer text per asset id for the exact page bytes given (sha256 per asset).
-// Restricted versions have no text. Read only.
+// Restricted versions have no text. Read only. Ignores page_assets.hidden (unlike search_pages):
+// the caller named the document, and the sha256 match proves the text is current.
 export async function storedOcr(
   sql: Sql,
   pages: { assetId: string; sha256: string }[],
