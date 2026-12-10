@@ -380,10 +380,15 @@ const clamp01 = (x: number): number => Math.min(1, Math.max(0, x));
 // Per-point inputs in rmscene units: width / 4 is the drawn width, which already includes the selected size.
 function mean(points: RmPoint[], f: (w: number, p: number, s: number, tilt: number) => number): number {
   let sum = 0;
+  let n = 0;
   for (const pt of points) {
-    sum += f(pt.width / 4, pt.pressure / 255, pt.speed / 4, (pt.direction * 2 * Math.PI) / 255);
+    const v = f(pt.width / 4, pt.pressure / 255, pt.speed / 4, (Math.abs(pt.direction) * 2 * Math.PI) / 255);
+    // a non-finite point is skipped so it cannot poison the stroke's width
+    if (!Number.isFinite(v)) continue;
+    sum += v;
+    n++;
   }
-  return sum / points.length;
+  return sum / n;
 }
 
 // Widths follow rmc writing_tools.py (page units, one width per stroke: the mean over its points).

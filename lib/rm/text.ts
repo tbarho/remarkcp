@@ -84,30 +84,32 @@ function prefix(style: number, counter: number): string {
   }
 }
 
-// Greedy wrap at spaces; a word wider than the limit is broken by characters.
-function wrap(text: string, limit: number, size: number, bold: boolean): string[] {
-  const rows: string[] = [];
+// Greedy wrap at spaces; a word wider than the limit is broken by characters. Rows are yielded so callers can stop early.
+function* wrap(text: string, limit: number, size: number, bold: boolean): Generator<string> {
   let cur = "";
-  for (const [i, first] of text.split(" ").entries()) {
-    let word = first;
+  for (const [i, word] of text.split(" ").entries()) {
     const joined = i ? `${cur} ${word}` : word;
     if (measure(joined, size, bold) <= limit) {
       cur = joined;
       continue;
     }
-    if (cur) rows.push(cur);
-    const chars = [...word];
-    while (chars.length > 1 && measure(word, size, bold) > limit) {
-      let k = 1;
-      while (measure(chars.slice(0, k + 1).join(""), size, bold) <= limit) k++;
-      rows.push(chars.slice(0, k).join(""));
-      chars.splice(0, k);
-      word = chars.join("");
+    if (cur) yield cur;
+    // running sum: each character is measured once
+    let row = "";
+    let sum = 0;
+    for (const ch of word) {
+      const a = advance(ch, bold);
+      if (row && ((sum + a) / UPEM) * size > limit) {
+        yield row;
+        row = "";
+        sum = 0;
+      }
+      row += ch;
+      sum += a;
     }
-    cur = word;
+    cur = row;
   }
-  rows.push(cur);
-  return rows;
+  yield cur;
 }
 
 // Baselines in page units (x centred on 0, y down). Lines below maxY are dropped.
@@ -125,7 +127,8 @@ export function layoutRootText(t: RmText, maxY = DEFAULT_MAX_Y): TextLine[] {
     const x = t.x + indent;
     for (const text of wrap(prefix(para.style, counter) + para.text, t.width - indent, size, bold)) {
       y += lineHeight;
-      if (y <= maxY) out.push({ x, y, size, bold, text, width: measure(text, size, bold) });
+      if (y > maxY) return out;
+      out.push({ x, y, size, bold, text, width: measure(text, size, bold) });
     }
   }
   return out;

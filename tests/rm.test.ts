@@ -554,6 +554,13 @@ describe("strokesToSvg pen styles", () => {
     expect(penStyle({ tool: 18, color: "black", thickness: 1, points: [{ ...p, width: 120 }, { ...p, width: 120 }] })!.width).toBe(30);
   });
 
+  it("keeps a pencil stroke visible with a negative direction or a NaN point", () => {
+    const neg = penStyle({ tool: 14, color: "black", thickness: 2, points: [{ ...busy, direction: -32 }] })!;
+    expect(neg.width).toBeCloseTo(4.77602, 4);
+    const mixed = penStyle({ tool: 14, color: "black", thickness: 2, points: [busy, { ...busy, pressure: NaN }] })!;
+    expect(mixed.width).toBeCloseTo(4.77602, 4);
+  });
+
   it("caps pencil width at 10 times the thickness and keeps opacity from pressure", () => {
     expect(penStyle({ tool: 14, color: "black", thickness: 1, points: [{ ...p, width: 400 }] })!.width).toBe(10);
     const hard = penStyle({ tool: 14, color: "black", thickness: 1, points: [{ ...p, pressure: 255 }] })!;

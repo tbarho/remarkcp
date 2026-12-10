@@ -7,6 +7,15 @@ const doc = (paragraphs: RmText["paragraphs"], width = 936): RmText => ({ x: -46
 const plain = (text: string) => ({ style: 1, text });
 
 describe("layoutRootText", () => {
+  it("lays out a 300k character word without spaces quickly and cuts at maxY", () => {
+    const t0 = performance.now();
+    const lines = layoutRootText(doc([plain("W".repeat(300_000))]));
+    expect(performance.now() - t0).toBeLessThan(1000);
+    expect(lines.length).toBeGreaterThan(10);
+    expect(lines.every((l) => l.width <= 936)).toBe(true);
+  });
+
+
   it("puts the first body baseline at pos_y - 18 and steps by the paragraph's line height", () => {
     const lines = layoutRootText(
       doc([plain("a"), { style: 0, text: "b" }, { style: 2, text: "H" }, { style: 3, text: "s" }, { style: 4, text: "x" }, plain("z")]),

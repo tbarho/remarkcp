@@ -43,9 +43,17 @@ function fontBuffers(): Promise<Uint8Array[]> {
 // Opens the SVG fitted to the output caps; the caller frees it.
 async function fitted(svg: string): Promise<InstanceType<typeof Resvg>> {
   await wasm();
-  const font = svg.includes("<text")
-    ? { loadSystemFonts: false, fontBuffers: await fontBuffers(), defaultFontFamily: "Liberation Sans" }
-    : { loadSystemFonts: false };
+  let font: { loadSystemFonts: boolean; fontBuffers?: Uint8Array[]; defaultFontFamily?: string } = {
+    loadSystemFonts: false,
+  };
+  if (svg.includes("<text")) {
+    // a missing font costs the typed text, not the ink
+    try {
+      font = { loadSystemFonts: false, fontBuffers: await fontBuffers(), defaultFontFamily: "Liberation Sans" };
+    } catch (err) {
+      console.warn("render: fonts unavailable", (err as Error).name);
+    }
+  }
   const open = (fitTo: { mode: "height" | "width"; value: number }) => new Resvg(svg, { fitTo, font });
   let resvg = open({ mode: "height", value: MAX_HEIGHT });
   const ratio = resvg.width / resvg.height;

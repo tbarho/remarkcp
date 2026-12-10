@@ -14,8 +14,15 @@ describe("typed text fonts", () => {
     vi.doMock("node:fs/promises", () => ({ ...real, readFile }));
     vi.resetModules();
     const { nonWhitePixels } = await import("@/lib/rm/png");
-    await expect(nonWhitePixels(textSvg("Liberation Sans"))).rejects.toThrow("disk");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    // the failed load costs the typed text only: the ink still renders
+    const inked = textSvg("Liberation Sans").replace("</svg>", '<rect x="0" y="0" width="30" height="30" fill="black"/></svg>');
+    const first = await nonWhitePixels(inked);
+    expect(first).toBeGreaterThan(200);
+    expect(warn).toHaveBeenCalledWith("render: fonts unavailable", "Error");
+    warn.mockRestore();
     expect(await nonWhitePixels(textSvg("Liberation Sans"))).toBeGreaterThan(200);
+    expect(await nonWhitePixels(inked)).toBeGreaterThan(first);
     // read once per process: a third render reads no font file again
     const reads = readFile.mock.calls.length;
     await nonWhitePixels(textSvg("Liberation Sans"));
