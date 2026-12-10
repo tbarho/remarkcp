@@ -336,3 +336,20 @@ export async function syncVisibility(
     `;
   }
 }
+
+// Stored ocr layer text per asset id for the exact page bytes given (sha256 per asset).
+// Restricted versions have no text. Read only. Ignores page_assets.hidden (unlike search_pages):
+// the caller named the document, and the sha256 match proves the text is current.
+export async function storedOcr(
+  sql: Sql,
+  pages: { assetId: string; sha256: string }[],
+): Promise<Map<string, string>> {
+  const rows = await sql<{ asset_id: string; text: string }[]>`
+    SELECT v.asset_id, l.text FROM page_versions v
+    JOIN page_text_layers l ON l.version_id = v.id AND l.provenance = 'ocr'
+    JOIN unnest(${pages.map((p) => p.assetId)}::text[], ${pages.map((p) => p.sha256)}::text[])
+      AS want(asset_id, sha256) ON want.asset_id = v.asset_id AND want.sha256 = v.sha256
+    WHERE NOT v.restricted
+  `;
+  return new Map(rows.map((row) => [row.asset_id, row.text]));
+}
