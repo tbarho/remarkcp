@@ -2,6 +2,7 @@ import type { createMcpHandler } from "mcp-handler";
 import { z } from "zod";
 import { backupDocument, restoreDocument } from "../../lib/remarkable/backup";
 import { writePageStrokes } from "../../lib/remarkable/stroke-write";
+import { writePageText } from "../../lib/remarkable/text-write";
 import { toolError, toolResult } from "./results";
 
 type Server = Parameters<Parameters<typeof createMcpHandler>[0]>[0];
@@ -45,6 +46,23 @@ export function registerStrokeTools(server: Server): void {
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
     (input) => run(() => writePageStrokes(input)),
+  );
+
+  server.registerTool(
+    "write_page_text",
+    {
+      description:
+        "Add native typed text (editable on the tablet) to a notebook page that has no typed text yet; a page that already has any is refused. id (listed in REMARKCP_STROKE_WRITE_IDS), page (1-based) and text (1 to 1000 printable ASCII characters and newlines, at most 30 paragraphs) are required. The text is placed in the tablet's text frame (x -468, width 936) at y 234 or lower, never over existing ink, or in region {x, y, width, height} in page units (x centred on 0, y down from the top). Placement on devices is unproven: the tablet may draw the text at its own position, and an appended text block on a tablet-written page has not been tried on a device. Callers should pass expectedPageHash, the rmHash from backup_document. Every call backs up first, retries up to 3 attempts on a root or page change, verifies the page after the commit and restores the document on failure. Returns hashes, chars, paragraphs, lines, pos {x, y, width}, bbox, nonWhiteBefore and nonWhiteAfter, backupId, attempts, verified, restored, restoreVerified (null when no restore ran) and authorSource.",
+      inputSchema: z.object({
+        id,
+        page: z.number().int().min(1).max(10000),
+        text: z.string().min(1).max(1000),
+        expectedPageHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+        region: z.object({ x: num, y: num, width: num.positive(), height: num.positive() }).optional(),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true },
+    },
+    (input) => run(() => writePageText(input)),
   );
 
   server.registerTool(

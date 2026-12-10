@@ -130,6 +130,38 @@ export function encodeLayerAppend(author: number, c0: number, strokes: Pt[][]): 
   ]);
 }
 
+// One RootTextBlock as rmscene 0.8.0 writes it (version 1.1): a single item holding the whole
+// text (ASCII, "\n" between paragraphs) with id (author, c0 + 1), and the one PLAIN style entry
+// for the 0:0 paragraph stamped (author, c0). Characters take ids c0 + 1 .. c0 + length.
+export function encodeRootTextAppend(
+  author: number,
+  c0: number,
+  text: string,
+  pos: { x: number; y: number; width: number },
+): Buffer {
+  const str = Buffer.concat([varuint(text.length), u8(1), Buffer.from(text, "latin1")]);
+  const textItem = Buffer.concat([
+    taggedId(2, [author, c0 + 1]),
+    taggedId(3, [0, 0]),
+    taggedId(4, [0, 0]),
+    taggedU32(5, 0),
+    sub(6, str),
+  ]);
+  const items = sub(1, sub(1, Buffer.concat([varuint(1), sub(0, textItem)])));
+  const style = Buffer.concat([crdt([0, 0]), taggedId(1, [author, c0]), sub(2, Buffer.from([0x11, 1]))]);
+  const styles = sub(2, sub(1, Buffer.concat([varuint(1), style])));
+  return block(
+    0x07,
+    1,
+    Buffer.concat([
+      taggedId(1, [0, 0]),
+      sub(2, Buffer.concat([items, styles])),
+      sub(3, Buffer.concat([f64(pos.x), f64(pos.y)])),
+      Buffer.concat([tag(4, 0x4), f32(pos.width)]),
+    ]),
+  );
+}
+
 // The 16-byte author uuid is stored as bytes_le: three groups are byte reversed.
 export function uuidFromBytesLe(b: Uint8Array): string {
   const hex = (from: number, to: number, reverse: boolean) => {
@@ -148,6 +180,8 @@ export type Scan = {
   // max id by (part1, part2) over the line item ids: PR 210 allocate_ids restricted to line items
   maxLineId?: Id;
   hasAuthorBlock: boolean;
+  // any RootTextBlock, even an empty or fully deleted one
+  hasRootText: boolean;
   paper: { w: number; h: number } | null;
 };
 
@@ -189,7 +223,7 @@ export function scanV6(bytes: Uint8Array): Scan {
   if (bytes.length < HEADER_LEN || !HEADER.test(Buffer.from(bytes.subarray(0, HEADER_LEN)).toString("latin1"))) {
     fail("unsupported");
   }
-  const scan: Scan = { authors: new Map(), maxCounter: 0, hasRootGroup: false, hasAuthorBlock: false, paper: null };
+  const scan: Scan = { authors: new Map(), maxCounter: 0, hasRootGroup: false, hasAuthorBlock: false, hasRootText: false, paper: null };
   const see = ([, n]: Id) => {
     scan.maxCounter = Math.max(scan.maxCounter, n);
   };
@@ -212,6 +246,7 @@ export function scanV6(bytes: Uint8Array): Scan {
         scan.authors.set(entry.u16(), uuid);
       }
     } else if (type === 0x07) {
+      scan.hasRootText = true;
       const { items, stamps } = readRootText(body);
       for (const it of items) {
         const run = it.deleted || [...it.text].length || 1;
