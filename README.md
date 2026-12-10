@@ -41,6 +41,7 @@ The MCP endpoint is `http://localhost:3000/mcp`.
 | `DATABASE_URL` | No | Postgres with pgvector. Enables `search_pages` and `POST /api/index`. |
 | `BLOB_STORE_ID` | No | When set, `/api/index` stores a private PNG per page in Vercel Blob. |
 | `REMARKCP_ENABLE_WRITES` | No | Set to exactly `true` to register the write tools. Off by default. See [Write tools](#write-tools). |
+| `REMARKCP_STROKE_WRITE_IDS` | No | Comma-separated notebook ids that `write_page_strokes`, `backup_document` and `restore_document` may touch. The tools are registered only with `REMARKCP_ENABLE_WRITES=true` and at least one id; any other id is refused. Backups need `BLOB_STORE_ID`. |
 
 ## Tools
 
@@ -78,6 +79,15 @@ Safety rules:
 - `parent` must be an existing folder outside trash: `trash` and any folder inside trash are rejected, and a folder cannot move into itself or its descendants. An item already in trash can be renamed, or restored by moving it to a folder outside trash.
 - Names are trimmed, non-empty, and at most 200 characters.
 - Vercel limits serverless request bodies to about 4.5 MB, so large PDF or EPUB uploads may need a smaller file there even though the server accepts up to 20 MB.
+
+## Stroke write (experimental)
+
+With `REMARKCP_ENABLE_WRITES=true` and `REMARKCP_STROKE_WRITE_IDS` set, the server also registers:
+
+- `backup_document`: required `id`. Saves the document's root line, index and every file to private Vercel Blob under `backups/<backupId>/`. Returns `{backupId, rootHash, generation, docSchemaHash, pages}`, where each page has `page`, `pageId`, `rmHash` and a stroke count.
+- `write_page_strokes`: required `id`, `page` (1-based) and `text` (at most 60 characters: letters, digits, space, `. , ! ? ' " - : ; ( ) /`). Optional `layer` (`existing`, the default, appends line blocks under the parent of the page's last line block, like PR 210, and refuses a page with no ink; `new` adds a `reMarkCP` layer, not proven on a device), `expectedPageHash` (callers should pass the `rmHash` from `backup_document`) and `region` `{x, y, width, height}` in page units. It draws the text as black fineliner strokes, in empty space or inside `region`, never over existing ink. The page's existing bytes stay an exact prefix; only the page `.rm`, the document index and the root change. Every call reads the latest root and page, backs up the document, builds the page, and re-checks the root right before committing. On a root or page change or a generation conflict it starts over, at most 3 attempts in all, then stops with nothing committed; it also commits nothing once 150 s have passed. A root PUT whose acknowledgement is lost is checked against the root head and, if it landed, verified like any commit. If `expectedPageHash` is given and differs from the page it just read, it stops without retrying. After the commit it reads the page back (original bytes an exact prefix, original strokes identical, stroke count is old plus new, parses cleanly). If that fails it restores the document's line from the backup, unless someone else changed the document since (then `restored` is `false` and `reason` is `doc_changed`). It returns `backupId`, `attempts`, stroke counts, `prefixIdentical`, the old and new page and root hashes, `generation`, `nonWhiteBefore` and `nonWhiteAfter` (pixels that are not near white in the server's own render), `verified`, `restored`, `layer` and the text's `bbox`.
+- `restore_document`: required `backupId`. Replaces only that document's line in the current root with the backed-up one; it never puts back an old whole root. Any change to that notebook since the backup is discarded. If the read-back does not show the restore it returns `verified: false`.
+- Only native notebooks listed in `REMARKCP_STROKE_WRITE_IDS` are touched. Each write, restore and backup logs JSON lines (ids, hashes, generation, attempt, outcome; never page text or the id list). Backups stay in Blob until you delete them.
 
 ## Example
 

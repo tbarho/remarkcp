@@ -13,6 +13,8 @@ import {
   searchDocuments,
 } from "../../lib/remarkable";
 import { toolError, toolResult } from "./results";
+import { strokeWriteIds } from "../../lib/remarkable/backup";
+import { registerStrokeTools } from "./stroke-tools";
 import { registerWriteTools, writesEnabled } from "./write-tools";
 
 // OCR of up to 20 image-only PDF pages can outlast the platform default.
@@ -168,7 +170,10 @@ const mcp = createMcpHandler(
         },
       );
     }
-    if (writesEnabled()) registerWriteTools(server);
+    if (writesEnabled()) {
+      registerWriteTools(server);
+      if (strokeWriteIds().length) registerStrokeTools(server);
+    }
   },
   { serverInfo: { name: "remarkcp", version } },
 );

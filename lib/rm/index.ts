@@ -55,7 +55,7 @@ function fail(): never {
   throw new RmError();
 }
 
-class Cur {
+export class Cur {
   constructor(
     private readonly b: Uint8Array,
     private i = 0,
@@ -211,7 +211,7 @@ class Cur {
   }
 }
 
-type Item = {
+export type Item = {
   id: [number, number];
   left: [number, number];
   right: [number, number];
@@ -237,7 +237,11 @@ function readItem(cur: Cur): Item {
   return { id, left, right, deleted, text };
 }
 
-function readRootText(cur: Cur): { items: Item[]; styles: Map<string, number> } {
+export function readRootText(cur: Cur): {
+  items: Item[];
+  styles: Map<string, number>;
+  stamps: [number, number][];
+} {
   cur.id(1);
   const body = cur.sub(2);
   const items: Item[] = [];
@@ -248,19 +252,20 @@ function readRootText(cur: Cur): { items: Item[]; styles: Map<string, number> } 
     for (let i = 0; i < n; i++) items.push(readItem(inner));
   }
   const styles = new Map<string, number>();
+  const stamps: [number, number][] = [];
   const fmtWrap = body.optSub(2);
   if (fmtWrap) {
     const inner = fmtWrap.sub(1);
     const n = inner.varuint();
     for (let i = 0; i < n; i++) {
       const char = inner.crdt();
-      inner.id(1);
+      stamps.push(inner.id(1));
       const style = inner.sub(2);
       style.u8();
       styles.set(key(char), style.u8());
     }
   }
-  return { items, styles };
+  return { items, styles, stamps };
 }
 
 function hex6(packed: number): string {
@@ -354,7 +359,7 @@ function readLine(
   return { tool, color, thickness, points };
 }
 
-function penStyle(stroke: RmStroke): {
+export function penStyle(stroke: RmStroke): {
   color: string;
   width: number;
   opacity: number;
