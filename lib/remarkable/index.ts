@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { PdfBackground } from "./pdf-render";
-import { getSql } from "../page-index";
+import { getSql, hashRmBytes, storedOcr } from "../page-index";
 import { RmError, parseRm, strokesToSvg, type RmStroke } from "../rm";
 
 const AUTH_HOST = "https://webapp-prod.cloud.remarkable.engineering";
@@ -632,17 +632,16 @@ export async function pdfPageText(
     .trimEnd();
 }
 
+// extraText: PDF text or OCR text (PDF page OCR, or notebook handwriting from the page index).
 function combineText(
   fileType: string,
-  pdfText: string,
+  extraText: string,
   rmText: string,
 ): string {
   if (fileType === "epub") return "";
-  if (fileType === "pdf") {
-    if (pdfText && rmText) return `${pdfText}\n${rmText}`;
-    return pdfText || rmText;
-  }
-  return rmText;
+  // Notebooks: typed text, then handwriting OCR (the OCR render is strokes only).
+  const parts = fileType === "pdf" ? [extraText, rmText] : [rmText, extraText];
+  return parts.filter(Boolean).join("\n");
 }
 
 export function findRmFile(files: FileEntry[], pageId: string): FileEntry | undefined {
@@ -744,7 +743,9 @@ export async function readDocument(
       const rm = pageId ? findRmFile(files, pageId) : undefined;
       if (!rm) return { text: "", highlights: [] as { text: string; color: string }[], strokes: [] as RmStroke[] };
       try {
-        return parseRm(await getFile(rm));
+        const bytes = await getFile(rm);
+        // Notebook pages: the page index keys a page's OCR by the hash of its .rm bytes.
+        return { ...parseRm(bytes), ...(fileType === "notebook" ? { sha256: hashRmBytes(bytes) } : {}) };
       } catch (err) {
         if (err instanceof RmError) throw new RemarkableError("unavailable");
         throw err;
@@ -796,6 +797,22 @@ export async function readDocument(
             ocrByIndex.set(i, null);
           }
         });
+      }
+    }
+
+    // Notebook handwriting: the ocr layer /api/index stored for these exact .rm bytes.
+    // Read only; a page edited since the last index pass has a new hash and no text yet.
+    const indexed = selected.flatMap((n, i) => {
+      const sha256 = parsedPages[i].sha256;
+      return sha256 ? [{ i, assetId: `${id}/${ids[n - 1].id}`, sha256 }] : [];
+    });
+    const indexSql = indexed.length > 0 ? getSql() : null;
+    if (indexSql) {
+      try {
+        const stored = await storedOcr(indexSql, indexed);
+        for (const { i, assetId } of indexed) ocrByIndex.set(i, stored.get(assetId) ?? "");
+      } catch (err) {
+        console.warn("read_document: stored ocr lookup failed", err instanceof Error ? err.name : "unknown");
       }
     }
     const ocrFailed = [...ocrByIndex.values()].some((text) => text === null);
