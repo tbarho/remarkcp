@@ -5,7 +5,9 @@ import { parseRm, strokesToSvg } from "@/lib/rm";
 import { checkText, layoutText } from "@/lib/rm/font";
 import { nonWhitePixels } from "@/lib/rm/png";
 import {
+  lineBlock,
   encodeLayerAppend,
+  encodeLinesAppend,
   scanV6,
   sub,
   block,
@@ -19,7 +21,20 @@ import { skipBlock, writeRm } from "./rm-write";
 
 const golden = readFileSync(new URL("./fixtures/rmscene-append-3.1.bin", import.meta.url));
 
+const split = (b: Buffer) => {
+  const out: Buffer[] = [];
+  for (let o = 0; o < b.length; o += out.at(-1)!.length) out.push(b.subarray(o, o + 8 + b.readUInt32LE(o)));
+  return out;
+};
+
 describe("encodeLayerAppend", () => {
+  it("E1b: the parity tail is the golden file's line block, with the layer from the golden ids", () => {
+    const pts = [{ x: -100, y: 200 }, { x: -96, y: 200 }];
+    const tail = encodeLinesAppend([1, 100], 1, 103, [pts]);
+    expect(tail.toString("hex")).toBe(split(golden).at(-1)!.toString("hex"));
+    expect(split(encodeLinesAppend([0, 11], 2, 5, [pts, pts])).map((b) => b[7])).toEqual([5, 5]);
+  });
+
   it("E1: matches the bytes rmscene 0.8.0 writes (version 3.1)", () => {
     const tail = encodeLayerAppend(1, 100, [[{ x: -100, y: 200 }, { x: -96, y: 200 }]]);
     expect(tail.toString("hex")).toBe(golden.toString("hex"));
@@ -60,6 +75,31 @@ describe("scanV6", () => {
     });
     const scan = scanV6(Buffer.concat([devicePage(), Buffer.from(runs).subarray(43)]));
     expect(scan.maxCounter).toBe(904);
+  });
+
+  it("E3: reads the parent of the last line block", () => {
+    expect(scanV6(devicePage()).lastLineParent).toBeUndefined();
+    expect(scanV6(devicePage({ strokes: [bar(0, 8, 0)] })).lastLineParent).toEqual([0, 11]);
+    const other = lineBlock([2, 7], [1, 30], bar(0, 8, 5));
+    expect(scanV6(devicePage({ strokes: [bar(0, 8, 0)], extra: [other] })).lastLineParent).toEqual([2, 7]);
+  });
+
+  it("E3: a deleted scene run k > 0 covers id .. id + k - 1", () => {
+    const run = (k: number) =>
+      block(
+        0x05,
+        2,
+        Buffer.concat([
+          taggedId(1, [0, 11]),
+          taggedId(2, [1, 50]),
+          taggedId(3, [0, 0]),
+          taggedId(4, [0, 0]),
+          taggedU32(5, k),
+          taggedU32(7, 99),
+        ]),
+      );
+    expect(scanV6(devicePage({ extra: [run(5)] })).maxCounter).toBe(54);
+    expect(scanV6(devicePage({ extra: [run(0)] })).maxCounter).toBe(50);
   });
 
   it("E3: reads line ids 6 and 7 and no points as ids", () => {

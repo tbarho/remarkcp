@@ -153,7 +153,7 @@ export async function saveBackup(snap: Snapshot): Promise<{ backupId: string; pa
   const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+/, "");
   const backupId = `${stamp}-${randomUUID()}`;
   const base = `backups/${backupId}`;
-  for (const file of snap.files) await put(`${base}/blobs/${file.hash}`, snap.bytes.get(file.id)!, blobOpts);
+  await mapLimit(snap.files, FETCH_CONCURRENCY, (file) => put(`${base}/blobs/${file.hash}`, snap.bytes.get(file.id)!, blobOpts));
   await put(`${base}/blobs/${snap.entry.hash}`, snap.docSchema, blobOpts);
   const pages = pageInfo(snap);
   const manifest = Buffer.from(
@@ -198,6 +198,8 @@ export type RestoreResult = {
   reason?: string;
   rootHash?: string;
   generation?: number;
+  // false when the root was swapped but the read-back did not show the backed-up line
+  verified?: boolean;
 };
 
 // Puts one document's backed-up line back into the CURRENT root; other lines are kept.
@@ -224,11 +226,11 @@ export async function restoreDocument(backupId: string, guard?: { expectDocHash:
     if (!body) throw new RemarkableError("unavailable", 0, "backup blob missing");
     return body;
   };
-  for (const file of manifest.files) {
+  await mapLimit(manifest.files, FETCH_CONCURRENCY, async (file) => {
     const body = await read(file.hash);
     if (sha256(body) !== file.hash) throw new RemarkableError("unavailable", 0, "blob hash mismatch");
     await putBlob(file.id, body);
-  }
+  });
   const doc = await read(manifest.rootLine.hash);
   if (docHash(manifest.schema, doc) !== manifest.rootLine.hash) throw new RemarkableError("unavailable", 0, "blob hash mismatch");
   await putBlob(`${docId}.docSchema`, doc, manifest.rootLine.hash);
@@ -255,9 +257,9 @@ export async function restoreDocument(backupId: string, guard?: { expectDocHash:
       continue;
     }
     const after = (await loadRoot()).entries.find((e) => e.id === docId);
-    if (after?.hash !== target.hash) throw new RemarkableError("unavailable", 0, "restore not visible");
-    log("restored", { attempt, oldRootHash: root.hash, newRootHash: hash, generation });
-    return { backupId, docId, restored: true, rootHash: hash, generation };
+    const verified = after?.hash === target.hash;
+    log(verified ? "restored" : "restored_unverified", { attempt, oldRootHash: root.hash, newRootHash: hash, generation });
+    return { backupId, docId, restored: true, verified, rootHash: hash, generation };
   }
   throw new RemarkableError("unavailable", 412, "generation conflict; restore not committed");
 }

@@ -88,6 +88,11 @@ export function lineBlock(parent: Id, id: Id, points: Pt[]): Buffer {
   return block(0x05, 2, item(parent, id, value));
 }
 
+// Line blocks only, under an existing layer node: PR 210 append_strokes. Ids are (author, c0 + n).
+export function encodeLinesAppend(parent: Id, author: number, c0: number, strokes: Pt[][]): Buffer {
+  return Buffer.concat(strokes.map((points, i) => lineBlock(parent, [author, c0 + i], points)));
+}
+
 // Blocks that add one new layer "reMarkCP" under the root group, holding the
 // strokes, as rmscene 0.8.0 writes them with version 3.1. Ids are (author, c0 + n):
 // the layer is c0, its label stamp c0 + 1, the group item c0 + 2, strokes from c0 + 3.
@@ -121,7 +126,7 @@ export function encodeLayerAppend(author: number, c0: number, strokes: Pt[][]): 
         sub(6, Buffer.concat([u8(2), taggedId(2, layer)])),
       ]),
     ),
-    ...strokes.map((points, i) => lineBlock(layer, [author, c0 + 3 + i], points)),
+    encodeLinesAppend(layer, author, c0 + 3, strokes),
   ]);
 }
 
@@ -138,6 +143,8 @@ export type Scan = {
   authors: Map<number, string>;
   maxCounter: number;
   hasRootGroup: boolean;
+  // parent of the last line block, PR 210 find_target_layer
+  lastLineParent?: Id;
   paper: { w: number; h: number } | null;
 };
 
@@ -152,6 +159,7 @@ function walk(
   see: (id: Id) => void,
   strict: boolean,
   onSub?: (index: number, body: Cur) => boolean,
+  onU32?: (index: number, n: number) => void,
 ): void {
   try {
     while (cur.left > 0) {
@@ -160,7 +168,10 @@ function walk(
       else if (type === 0xc) {
         const body = new Cur(cur.bytes(cur.u32()));
         if (!onSub?.(index, body)) walk(body, see, false);
-      } else if (type === 0x4) cur.u32();
+      } else if (type === 0x4) {
+        const n = cur.u32();
+        onU32?.(index, n);
+      }
       else if (type === 0x8) cur.f64();
       else if (type === 0x1) cur.u8();
       else fail("unsupported");
@@ -211,12 +222,29 @@ export function scanV6(bytes: Uint8Array): Scan {
       });
     } else if (type >= 0x03 && type <= 0x08) {
       // scene items: ids 1 to 4, then value sub 6 (a kind byte, then tags; line sub 5 is raw points)
-      walk(body, see, true, (index, inner) => {
-        if (index !== 6) return false;
-        inner.u8();
-        walk(inner, see, false, (i) => type === 0x05 && i === 5);
-        return true;
-      });
+      const seen: Id[] = [];
+      const track = (id: Id) => {
+        seen.push(id);
+        see(id);
+      };
+      let deleted = 0;
+      walk(
+        body,
+        track,
+        true,
+        (index, inner) => {
+          if (index !== 6) return false;
+          inner.u8();
+          walk(inner, track, false, (i) => type === 0x05 && i === 5);
+          return true;
+        },
+        (index, n) => {
+          if (index === 5) deleted = n;
+        },
+      );
+      // a deleted run k > 0 covers ids id .. id + k - 1
+      if (deleted > 0) see([seen[1][0], seen[1][1] + deleted - 1]);
+      if (type === 0x05) scan.lastLineParent = seen[0];
     } else {
       let node: Id | undefined;
       walk(body, (id) => {

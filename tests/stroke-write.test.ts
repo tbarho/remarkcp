@@ -3,6 +3,7 @@ import { RemarkableError, renderPage, resetRemarkableClient } from "@/lib/remark
 import { assertAllowed, backupDocument, restoreDocument, strokeWriteIds } from "@/lib/remarkable/backup";
 import { writePageStrokes } from "@/lib/remarkable/stroke-write";
 import { parseRm } from "@/lib/rm";
+import { encodeLinesAppend } from "@/lib/rm/write";
 import { nonWhitePixels } from "@/lib/rm/png";
 import { ROOT_GET_URL, ROOT_PUT_URL, fakeCloud, sha256, type Seed } from "./fake-cloud";
 import { blobCalls, blobFail, blobHook, blobStore, resetBlob } from "./fake-blob";
@@ -292,6 +293,9 @@ describe("write_page_strokes", () => {
     c.state.intercept = (req) => (req.url === ROOT_PUT_URL ? new Response("", { status: 500 }) : undefined);
     await expect(write()).rejects.toMatchObject({ code: "unavailable", status: 500 });
     expect(rootPuts(c)).toHaveLength(1);
+    // W11b: the head is not ours, so the error is logged with the backupId and rethrown
+    expect(events("error")).toEqual([expect.objectContaining({ backupId: events("backed_up")[0].backupId })]);
+    expect(events("verified")).toHaveLength(0);
     const d = setup();
     d.state.intercept = (req) => (req.url === ROOT_PUT_URL ? Response.json({ hash: "0".repeat(64), generation: 9 }) : undefined);
     await expect(write()).rejects.toMatchObject({ message: expect.stringContaining("root hash mismatch") });
@@ -310,6 +314,108 @@ describe("write_page_strokes", () => {
       return undefined;
     };
   };
+
+  it("W11a: a lost root PUT acknowledgement that landed is verified as committed", async () => {
+    const c = setup();
+    const real = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const res = await real(input, init);
+      if (String(input) === ROOT_PUT_URL) throw new TypeError("network down");
+      return res;
+    });
+    const res = await write();
+    expect(res).toMatchObject({ verified: true, restored: false, attempts: 1, generation: c.state.generation, newRootHash: c.state.hash });
+    expect(events("committed")).toHaveLength(1);
+    expect(events("verified")).toHaveLength(1);
+    expect(events("error")).toHaveLength(0);
+  });
+
+  it("W11c: a lost acknowledgement that did not land fails after the backed_up log", async () => {
+    const c = setup();
+    const rootBefore = c.state.hash;
+    const real = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === ROOT_PUT_URL) throw new TypeError("network down");
+      return real(input, init);
+    });
+    await expect(write()).rejects.toMatchObject({ code: "unavailable" });
+    expect(events("backed_up")).toHaveLength(1);
+    expect(events("error")).toHaveLength(1);
+    expect(c.state.hash).toBe(rootBefore);
+  });
+
+  it("W17: layer existing (default) appends only line blocks under the last line's parent", async () => {
+    const c = setup();
+    const orig = Buffer.from(c.file(DOC, RM1));
+    const res = await write();
+    const next = c.file(DOC, RM1);
+    expect(res).toMatchObject({ layer: "existing", verified: true, restored: false });
+    expect(next.subarray(0, orig.length).equals(orig)).toBe(true);
+    const mine = parseRm(next).strokes.slice(1);
+    expect(mine).toHaveLength(res.newStrokes);
+    // ids start right after the page's highest counter (20), under layer 0:11
+    const rebuilt = encodeLinesAppend([0, 11], 1, 21, mine.map((st) => st.points.map((p) => ({ x: p.x, y: p.y }))));
+    expect(next.subarray(orig.length).toString("hex")).toBe(rebuilt.toString("hex"));
+  });
+
+  it("W17: layer new adds the layer blocks and says so", async () => {
+    const c = setup();
+    const orig = Buffer.from(c.file(DOC, RM1));
+    const res = await write({ layer: "new" });
+    const tail = c.file(DOC, RM1).subarray(orig.length);
+    expect(res).toMatchObject({ layer: "new", verified: true });
+    expect([tail[7], tail.readUInt32LE(0) + 8 < tail.length ? tail[8 + tail.readUInt32LE(0) + 7] : 0]).toEqual([0x01, 0x02]);
+  });
+
+  it("W17: layer existing refuses a page with no line block, layer new writes it; no backup for a refusal", async () => {
+    const c = setup({ pages: { [PAGE1]: devicePage() } });
+    await expect(write()).rejects.toMatchObject({ code: "invalid_input", message: "page has no ink layer; use layer new" });
+    expect(c.puts()).toHaveLength(0);
+    expect(blobCalls.filter((b) => b.op === "put")).toHaveLength(0);
+    expect(events("backed_up")).toHaveLength(0);
+    expect(await write({ layer: "new" })).toMatchObject({ layer: "new", verified: true });
+  });
+
+  it("W18: past the deadline nothing is committed", async () => {
+    const c = setup();
+    const t0 = Date.now();
+    let clock = t0;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    vi.spyOn(console, "log").mockImplementation((line: unknown) => {
+      const l = JSON.parse(String(line));
+      logs.push(l);
+      if (l.outcome === "backed_up") clock = t0 + 151_000;
+    });
+    await expect(write()).rejects.toMatchObject({ code: "unavailable", message: "deadline; nothing committed" });
+    expect(c.puts()).toHaveLength(0);
+    expect(events("deadline")).toEqual([expect.objectContaining({ backupId: events("backed_up")[0].backupId })]);
+  });
+
+  it("W19: a read-back that throws once is retried; a render failure afterwards only drops nonWhiteAfter", async () => {
+    const c = setup();
+    let hash = "";
+    let failed = 0;
+    c.state.intercept = (req) => {
+      if (req.method === "PUT" && req.headers.get("rm-filename") === RM1) hash = sha256(req.body);
+      if (req.method === "GET" && hash && req.url.endsWith(`/${hash}`) && failed++ < 1) return new Response("", { status: 500 });
+      return undefined;
+    };
+    vi.mocked(nonWhitePixels).mockResolvedValueOnce(1).mockRejectedValueOnce(new Error("boom"));
+    const res = await write();
+    expect(failed).toBe(2);
+    expect(res).toMatchObject({ verified: true, restored: false, nonWhiteAfter: null, nonWhiteBefore: 1 });
+  });
+
+  it("W19: a read-back that keeps throwing is an error and restores", async () => {
+    const c = setup();
+    let hash = "";
+    c.state.intercept = (req) => {
+      if (req.method === "PUT" && req.headers.get("rm-filename") === RM1) hash = sha256(req.body);
+      if (req.method === "GET" && hash && req.url.endsWith(`/${hash}`)) return new Response("", { status: 500 });
+      return undefined;
+    };
+    expect(await write()).toMatchObject({ verified: false, restored: true, reason: "error" });
+  });
 
   it("W12: a failed verification restores the document line", async () => {
     const c = setup();
@@ -526,7 +632,7 @@ describe("restore_document", () => {
     expect(line(c, DOC).hash).toBe(docSchemaHash);
   });
 
-  it("R10: a restore that is not visible afterwards is an error", async () => {
+  it("R10: a restore that is not visible afterwards reports verified false", async () => {
     const c = setup();
     const { backupId } = await backupDocument(DOC);
     c.tabletWrite(DOC, RM1, tabletPage);
@@ -537,7 +643,8 @@ describe("restore_document", () => {
       if (put && req.method === "GET" && req.url === ROOT_GET_URL) return Response.json(old);
       return undefined;
     };
-    await expect(restoreDocument(backupId)).rejects.toMatchObject({ message: "restore not visible" });
+    expect(await restoreDocument(backupId)).toMatchObject({ restored: true, verified: false });
+    expect(events("restored_unverified")).toHaveLength(1);
   });
 
   it("restoring without storage configured is refused", async () => {

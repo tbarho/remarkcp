@@ -33,11 +33,12 @@ export function registerStrokeTools(server: Server): void {
     "write_page_strokes",
     {
       description:
-        "Draw text as black fineliner strokes on a new layer of a notebook page, in empty space or in region, never over existing ink. id (listed in REMARKCP_STROKE_WRITE_IDS), page (1-based) and text (at most 60 characters: letters, digits, space, . , ! ? ' \" - : ; ( ) /) are required. Optional expectedPageHash (rmHash from backup_document; a different current page aborts) and region {x, y, width, height} in page units (x centred on 0, y down from the top). Every call backs up first, retries up to 3 attempts on a root or page change, verifies the page after the commit and restores the document on failure. Returns hashes, stroke counts, nonWhiteBefore and nonWhiteAfter, backupId, attempts, verified, restored and the text's bbox.",
+        "Draw text as black fineliner strokes on a new layer of a notebook page, in empty space or in region, never over existing ink. id (listed in REMARKCP_STROKE_WRITE_IDS), page (1-based) and text (at most 60 characters: letters, digits, space, . , ! ? ' \" - : ; ( ) /) are required. Optional layer: \"existing\" (default, appends line blocks to the page's last ink layer, refuses a page with no ink) or \"new\" (adds a reMarkCP layer; not proven on a device). Callers should pass expectedPageHash, the rmHash from backup_document: a different current page aborts, and a retried call cannot write twice. Optional region {x, y, width, height} in page units (x centred on 0, y down from the top). Every call backs up first, retries up to 3 attempts on a root or page change, verifies the page after the commit and restores the document on failure. Returns hashes, stroke counts, nonWhiteBefore and nonWhiteAfter, backupId, attempts, verified, restored, the layer used and the text's bbox.",
       inputSchema: z.object({
         id,
         page: z.number().int().min(1).max(10000),
         text: z.string().min(1).max(60),
+        layer: z.enum(["existing", "new"]).optional(),
         expectedPageHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
         region: z.object({ x: num, y: num, width: num.positive(), height: num.positive() }).optional(),
       }),
@@ -50,7 +51,7 @@ export function registerStrokeTools(server: Server): void {
     "restore_document",
     {
       description:
-        "Put one notebook's backed-up line back into the current root, keeping every other document. backupId is required. Returns {backupId, docId, restored, rootHash, generation}.",
+        "Put one notebook's backed-up line back into the current root, keeping every other document. Any change to that notebook since the backup is discarded, including new ink synced from the tablet. backupId is required. Returns {backupId, docId, restored, verified, rootHash, generation}; verified false means the swap was made but the read-back did not show it.",
       inputSchema: z.object({ backupId: z.string().max(100) }),
       annotations: { readOnlyHint: false, destructiveHint: true },
     },

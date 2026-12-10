@@ -85,6 +85,7 @@ describe("stroke tools registration", () => {
       { ...ok, region: { x: 0, y: 0, width: -1, height: 10 } },
       { ...ok, region: { x: 0, y: 0, width: 10 } },
       { ...ok, page: 0 },
+      { ...ok, layer: "other" },
       { ...ok, text: "x".repeat(61) },
     ]) {
       expect((await callTool("write_page_strokes", bad)).isError).toBe(true);
@@ -112,7 +113,7 @@ describe("stroke tools registration", () => {
     const { backupId, pages } = JSON.parse(backup.text);
     expect(pages[0]).toMatchObject({ page: 1, strokes: 1 });
     const wrote = JSON.parse((await callTool("write_page_strokes", { id: DOC, page: 1, text: "Hi there.", expectedPageHash: pages[0].rmHash })).text);
-    expect(wrote).toMatchObject({ verified: true, restored: false, attempts: 1, originalStrokes: 1 });
+    expect(wrote).toMatchObject({ verified: true, restored: false, attempts: 1, originalStrokes: 1, layer: "existing" });
     expect(wrote.nonWhiteAfter).toBeGreaterThan(wrote.nonWhiteBefore);
     expect(cloud.root()[0].hash).not.toBe(lineBefore);
     const restored = JSON.parse((await callTool("restore_document", { backupId })).text);

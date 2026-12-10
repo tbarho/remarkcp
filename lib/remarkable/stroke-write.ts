@@ -4,11 +4,13 @@ import { RemarkableError, findRmFile } from ".";
 import { RmError, parseRm, penStyle, strokesToSvg, type RmPage } from "../rm";
 import { checkText, layoutText } from "../rm/font";
 import { nonWhitePixels } from "../rm/png";
-import { encodeLayerAppend, scanV6, type Pt, type Scan } from "../rm/write";
+import { encodeLayerAppend, encodeLinesAppend, scanV6, type Pt, type Scan } from "../rm/write";
 import { assertAllowed, logWrite, restoreDocument, saveBackup, snapshotDocument, type Snapshot } from "./backup";
 import { documentFiles, getBytes, loadRoot, putBlob, putDocument, putRoot, rootHead, rootIndex, sha256, sleep } from "./write";
 
 const MAX_ATTEMPTS = 3;
+// No commit after this long, so verify and restore always fit in maxDuration.
+const DEADLINE_MS = 150_000;
 const MARGIN = 72;
 const CLEARANCE = 24;
 const PAD = 4;
@@ -126,6 +128,7 @@ export type WriteInput = {
   text: string;
   expectedPageHash?: string;
   region?: Region;
+  layer?: "existing" | "new";
 };
 
 type Built = {
@@ -135,6 +138,7 @@ type Built = {
   added: number;
   bbox: Bbox;
   nonWhiteBefore: number;
+  layer: "existing" | "new";
 };
 
 async function build(snap: Snapshot, rmId: string, text: string, input: WriteInput): Promise<Built> {
@@ -145,12 +149,19 @@ async function build(snap: Snapshot, rmId: string, text: string, input: WriteInp
     const parsed = parseRm(orig);
     const place = placeText(text, parsed, scan.paper, input.region);
     const nonWhiteBefore = await nonWhitePixels(strokesToSvg(parsed.strokes));
-    const next = Buffer.concat([orig, encodeLayerAppend(author, scan.maxCounter + 1, place.strokes)]);
+    const layer = input.layer ?? "existing";
+    let tail: Buffer;
+    if (layer === "new") tail = encodeLayerAppend(author, scan.maxCounter + 1, place.strokes);
+    else {
+      if (!scan.lastLineParent) throw invalid("page has no ink layer; use layer new");
+      tail = encodeLinesAppend(scan.lastLineParent, author, scan.maxCounter + 1, place.strokes);
+    }
+    const next = Buffer.concat([orig, tail]);
     if (parseRm(next).strokes.length !== parsed.strokes.length + place.strokes.length) {
       throw new RemarkableError("unavailable", 0, "encode self-check failed");
     }
     scanV6(next);
-    return { orig, next, parsed, added: place.strokes.length, bbox: place.bbox, nonWhiteBefore };
+    return { orig, next, parsed, added: place.strokes.length, bbox: place.bbox, nonWhiteBefore, layer };
   } catch (err) {
     if (err instanceof RemarkableError) throw err;
     if (err instanceof RmError) throw invalid("unsupported page");
@@ -160,31 +171,54 @@ async function build(snap: Snapshot, rmId: string, text: string, input: WriteInp
 
 type Verified = { ok: boolean; reason?: string; prefixIdentical: boolean; nonWhiteAfter: number | null };
 
-// Reads the page back through the live chain and compares it with what was written.
+// One read of the page through the live chain; null when the document line moved.
+async function readBack(id: string, pageId: string, docHash: string): Promise<Buffer | null> {
+  const entry = (await loadRoot()).entries.find((e) => e.id === id);
+  if (entry?.hash !== docHash) return null;
+  const rm = findRmFile((await documentFiles(entry)).files, pageId)!;
+  return getBytes(rm.hash, rm.id);
+}
+
+// Reads the page back and compares it with what was written. ok comes from the bytes alone;
+// a failed read is tried twice, a failed render only drops nonWhiteAfter.
 async function verify(id: string, pageId: string, docHash: string, b: Built, newPageHash: string): Promise<Verified> {
-  let prefixIdentical = false;
-  try {
-    const entry = (await loadRoot()).entries.find((e) => e.id === id);
-    if (entry?.hash !== docHash) return { ok: false, reason: "doc_changed", prefixIdentical, nonWhiteAfter: null };
-    const rm = findRmFile((await documentFiles(entry)).files, pageId)!;
-    const back = await getBytes(rm.hash, rm.id);
-    prefixIdentical = back.subarray(0, b.orig.length).equals(b.orig);
-    const strokes = parseRm(back).strokes;
-    const n = b.parsed.strokes.length;
-    const ok =
-      prefixIdentical &&
-      sha256(back) === newPageHash &&
-      strokes.length === n + b.added &&
-      isDeepStrictEqual(strokes.slice(0, n), b.parsed.strokes);
-    if (!ok) return { ok, reason: "mismatch", prefixIdentical, nonWhiteAfter: null };
-    return { ok, prefixIdentical, nonWhiteAfter: await nonWhitePixels(strokesToSvg(strokes)) };
-  } catch {
-    return { ok: false, reason: "error", prefixIdentical, nonWhiteAfter: null };
+  const fail = (reason: string, prefixIdentical = false): Verified => ({ ok: false, reason, prefixIdentical, nonWhiteAfter: null });
+  let back: Buffer | null | undefined;
+  for (let i = 0; i < 2 && back === undefined; i++) {
+    try {
+      back = await readBack(id, pageId, docHash);
+    } catch {
+      // retried once
+    }
   }
+  if (back === undefined) return fail("error");
+  if (back === null) return fail("doc_changed");
+  const prefixIdentical = back.subarray(0, b.orig.length).equals(b.orig);
+  let strokes: RmPage["strokes"];
+  try {
+    strokes = parseRm(back).strokes;
+  } catch {
+    return fail("error", prefixIdentical);
+  }
+  const n = b.parsed.strokes.length;
+  const ok =
+    prefixIdentical &&
+    sha256(back) === newPageHash &&
+    strokes.length === n + b.added &&
+    isDeepStrictEqual(strokes.slice(0, n), b.parsed.strokes);
+  if (!ok) return fail("mismatch", prefixIdentical);
+  let nonWhiteAfter: number | null = null;
+  try {
+    nonWhiteAfter = await nonWhitePixels(strokesToSvg(strokes));
+  } catch {
+    // informational only
+  }
+  return { ok, prefixIdentical, nonWhiteAfter };
 }
 
 export async function writePageStrokes(input: WriteInput) {
   const { id, page } = input;
+  const started = Date.now();
   assertAllowed(id);
   const text = checkText(input.text);
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -201,8 +235,14 @@ export async function writePageStrokes(input: WriteInput) {
       log("page_changed");
       throw invalid("page changed");
     }
-    const { backupId } = await saveBackup(snap);
+    // pure, so a refusal writes no backup
     const built = await build(snap, ref.rm.id, text, input);
+    const { backupId } = await saveBackup(snap);
+    log("backed_up", { backupId });
+    if (Date.now() - started > DEADLINE_MS) {
+      log("deadline", { backupId });
+      throw new RemarkableError("unavailable", 0, "deadline; nothing committed");
+    }
     const newPageHash = sha256(built.next);
     const rmEntry = await putBlob(ref.rm.id, built.next);
     const doc = await putDocument(id, snap.files.map((f) => (f.id === ref.rm!.id ? rmEntry : f)), snap.schema);
@@ -215,7 +255,18 @@ export async function writePageStrokes(input: WriteInput) {
       log("root_changed", { backupId });
       continue;
     }
-    const generation = await putRoot(newRootHash, root0.generation);
+    let generation: number | null;
+    try {
+      generation = await putRoot(newRootHash, root0.generation);
+    } catch (err) {
+      // a lost acknowledgement: the root may hold our write already
+      const head = await rootHead();
+      if (head.hash !== newRootHash) {
+        log("error", { backupId });
+        throw err;
+      }
+      generation = head.generation;
+    }
     if (generation === null) {
       log("conflict_412", { backupId });
       continue;
@@ -249,6 +300,7 @@ export async function writePageStrokes(input: WriteInput) {
       verified: v.ok,
       reason: v.reason,
       restored,
+      layer: built.layer,
       bbox: built.bbox,
     };
   }
