@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemarkableError, renderPage, resetRemarkableClient } from "@/lib/remarkable";
 import { assertAllowed, backupDocument, restoreDocument, strokeWriteIds } from "@/lib/remarkable/backup";
-import { writePageStrokes } from "@/lib/remarkable/stroke-write";
-import { parseRm } from "@/lib/rm";
+import { writePage, writePageStrokes } from "@/lib/remarkable/stroke-write";
+import { RmError, parseRm, strokesToSvg } from "@/lib/rm";
 import { block, encodeLinesAppend, lineBlock, taggedId, taggedU32 } from "@/lib/rm/write";
 import { nonWhitePixels } from "@/lib/rm/png";
 import { ROOT_GET_URL, ROOT_PUT_URL, fakeCloud, sha256, type Seed } from "./fake-cloud";
@@ -18,7 +18,7 @@ vi.mock("@/lib/rm/png", async (orig) => {
 });
 vi.mock("@/lib/rm", async (orig) => {
   const m = await orig<typeof import("@/lib/rm")>();
-  return { ...m, parseRm: vi.fn(m.parseRm) };
+  return { ...m, parseRm: vi.fn(m.parseRm), strokesToSvg: vi.fn(m.strokesToSvg) };
 });
 
 const RM1 = `${DOC}/${PAGE1}.rm`;
@@ -528,6 +528,27 @@ describe("write_page_strokes", () => {
     const res = await write();
     expect(failed).toBe(2);
     expect(res).toMatchObject({ verified: true, restored: false, nonWhiteAfter: null, nonWhiteBefore: 1 });
+  });
+
+  it("W19b: a render that throws only in verify (too large) keeps the write and drops nonWhiteAfter", async () => {
+    setup();
+    const real = await vi.importActual<typeof import("@/lib/rm")>("@/lib/rm");
+    vi.mocked(strokesToSvg)
+      .mockImplementationOnce(real.strokesToSvg)
+      .mockImplementationOnce(() => {
+        throw new RmError("too-large");
+      });
+    expect(await write()).toMatchObject({ verified: true, restored: false, nonWhiteAfter: null });
+  });
+
+  it("W19c: writePage itself refuses a document that is not allowlisted, before any read", async () => {
+    const c = setup();
+    const build = vi.fn();
+    await expect(
+      writePage("write_page_text", { id: OTHER, page: 1 }, build, () => ({ ok: true, svg: () => "" }), () => ({})),
+    ).rejects.toThrow();
+    expect(build).not.toHaveBeenCalled();
+    expect(c.puts()).toEqual([]);
   });
 
   it("W19: a read-back that keeps throwing is an error and restores", async () => {

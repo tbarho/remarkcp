@@ -26,6 +26,8 @@ describe("checkPageText", () => {
     expect(() => checkPageText("abé")).toThrow("unsupported character at position 2");
     expect(() => checkPageText("a\tb")).toThrow("unsupported character at position 1");
     expect(() => checkPageText("a\u007f")).toThrow("unsupported character at position 1");
+    // positions count in what the caller sent, CRLF included
+    expect(() => checkPageText("a\r\nb\r\né")).toThrow("unsupported character at position 6");
     expect(checkPageText("~ !")).toBe("~ !");
   });
 });
@@ -53,6 +55,17 @@ describe("placeRootText", () => {
     const box = textBox(layoutRootText(r.text))!;
     // ink bottom 250 + pen half width 1.8 + clearance 24, then the box padding
     expect(box.y).toBeGreaterThan(250 + 1.8 + 24 + 4 - 0.001);
+  });
+
+  it("P3b: ink 40 units below the box still moves pos_y, one body line of slack", () => {
+    const base = placeRootText("Hello", page(), paper);
+    const box = textBox(layoutRootText(base.text))!;
+    const y = box.y + box.height + 40;
+    const r = placeRootText("Hello", page([stroke([[-500, y], [-300, y + 10]])]), paper);
+    expect(r.text.y).toBeGreaterThan(234);
+    // ink 40 above the box moves it too
+    const top = placeRootText("Hello", page([stroke([[-500, box.y - 50], [-300, box.y - 40]])]), paper);
+    expect(top.text.y).toBeGreaterThan(234);
   });
 
   it("P4: ink beside the frame but outside the box does not move it", () => {
@@ -91,6 +104,7 @@ describe("placeRootText", () => {
       expect(() => placeRootText("Hi", page(), paper, region)).toThrow("region is outside the page");
     }
     expect(() => placeRootText("one\ntwo\nthree", page(), paper, { ...ok, height: 100 })).toThrow("text does not fit the region");
+    expect(() => placeRootText("Hi", page(), paper, { ...ok, width: 10 })).toThrow("text does not fit the region");
     const ink = page([stroke([[-310, 950], [-290, 960]])]);
     expect(() => placeRootText("Hi", ink, paper, ok)).toThrow("region overlaps existing ink");
     // above, below, left and right of the box

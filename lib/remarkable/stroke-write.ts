@@ -195,15 +195,15 @@ async function readBack(id: string, pageId: string, docHash: string): Promise<Bu
 }
 
 // Reads the page back and compares it with what was written. ok comes from the bytes alone;
-// a failed read is tried twice, a failed render only drops nonWhiteAfter. check throws on a
-// page that does not parse.
+// a failed read is tried twice, a failed render (svg is lazy, so it runs in the informational
+// try) only drops nonWhiteAfter. check throws on a page that does not parse.
 async function verify<B extends Base>(
   id: string,
   pageId: string,
   docHash: string,
   b: B,
   newPageHash: string,
-  check: (back: Buffer, b: B) => { ok: boolean; nonWhiteSvg: string },
+  check: (back: Buffer, b: B) => { ok: boolean; svg: () => string },
 ): Promise<Verified> {
   const fail = (reason: string, prefixIdentical = false): Verified => ({ ok: false, reason, prefixIdentical, nonWhiteAfter: null });
   let back: Buffer | null | undefined;
@@ -217,7 +217,7 @@ async function verify<B extends Base>(
   if (back === undefined) return fail("error");
   if (back === null) return fail("doc_changed");
   const prefixIdentical = back.subarray(0, b.orig.length).equals(b.orig);
-  let checked: { ok: boolean; nonWhiteSvg: string };
+  let checked: { ok: boolean; svg: () => string };
   try {
     checked = check(back, b);
   } catch {
@@ -226,7 +226,7 @@ async function verify<B extends Base>(
   if (!(prefixIdentical && sha256(back) === newPageHash && checked.ok)) return fail("mismatch", prefixIdentical);
   let nonWhiteAfter: number | null = null;
   try {
-    nonWhiteAfter = await nonWhitePixels(checked.nonWhiteSvg);
+    nonWhiteAfter = await nonWhitePixels(checked.svg());
   } catch {
     // informational only
   }
@@ -246,9 +246,10 @@ export async function writePage<B extends Base, R extends Record<string, unknown
   tool: "write_page_strokes" | "write_page_text",
   input: { id: string; page: number; expectedPageHash?: string },
   build: (snap: Snapshot, rmId: string) => Promise<B>,
-  check: (back: Buffer, b: B) => { ok: boolean; nonWhiteSvg: string },
+  check: (back: Buffer, b: B) => { ok: boolean; svg: () => string },
   result: (b: B) => R,
 ) {
+  assertAllowed(input.id);
   const { id, page } = input;
   const started = Date.now();
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -348,12 +349,12 @@ export async function writePage<B extends Base, R extends Record<string, unknown
   throw new RemarkableError("unavailable", 412, "generation conflict; nothing committed after 3 attempts");
 }
 
-function checkStrokes(back: Buffer, b: Built): { ok: boolean; nonWhiteSvg: string } {
+function checkStrokes(back: Buffer, b: Built): { ok: boolean; svg: () => string } {
   const strokes = parseRm(back).strokes;
   const n = b.parsed.strokes.length;
   return {
     ok: strokes.length === n + b.added && isDeepStrictEqual(strokes.slice(0, n), b.parsed.strokes),
-    nonWhiteSvg: strokesToSvg(strokes),
+    svg: () => strokesToSvg(strokes),
   };
 }
 

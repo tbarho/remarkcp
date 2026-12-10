@@ -27,18 +27,22 @@ const FRAME_X = -468;
 const FRAME_Y = 234;
 const FRAME_WIDTH = 936;
 const BODY = 1;
+// One body line: the device may place or wrap the text a line off our metrics, so default
+// placement keeps this much clear of ink above and below the box.
+const LINE_SLACK = 70;
 
 export type TextInput = { id: string; page: number; text: string; expectedPageHash?: string; region?: Region };
 
 // Printable ASCII and newline only: rmscene writes is_ascii = 1 and counts bytes, while CRDT
 // character ids count characters, so anything else could put later ids inside the run.
 export function checkPageText(raw: string): string {
+  // positions are counted in what the caller sent, before line ends are normalised
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c !== 0x0a && c !== 0x0d && (c < 0x20 || c > 0x7e)) throw invalid(`unsupported character at position ${i}`);
+  }
   const text = raw.replace(/\r\n?/g, "\n").trimEnd();
   if (!text || text.length > MAX_TEXT) throw invalid(`text must be 1 to ${MAX_TEXT} characters`);
-  for (let i = 0; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (text[i] !== "\n" && (c < 0x20 || c > 0x7e)) throw invalid(`unsupported character at position ${i}`);
-  }
   if (text.split("\n").length > MAX_PARAGRAPHS) throw invalid(`text has more than ${MAX_PARAGRAPHS} paragraphs`);
   return text;
 }
@@ -47,9 +51,10 @@ function rootText(text: string, pos: { x: number; y: number; width: number }): R
   return { ...pos, width: Math.fround(pos.width), paragraphs: text.split("\n").map((t) => ({ style: BODY, text: t })) };
 }
 
-function hits(box: Bbox, rects: Rect[]): boolean {
+function hits(box: Bbox, rects: Rect[], slack = 0): boolean {
+  const v = PAD + slack;
   return rects.some(
-    (r) => box.x - PAD < r.x1 && box.x + box.width + PAD > r.x0 && box.y - PAD < r.y1 && box.y + box.height + PAD > r.y0,
+    (r) => box.x - PAD < r.x1 && box.x + box.width + PAD > r.x0 && box.y - v < r.y1 && box.y + box.height + v > r.y0,
   );
 }
 
@@ -75,14 +80,14 @@ export function placeRootText(
     // the box top sits a fixed distance below pos_y, so one layout at y = 0 gives pos_y
     const top = at(region.x, 0, region.width).box.y;
     const got = at(region.x, region.y - top, region.width);
-    if (got.box.height > region.height) throw invalid("text does not fit the region");
+    if (got.box.height > region.height || got.box.width > region.width) throw invalid("text does not fit the region");
     if (hits(got.box, rects)) throw invalid("region overlaps existing ink");
     return { text: got.t, bbox: pad(got.box), lines: got.lines.length };
   }
   for (let y = FRAME_Y; ; y += ROW_STEP) {
     const got = at(FRAME_X, y, FRAME_WIDTH);
     if (got.box.y + got.box.height > H - MARGIN) break;
-    if (!hits(got.box, rects)) return { text: got.t, bbox: pad(got.box), lines: got.lines.length };
+    if (!hits(got.box, rects, LINE_SLACK)) return { text: got.t, bbox: pad(got.box), lines: got.lines.length };
   }
   throw invalid("no empty space on page; pass region");
 }
@@ -140,11 +145,11 @@ async function buildText(snap: Snapshot, rmId: string, text: string, input: Text
   }
 }
 
-function checkBack(back: Buffer, b: Built): { ok: boolean; nonWhiteSvg: string } {
+function checkBack(back: Buffer, b: Built): { ok: boolean; svg: () => string } {
   const page = parseRm(back);
   return {
     ok: isDeepStrictEqual(page.strokes, b.parsed.strokes) && isDeepStrictEqual(page.rootText, b.expected),
-    nonWhiteSvg: strokesToSvg(page.strokes, undefined, page.rootText),
+    svg: () => strokesToSvg(page.strokes, undefined, page.rootText),
   };
 }
 
