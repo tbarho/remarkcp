@@ -59,7 +59,15 @@ const sorted = (lines: Line[]) => lines.every((l, i) => i === 0 || lines[i - 1].
 export function fakeCloud(seeds: Seed[], options: { rootSchema?: "3" | "4" } = {}) {
   const blobs = new Map<string, Buffer>();
   const requests: Request[] = [];
-  const state = { hash: "", generation: 7, conflicts: 0, rejected: [] as string[] };
+  const state = {
+    hash: "",
+    generation: 7,
+    conflicts: 0,
+    rejected: [] as string[],
+    // Runs first for every request with a per method+url call count; a Response replaces the cloud's.
+    intercept: undefined as ((req: Request, n: number) => Response | undefined) | undefined,
+  };
+  const calls = new Map<string, number>();
 
   const put = (bytes: Uint8Array | string) => {
     const buf = Buffer.from(bytes);
@@ -144,7 +152,12 @@ export function fakeCloud(seeds: Seed[], options: { rootSchema?: "3" | "4" } = {
     const headers = new Headers(init?.headers);
     const raw = init?.body;
     const body = raw == null ? Buffer.alloc(0) : Buffer.from(raw as Uint8Array | string);
-    requests.push({ method, url, headers, body });
+    const req = { method, url, headers, body };
+    requests.push(req);
+    const n = (calls.get(`${method} ${url}`) ?? 0) + 1;
+    calls.set(`${method} ${url}`, n);
+    const faked = state.intercept?.(req, n);
+    if (faked) return faked;
 
     if (url === USER_TOKEN_URL) return new Response("user-token");
     if (url === ROOT_GET_URL) {
@@ -190,8 +203,32 @@ export function fakeCloud(seeds: Seed[], options: { rootSchema?: "3" | "4" } = {
 
   const text = (hash: string) => blobs.get(hash)!.toString();
 
+  // The tablet syncing: replaces one file (null removes it) of a document and swaps the root, bumping the generation.
+  const tabletWrite = (id: string, name: string, bytes: Uint8Array | string | null) => {
+    const rootText = text(state.hash);
+    const rootV4 = rootText.startsWith("4\n");
+    const rootLines = parseIndex(rootText);
+    const entry = rootLines.find((row) => row.id === id)!;
+    const docText = text(entry.hash);
+    const v4 = docText.startsWith("4\n");
+    const file = bytes === null ? null : put(bytes);
+    const rows = parseIndex(docText, id).flatMap((f) => (f.id !== name ? [f] : file ? [{ ...f, ...file }] : []));
+    const size = rows.reduce((sum, f) => sum + f.size, 0);
+    const header = v4 ? ["4", `0:${id}:${rows.length}:${size}`] : ["3"];
+    const index = `${[...header, ...rows.map((f) => `${f.hash}:0:${f.id}:0:${f.size}`)].join("\n")}\n`;
+    const hash = v4 ? sha256(index) : sha256(Buffer.concat(rows.map((f) => Buffer.from(f.hash, "hex"))));
+    blobs.set(hash, Buffer.from(index));
+    const lines = rootLines.map((row) => (row.id === id ? { ...row, hash, size } : row));
+    const total = lines.reduce((sum, l) => sum + l.size, 0);
+    const rootHeader = rootV4 ? ["4", `0:.:${lines.length}:${total}`] : ["3"];
+    const body = `${[...rootHeader, ...lines.map((l) => `${l.hash}:${l.type}:${l.id}:${l.files}:${l.size}`)].join("\n")}\n`;
+    state.hash = put(body).hash;
+    state.generation++;
+  };
+
   return {
     state,
+    tabletWrite,
     blobs,
     requests,
     fetchMock,

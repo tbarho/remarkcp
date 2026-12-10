@@ -21,9 +21,9 @@ export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
 export type UploadFormat = "markdown" | "html" | "pdf" | "epub";
 
-type RootEntry = { hash: string; id: string; files: number; size: number };
+export type RootEntry = { hash: string; id: string; files: number; size: number };
 
-type Schema = "3" | "4";
+export type Schema = "3" | "4";
 
 type Item = {
   schema: Schema;
@@ -45,7 +45,7 @@ function invalid(message: string): RemarkableError {
   return new RemarkableError("invalid_input", 0, message);
 }
 
-function sha256(bytes: Buffer): string {
+export function sha256(bytes: Buffer): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
@@ -98,12 +98,17 @@ function check(res: Response): Response {
   return res;
 }
 
-async function getBlob(hash: string, name: string): Promise<string> {
+// Raw bytes of a cloud blob, untrimmed.
+export async function getBytes(hash: string, name: string): Promise<Buffer> {
   if (!BLOB_HASH.test(hash)) throw new RemarkableError("unavailable");
-  return (await check(await call("GET", `${FILES_URL}/${hash}`, { "rm-filename": name })).text()).trim();
+  return Buffer.from(await check(await call("GET", `${FILES_URL}/${hash}`, { "rm-filename": name })).arrayBuffer());
 }
 
-async function putBlob(name: string, bytes: Buffer, hash = sha256(bytes)): Promise<FileEntry> {
+async function getBlob(hash: string, name: string): Promise<string> {
+  return (await getBytes(hash, name)).toString().trim();
+}
+
+export async function putBlob(name: string, bytes: Buffer, hash = sha256(bytes)): Promise<FileEntry> {
   check(
     await call(
       "PUT",
@@ -130,7 +135,7 @@ function json(text: string): unknown {
   }
 }
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+export const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function byId<T extends { id: string }>(a: T, b: T): number {
   return a.id < b.id ? -1 : 1;
@@ -139,7 +144,7 @@ function byId<T extends { id: string }>(a: T, b: T): number {
 // Strict v3/v4 index parse. The write path rewrites what it reads, so any line
 // it does not fully understand must stop the write instead of being dropped.
 // A v4 header names "." for the root and the document id for a docSchema.
-function parseIndex(text: string, name: string, owner: string): { schema: Schema; entries: RootEntry[] } {
+export function parseIndex(text: string, name: string, owner: string): { schema: Schema; entries: RootEntry[] } {
   const malformed = () => new RemarkableError("unavailable", 0, `malformed index ${name}`);
   const [schema, ...lines] = text.split("\n");
   if (schema !== "3" && schema !== "4") throw malformed();
@@ -159,22 +164,27 @@ function parseIndex(text: string, name: string, owner: string): { schema: Schema
   return { schema, entries };
 }
 
-async function loadRoot(): Promise<{ generation: number; entries: RootEntry[] }> {
+// The root pointer only: hash and generation, without the index.
+export async function rootHead(): Promise<{ hash: string; generation: number }> {
   const text = await check(await call("GET", ROOT_GET_URL, {})).text();
   const root = rootResponse.safeParse(json(text));
   if (!root.success) throw new RemarkableError("unavailable");
-  const { hash, generation } = root.data;
-  if (!hash) return { generation, entries: [] };
-  return { generation, entries: parseIndex(await getBlob(hash, "root.docSchema"), "root.docSchema", ".").entries };
+  return root.data;
 }
 
-async function documentFiles(entry: RootEntry): Promise<{ schema: Schema; files: FileEntry[] }> {
+export async function loadRoot(): Promise<{ hash: string; generation: number; entries: RootEntry[] }> {
+  const { hash, generation } = await rootHead();
+  if (!hash) return { hash, generation, entries: [] };
+  return { hash, generation, entries: parseIndex(await getBlob(hash, "root.docSchema"), "root.docSchema", ".").entries };
+}
+
+export async function documentFiles(entry: RootEntry): Promise<{ schema: Schema; files: FileEntry[] }> {
   const name = `${entry.id}.docSchema`;
   const { schema, entries } = parseIndex(await getBlob(entry.hash, name), name, entry.id);
   return { schema, files: entries.map(({ hash, id, size }) => ({ hash, id, size })) };
 }
 
-function rootIndex(entries: RootEntry[]): Buffer {
+export function rootIndex(entries: RootEntry[]): Buffer {
   const sorted = [...entries].sort(byId);
   const total = sorted.reduce((sum, entry) => sum + entry.size, 0);
   const lines = [
@@ -187,7 +197,7 @@ function rootIndex(entries: RootEntry[]): Buffer {
 
 // Uploads a docSchema in the given schema, like rmapi-js putEntries. A v3 hash
 // is sha256 of the sorted binary file hashes; a v4 hash is sha256 of the body.
-async function putDocument(id: string, files: FileEntry[], schema: Schema = "3"): Promise<RootEntry> {
+export async function putDocument(id: string, files: FileEntry[], schema: Schema = "3"): Promise<RootEntry> {
   const sorted = [...files].sort(byId);
   const size = sorted.reduce((sum, f) => sum + f.size, 0);
   const header = schema === "4" ? [`0:${id}:${sorted.length}:${size}`] : [];
@@ -199,30 +209,34 @@ async function putDocument(id: string, files: FileEntry[], schema: Schema = "3")
   return { hash, id, files: sorted.length, size };
 }
 
+// Swaps the root. Returns the new generation, or null on a 412 generation conflict.
+// Like rmapi, a 200 that echoes another root hash did not commit ours.
+export async function putRoot(hash: string, generation: number): Promise<number | null> {
+  const body = Buffer.from(JSON.stringify({ broadcast: true, hash, generation }));
+  const res = await call(
+    "PUT",
+    ROOT_PUT_URL,
+    {
+      "rm-filename": "roothash",
+      "content-type": "application/octet-stream",
+      "x-goog-hash": `crc32c=${crc32c(body)}`,
+    },
+    new Uint8Array(body),
+  );
+  if (res.status === 412) return null;
+  const root = rootResponse.safeParse(json(await check(res).text()));
+  if (!root.success || root.data.hash !== hash) {
+    throw new RemarkableError("unavailable", res.status, "root hash mismatch; the write may have been applied, list before retrying");
+  }
+  return root.data.generation;
+}
+
 // Reads the root, applies mutate, then swaps the root with a generation check.
 async function commit(mutate: (entries: RootEntry[]) => Promise<RootEntry[]>): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     const { generation, entries } = await loadRoot();
     const { hash } = await putBlob("root.docSchema", rootIndex(await mutate(entries)));
-    const body = Buffer.from(JSON.stringify({ broadcast: true, hash, generation }));
-    const res = await call(
-      "PUT",
-      ROOT_PUT_URL,
-      {
-        "rm-filename": "roothash",
-        "content-type": "application/octet-stream",
-        "x-goog-hash": `crc32c=${crc32c(body)}`,
-      },
-      new Uint8Array(body),
-    );
-    if (res.status !== 412) {
-      // Like rmapi, a 200 that echoes another root hash did not commit ours.
-      const root = rootResponse.safeParse(json(await check(res).text()));
-      if (!root.success || root.data.hash !== hash) {
-        throw new RemarkableError("unavailable", res.status, "root hash mismatch; the write may have been applied, list before retrying");
-      }
-      return;
-    }
+    if ((await putRoot(hash, generation)) !== null) return;
     if (attempt === MAX_ATTEMPTS) {
       throw new RemarkableError("unavailable", 412, "generation conflict");
     }

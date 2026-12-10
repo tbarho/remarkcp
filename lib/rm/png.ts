@@ -21,7 +21,8 @@ function wasm(): Promise<void> {
   return ready;
 }
 
-export async function svgToPng(svg: string): Promise<Uint8Array> {
+// Opens the SVG fitted to the output caps; the caller frees it.
+async function fitted(svg: string): Promise<InstanceType<typeof Resvg>> {
   await wasm();
   const open = (fitTo: { mode: "height" | "width"; value: number }) =>
     new Resvg(svg, { fitTo, font: { loadSystemFonts: false } });
@@ -41,8 +42,30 @@ export async function svgToPng(svg: string): Promise<Uint8Array> {
     resvg.free();
     resvg = open(fitTo);
   }
+  return resvg;
+}
+
+export async function svgToPng(svg: string): Promise<Uint8Array> {
+  const resvg = await fitted(svg);
   try {
     return resvg.render().asPng();
+  } finally {
+    resvg.free();
+  }
+}
+
+// Pixels that are not near white after compositing on white, at the svgToPng size.
+export async function nonWhitePixels(svg: string): Promise<number> {
+  const resvg = await fitted(svg);
+  try {
+    const { pixels } = resvg.render();
+    let n = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const a = pixels[i + 3] / 255;
+      const over = (c: number) => c * a + 255 * (1 - a);
+      if (Math.min(over(pixels[i]), over(pixels[i + 1]), over(pixels[i + 2])) < 250) n++;
+    }
+    return n;
   } finally {
     resvg.free();
   }
