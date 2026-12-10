@@ -1,13 +1,15 @@
 import { randomBytes } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { RmError, parseRm, strokesToSvg } from "@/lib/rm";
+import { RmError, parseRm, penStyle, strokesToSvg, type RmText } from "@/lib/rm";
 import { svgToPng } from "@/lib/rm/png";
+import { devicePage } from "./device-page";
 import { pngPixels } from "./png-pixels";
 import {
   badTagLine,
   emptyRootText,
   longVaruintLine,
   skipBlock,
+  textFrame,
   writeGlyph,
   writeLegacyRm,
   writeLine,
@@ -30,6 +32,18 @@ describe("parseRm", () => {
       text: "# Title\n**Bold**\n\n- Item\nPlain",
       highlights: [],
       strokes: [],
+      rootText: {
+        x: -468,
+        y: 234,
+        width: 936,
+        paragraphs: [
+          { style: 2, text: "Title" },
+          { style: 3, text: "Bold" },
+          { style: 1, text: "" },
+          { style: 4, text: "Item" },
+          { style: 1, text: "Plain" },
+        ],
+      },
     });
   });
 
@@ -108,6 +122,7 @@ describe("parseRm", () => {
       text: "Note",
       highlights: [{ text: "marked", color: "yellow" }],
       strokes: [],
+      rootText: { x: -468, y: 234, width: 936, paragraphs: [{ style: 1, text: "Note" }] },
     });
   });
 
@@ -219,7 +234,7 @@ describe("parseRm", () => {
       ],
     });
     expect(strokesToSvg(parseRm(buf).strokes)).toMatchInlineSnapshot(
-      `"<svg xmlns="http://www.w3.org/2000/svg" width="1404" height="1872" viewBox="-702 0 1404 1872"><rect x="-702" y="0" width="1404" height="1872" fill="white"/><polyline points="0.0,100.0 50.0,150.0" fill="none" stroke="black" stroke-width="2" stroke-opacity="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"`,
+      `"<svg xmlns="http://www.w3.org/2000/svg" width="1404" height="1872" viewBox="-702 0 1404 1872"><rect x="-702" y="0" width="1404" height="1872" fill="white"/><polyline points="0.0,100.0 50.0,150.0" fill="none" stroke="black" stroke-width="2.5" stroke-opacity="1" stroke-linecap="round" stroke-linejoin="round"/></svg>"`,
     );
   });
 
@@ -242,7 +257,7 @@ describe("parseRm", () => {
   });
 
   it("parses a header-only file as empty", () => {
-    expect(parseRm(writeRm())).toEqual({ text: "", highlights: [], strokes: [] });
+    expect(parseRm(writeRm())).toEqual({ text: "", highlights: [], strokes: [], rootText: null });
   });
 
   it("throws on truncated buffers and random bytes", () => {
@@ -295,6 +310,7 @@ describe("parseRm v3/v5", () => {
     expect(page).toEqual({
       text: "",
       highlights: [],
+      rootText: null,
       strokes: [
         {
           tool: 15,
@@ -317,7 +333,7 @@ describe("parseRm v3/v5", () => {
   });
 
   it("parses a v5 page with no layers as empty", () => {
-    expect(parseRm(writeLegacyRm(5, []))).toEqual({ text: "", highlights: [], strokes: [] });
+    expect(parseRm(writeLegacyRm(5, []))).toEqual({ text: "", highlights: [], strokes: [], rootText: null });
   });
 
   it("renders v5 ink where it was drawn, not shifted half a page", async () => {
@@ -493,28 +509,69 @@ describe("strokesToSvg pen styles", () => {
     )?.slice(1) ?? null;
 
   it.each([
-    [4, ["black", "3.6", "1"]],
-    [17, ["black", "3.6", "1"]],
+    [4, ["black", "1.8", "1"]],
+    [17, ["black", "1.8", "1"]],
     [5, ["black", "15", "0.3"]],
     [18, ["black", "15", "0.3"]],
-    [1, ["black", "2", "0.7"]],
-    [14, ["black", "2", "0.7"]],
-    [7, ["black", "2", "0.7"]],
-    [13, ["black", "2", "0.7"]],
-    [3, ["black", "2", "0.9"]],
-    [16, ["black", "2", "0.9"]],
-    [6, ["white", "4", "1"]],
-    [23, ["black", "2", "0.1"]],
-    [2, ["black", "2", "1"]],
+    [1, ["black", "1.12", "0.3"]],
+    [14, ["black", "1.12", "0.3"]],
+    [7, ["black", "1", "0.7"]],
+    [13, ["black", "1", "0.7"]],
+    [3, ["black", "2", "1"]],
+    [16, ["black", "2", "1"]],
+    [6, ["white", "2", "1"]],
+    [23, ["black", "12", "0.1"]],
+    [2, ["black", "2.5", "1"]],
+    [15, ["black", "2.5", "1"]],
+    [0, ["black", "1.4", "1"]],
+    [12, ["black", "1.4", "1"]],
+    [21, ["black", "2", "1"]],
+    [99, ["black", "2", "1"]],
   ])("tool %i draws as [color, width, opacity] %j", (tool, want) => {
     expect(style(tool)).toEqual(want);
   });
 
-  it("floors zero width to 1 and skips erase-area, non-finite widths and points", () => {
-    expect(style(2, 0)).toEqual(["black", "1", "1"]);
+  // w 4, pressure 90 / 255, speed 10, tilt 0.7885, thickness 2
+  const busy = { x: 0, y: 0, speed: 40, direction: 32, width: 16, pressure: 90 };
+  it.each([
+    [17, 3.6],
+    [15, 4.75294],
+    [3, 3.68461],
+    [21, 5.17522],
+    [0, 3.76756],
+    [14, 4.77602],
+    [18, 15],
+    [7, 4],
+    [6, 4],
+    [23, 12],
+  ])("tool %i at a busy point is %f wide", (tool, width) => {
+    expect(penStyle({ tool, color: "black", thickness: 2, points: [busy] })!.width).toBeCloseTo(width, 4);
+  });
+
+  it("averages the width over the points", () => {
+    const wide = { ...p, width: 16 };
+    expect(penStyle({ tool: 3, color: "black", thickness: 1, points: [p, wide] })!.width).toBe(3);
+    expect(penStyle({ tool: 18, color: "black", thickness: 1, points: [{ ...p, width: 120 }, { ...p, width: 120 }] })!.width).toBe(30);
+  });
+
+  it("caps pencil width at 10 times the thickness and keeps opacity from pressure", () => {
+    expect(penStyle({ tool: 14, color: "black", thickness: 1, points: [{ ...p, width: 400 }] })!.width).toBe(10);
+    const hard = penStyle({ tool: 14, color: "black", thickness: 1, points: [{ ...p, pressure: 255 }] })!;
+    expect(hard.opacity).toBeCloseTo(0.9, 6);
+  });
+
+  it("floors zero and negative width to 1 and skips erase-area, non-finite widths and points", () => {
+    expect(style(4, 0)).toEqual(["black", "1", "1"]);
+    expect(style(3, 1, [{ ...p, width: 0 }])).toEqual(["black", "1", "1"]);
     expect(style(8)).toBeNull();
-    expect(style(2, Number.NaN)).toBeNull();
+    expect(style(4, Number.NaN)).toBeNull();
     expect(style(2, 1, [{ ...p, x: Number.NaN }])).toBeNull();
+  });
+
+  it("draws a device fineliner stroke (point width 16, thickness 2) at 3.6, not 14.4", () => {
+    const svg = strokesToSvg(parseRm(devicePage({ strokes: [[{ x: 0, y: 100 }, { x: 50, y: 100 }]] })).strokes);
+    expect(svg).toContain('stroke-width="3.6"');
+    expect(svg).not.toContain("14.4");
   });
 });
 
@@ -535,5 +592,90 @@ describe("strokesToSvg margin on small PDF pages", () => {
     const [fx, fy, fw, fh] = box(strokesToSvg([ink(1e7, 1e7)], page));
     expect([fx + fw, fy + fh]).toEqual([1404, 3744]);
     expect(box(strokesToSvg([ink(-1e7, -1e7)], page)).slice(0, 2)).toEqual([-1404, -1872]);
+  });
+});
+
+describe("parseRm rootText", () => {
+  it("reads the tablet's position and width, with defaults when the block has none", () => {
+    const framed = parseRm(writeRm({ paragraphs: [{ text: "Hi" }], frame: textFrame(-100.5, 300, 700) })).rootText;
+    expect(framed).toEqual({ x: -100.5, y: 300, width: 700, paragraphs: [{ style: 1, text: "Hi" }] });
+    const noWidth = parseRm(writeRm({ paragraphs: [{ text: "Hi" }], frame: textFrame(5, 6) })).rootText;
+    expect(noWidth).toMatchObject({ x: 5, y: 6, width: 936 });
+    const bare = parseRm(writeRm({ paragraphs: [{ text: "Hi" }] })).rootText;
+    expect(bare).toMatchObject({ x: -468, y: 234, width: 936 });
+  });
+
+  it("keeps each paragraph's style, empty paragraphs, and drops deleted characters", () => {
+    const styles = [0, 1, 2, 3, 4, 5, 6, 7, 10];
+    const page = parseRm(writeRm({ paragraphs: [...styles.map((style) => ({ text: `p${style}`, style })), { text: "" }] }));
+    expect(page.rootText!.paragraphs).toEqual([...styles.map((style) => ({ style, text: `p${style}` })), { style: 1, text: "" }]);
+    // the .text output keeps dropping the empty final paragraph
+    expect(page.text.endsWith("1. p10")).toBe(true);
+    const end: [number, number] = [0, 0];
+    const gone = parseRm(
+      writeRm({
+        items: [
+          { id: [1, 1], left: end, right: end, text: "ab" },
+          { id: [1, 3], left: [1, 2], right: end, deleted: 2 },
+        ],
+      }),
+    );
+    expect(gone.rootText!.paragraphs).toEqual([{ style: 1, text: "ab" }]);
+  });
+
+  it("is an empty paragraph for a block with no items, and null without a block", () => {
+    expect(parseRm(Buffer.concat([writeRm(), emptyRootText()])).rootText!.paragraphs).toEqual([{ style: 1, text: "" }]);
+    expect(parseRm(writeRm()).rootText).toBeNull();
+  });
+
+  it("takes the last block's frame and paragraphs when there are two, and joins their text", () => {
+    const first = writeRm({ paragraphs: [{ text: "A" }], frame: textFrame(1, 2, 3) });
+    const second = writeRm({ paragraphs: [{ text: "B" }], frame: textFrame(5, 6) }).subarray(43);
+    const page = parseRm(Buffer.concat([first, second]));
+    expect(page.text).toBe("A\nB");
+    expect(page.rootText).toEqual({ x: 5, y: 6, width: 936, paragraphs: [{ style: 1, text: "B" }] });
+  });
+});
+
+describe("strokesToSvg typed text", () => {
+  const text = (t: string, over: Partial<RmText> = {}): RmText => ({
+    x: -468,
+    y: 234,
+    width: 936,
+    paragraphs: [{ style: 1, text: t }],
+    ...over,
+  });
+  const ink = { tool: 2, color: "black", thickness: 1, points: [{ x: 0, y: 0, speed: 0, direction: 0, width: 8, pressure: 0 }] };
+
+  it("draws one text element per line, under the strokes", () => {
+    const svg = strokesToSvg([ink], undefined, text("Hello"));
+    expect(svg).toContain(
+      '<text x="-468.0" y="216.0" font-family="Liberation Sans" font-size="21.97" font-weight="400" fill="black" xml:space="preserve">Hello</text>',
+    );
+    expect(svg.indexOf("<text")).toBeLessThan(svg.indexOf("<polyline"));
+    expect(strokesToSvg([ink], undefined, null)).not.toContain("<text");
+  });
+
+  it("draws headings bold and larger", () => {
+    const svg = strokesToSvg([], undefined, text("T", { paragraphs: [{ style: 2, text: "T" }] }));
+    expect(svg).toContain('y="296.0" font-family="Liberation Sans" font-size="43.94" font-weight="700"');
+  });
+
+  it("escapes markup and drops characters XML 1.0 forbids", () => {
+    const svg = strokesToSvg([], undefined, text('a<b>&"c"\u0001\u000b\ufffe\ud800x\udc00y\u{1F600}'));
+    expect(svg).toContain(">a&lt;b&gt;&amp;&quot;c&quot;xy\u{1F600}</text>");
+  });
+
+  it("grows the canvas of a PDF page to the text, like ink", () => {
+    const page = { width: 200, height: 200, href: "data:x" };
+    const viewBox = (svg: string) => svg.match(/viewBox="([^"]+)"/)![1].split(" ").map(Number);
+    const below = viewBox(strokesToSvg([], page, text("low", { x: -90, y: 400 })));
+    expect(below[1] + below[3]).toBeGreaterThan(380);
+    const above = viewBox(strokesToSvg([], page, text("high", { x: -90, y: -300 })));
+    expect(above[1]).toBeLessThan(-300);
+    const right = viewBox(strokesToSvg([], page, text("w".repeat(30), { x: 50, y: 100 })));
+    expect(right[0] + right[2]).toBeGreaterThan(300);
+    // no text on a PDF page: just the page
+    expect(viewBox(strokesToSvg([], page, null))).toEqual([-100, 0, 200, 200]);
   });
 });

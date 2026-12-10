@@ -35,3 +35,14 @@ describe("svgToPng", () => {
     expect([edge.width, edge.height]).toEqual([2400, 1200]);
   });
 });
+
+describe("typed text", () => {
+  const textSvg = (family: string) =>
+    `<svg xmlns="http://www.w3.org/2000/svg" width="400" height="100"><rect width="400" height="100" fill="white"/><text x="10" y="60" font-family="${family}" font-size="40" fill="black">Hello</text></svg>`;
+
+  it("draws text from the bundled Liberation Sans, and falls back to it for another family", async () => {
+    const { nonWhitePixels } = await import("@/lib/rm/png");
+    expect(await nonWhitePixels(textSvg("Liberation Sans"))).toBeGreaterThan(200);
+    expect(await nonWhitePixels(textSvg("No Such Family"))).toBeGreaterThan(200);
+  });
+});

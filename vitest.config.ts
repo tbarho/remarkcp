@@ -29,6 +29,7 @@ export default defineConfig({
         "lib/rm/font.ts",
         "lib/rm/index.ts",
         "lib/rm/png.ts",
+        "lib/rm/text.ts",
         "lib/rm/write.ts",
       ],
       reporter: [["text", { skipFull: false }]],

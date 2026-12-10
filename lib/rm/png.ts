@@ -21,11 +21,32 @@ function wasm(): Promise<void> {
   return ready;
 }
 
+let fonts: Promise<Uint8Array[]> | undefined;
+
+// Liberation Sans from pdf.js: resvg-wasm has no system fonts, so typed text needs these.
+function fontBuffers(): Promise<Uint8Array[]> {
+  fonts ??= Promise.all(
+    ["Regular", "Bold"].map((weight) =>
+      readFile(
+        require.resolve(
+          /* turbopackIgnore: true */ `pdfjs-dist/standard_fonts/LiberationSans-${weight}.ttf`,
+        ),
+      ),
+    ),
+  ).catch((err: unknown) => {
+    fonts = undefined;
+    throw err;
+  });
+  return fonts;
+}
+
 // Opens the SVG fitted to the output caps; the caller frees it.
 async function fitted(svg: string): Promise<InstanceType<typeof Resvg>> {
   await wasm();
-  const open = (fitTo: { mode: "height" | "width"; value: number }) =>
-    new Resvg(svg, { fitTo, font: { loadSystemFonts: false } });
+  const font = svg.includes("<text")
+    ? { loadSystemFonts: false, fontBuffers: await fontBuffers(), defaultFontFamily: "Liberation Sans" }
+    : { loadSystemFonts: false };
+  const open = (fitTo: { mode: "height" | "width"; value: number }) => new Resvg(svg, { fitTo, font });
   let resvg = open({ mode: "height", value: MAX_HEIGHT });
   const ratio = resvg.width / resvg.height;
   // very wide canvases fit to the width cap; a fitted side under 1 px is out of range

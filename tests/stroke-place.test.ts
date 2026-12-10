@@ -8,7 +8,7 @@ const stroke = (pts: [number, number][], tool = 17, width = 16, thickness = 2): 
   thickness,
   points: pts.map(([x, y]) => ({ x, y, speed: 0, direction: 0, width, pressure: 90 })),
 });
-const page = (strokes: RmStroke[] = [], text = ""): RmPage => ({ text, highlights: [], strokes });
+const page = (strokes: RmStroke[] = [], text = ""): RmPage => ({ text, highlights: [], strokes, rootText: null });
 const paper = { w: 1404, h: 1872 };
 const minY = (r: { strokes: { y: number }[][] }) => Math.min(...r.strokes.flat().map((p) => p.y));
 const minX = (r: { strokes: { x: number }[][] }) => Math.min(...r.strokes.flat().map((p) => p.x));
@@ -107,8 +107,8 @@ describe("placeText", () => {
   it("P12: eraser-free widths: highlighter pads by 15 and fineliner by its width", () => {
     const hl = page([stroke([[0, 100], [50, 100]], 5, 16, 2)]);
     const fl = page([stroke([[0, 100], [50, 100]], 17, 16, 2)]);
-    // highlighter width max(8,15)=15 -> pad 7.5+24; fineliner 16/4*2*1.8=14.4 -> pad 7.2+24
+    // highlighter width max(15, mean w 4)=15 -> pad 7.5+24; fineliner 1.8*T=3.6 -> pad 1.8+24
     expect(minY(placeText("HI", hl, paper))).toBeCloseTo(Math.max(72, 100 + 7.5 + 24), 0);
-    expect(minY(placeText("HI", fl, paper))).toBeCloseTo(Math.max(72, 100 + 7.2 + 24), 0);
+    expect(minY(placeText("HI", fl, paper))).toBeCloseTo(Math.max(72, 100 + 1.8 + 24), 0);
   });
 });
