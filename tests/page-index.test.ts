@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { hashRmBytes } from "@/lib/page-index";
 import { preparePage, withOcr } from "@/lib/page-index/prepare";
+import { parseRm, strokesToSvg } from "@/lib/rm";
+import { svgToPng } from "@/lib/rm/png";
 import { writeLine, writeRm } from "./rm-write";
 
 describe("preparePage", () => {
@@ -8,6 +10,15 @@ describe("preparePage", () => {
     const page = await preparePage(writeRm({ paragraphs: [{ text: "Agenda" }] }));
     expect(page?.layers).toEqual([{ provenance: "native", text: "Agenda" }]);
     expect(Buffer.from(page!.pngBytes.subarray(1, 4)).toString()).toBe("PNG");
+  });
+
+  it("renders ink only: typed text is the native layer, not drawn into the PNG", async () => {
+    const line = writeLine({ tool: 2, color: 0, points: [{ x: 0, y: 100 }, { x: 90, y: 100 }] });
+    const bytes = writeRm({ paragraphs: [{ text: "Agenda" }], extra: [line] });
+    const parsed = parseRm(bytes);
+    expect(parsed.rootText).not.toBeNull();
+    const page = await preparePage(bytes);
+    expect(Buffer.from(page!.pngBytes)).toEqual(Buffer.from(await svgToPng(strokesToSvg(parsed.strokes))));
   });
 
   it("adds no native layer for a handwriting-only page", async () => {

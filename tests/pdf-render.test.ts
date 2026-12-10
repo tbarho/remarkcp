@@ -246,8 +246,8 @@ describe("renderPage on PDF documents", () => {
     const img = pngPixels((await renderPage(DOC, 1)).png);
     expect(img.height).toBe(1200);
     expect(img.dark(0, 1000, img.width, 1200)).toBeGreaterThan(30);
-    // canvas is 1256 x 1502 ink units: the page area stays white and keeps its width
-    expect(img.width).toBe(Math.round((1256 / 1502) * 1200));
+    // canvas is 1256 x 1501.25 ink units (ballpoint width 2.5): the page area stays white and keeps its width
+    expect(img.width).toBe(Math.round((1256 / 1501.25) * 1200));
     expect(img.dark(0, 0, img.width, 900)).toBe(0);
   }, 20000);
 

@@ -210,10 +210,13 @@ export function writeRm(
       color: number;
       rgba?: [number, number, number, number];
     }[];
+    // bytes after the text body of a root text block, see textFrame
+    frame?: Buffer;
     extra?: Buffer[];
   } = {},
 ): Uint8Array {
   const parts: Buffer[] = [HEADER];
+  const frame = opts.frame ?? Buffer.alloc(0);
   const rawItems = opts.items;
   if (rawItems?.length) {
     const encoded = rawItems.map((it) => {
@@ -235,6 +238,7 @@ export function writeRm(
             2,
             sub(1, sub(1, Buffer.concat([varuint(rawItems.length), ...encoded]))),
           ),
+          frame,
         ]),
       ),
     );
@@ -281,6 +285,7 @@ export function writeRm(
               ),
             ]),
           ),
+          frame,
         ]),
       ),
     );
@@ -350,6 +355,14 @@ export function writeLegacyRm(
     }
   }
   return new Uint8Array(Buffer.concat(parts));
+}
+
+// pos (sub 3: two f64) and, when given, width (tag 4) of a root text block, as the tablet writes them.
+export function textFrame(x: number, y: number, width?: number): Buffer {
+  const pos = Buffer.alloc(16);
+  pos.writeDoubleLE(x, 0);
+  pos.writeDoubleLE(y, 8);
+  return Buffer.concat([sub(3, pos), ...(width === undefined ? [] : [Buffer.concat([tag(4, 0x4), f32(width)])])]);
 }
 
 // Root text block with no item or format list.

@@ -37,4 +37,6 @@ jobs:
       - run: grep -q index_bg.wasm .next/server/app/mcp/route.js.nft.json
       - run: grep -q 'canvas.*\.node' .next/server/app/mcp/route.js.nft.json
       - run: grep -q standard_fonts .next/server/app/mcp/route.js.nft.json
+      - run: grep -q LiberationSans-Regular.ttf .next/server/app/mcp/route.js.nft.json
+      - run: grep -q LiberationSans-Bold.ttf .next/server/app/mcp/route.js.nft.json
       - run: pnpm smoke:render

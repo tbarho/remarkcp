@@ -1,3 +1,5 @@
+import { layoutRootText, textBox } from "./text";
+
 export class RmError extends Error {
   readonly code = "unavailable" as const;
   constructor(message = "unavailable") {
@@ -24,10 +26,14 @@ export type RmStroke = {
   points: RmPoint[];
 };
 
+export type RmParagraph = { style: number; text: string };
+export type RmText = { x: number; y: number; width: number; paragraphs: RmParagraph[] };
+
 export type RmPage = {
   text: string;
   highlights: RmHighlight[];
   strokes: RmStroke[];
+  rootText: RmText | null;
 };
 
 // v3/v5 per sources: rmrl lines.py, ax3l/lines-are-beautiful; 10 space padding.
@@ -237,10 +243,16 @@ function readItem(cur: Cur): Item {
   return { id, left, right, deleted, text };
 }
 
+// What the tablet writes for a page's text frame; blocks without the optional fields get these.
+const TEXT_X = -468;
+const TEXT_Y = 234;
+const TEXT_WIDTH = 936;
+
 export function readRootText(cur: Cur): {
   items: Item[];
   styles: Map<string, number>;
   stamps: [number, number][];
+  pos: { x: number; y: number; width: number };
 } {
   cur.id(1);
   const body = cur.sub(2);
@@ -265,7 +277,17 @@ export function readRootText(cur: Cur): {
       styles.set(key(char), style.u8());
     }
   }
-  return { items, styles, stamps };
+  const at = cur.optSub(3);
+  const x = at ? at.f64() : TEXT_X;
+  const y = at ? at.f64() : TEXT_Y;
+  const width = cur.has(4, 0x4) ? cur.taggedF32(4) : TEXT_WIDTH;
+  // a corrupt frame must not stall the wrap or put NaN in the page geometry
+  const pos = {
+    x: Number.isFinite(x) ? x : TEXT_X,
+    y: Number.isFinite(y) ? y : TEXT_Y,
+    width: width > 0 && width <= 2 * RM_WIDTH ? width : TEXT_WIDTH,
+  };
+  return { items, styles, stamps, pos };
 }
 
 function hex6(packed: number): string {
@@ -359,29 +381,98 @@ function readLine(
   return { tool, color, thickness, points };
 }
 
+const clamp01 = (x: number): number => Math.min(1, Math.max(0, x));
+
+// Per-point inputs in rmscene units: width / 4 is the drawn width, which already includes the selected size.
+function mean(points: RmPoint[], f: (w: number, p: number, s: number, tilt: number) => number): number {
+  let sum = 0;
+  let n = 0;
+  for (const pt of points) {
+    const v = f(pt.width / 4, pt.pressure / 255, pt.speed / 4, (Math.abs(pt.direction) * 2 * Math.PI) / 255);
+    // a non-finite point is skipped so it cannot poison the stroke's width; negative directions (v1 f32)
+    // are folded to positive for every tool, which deviates from rmc for the linear formulas
+    if (!Number.isFinite(v)) continue;
+    sum += v;
+    n++;
+  }
+  return n ? sum / n : 0;
+}
+
+// Widths follow rmc writing_tools.py (page units, one width per stroke: the mean over its points).
 export function penStyle(stroke: RmStroke): {
   color: string;
   width: number;
   opacity: number;
 } | null {
-  const tool = stroke.tool;
+  const { tool, thickness: t, points } = stroke;
   if (tool === 8) return null;
-  let width = (stroke.points[0].width / 4) * stroke.thickness;
+  let width: number;
   let opacity = 1;
   let color = stroke.color;
-  if (tool === 4 || tool === 17) width *= 1.8;
-  else if (tool === 5 || tool === 18) {
-    width = Math.max(width, 15);
-    opacity = 0.3;
-  } else if (tool === 1 || tool === 14 || tool === 7 || tool === 13) {
-    opacity = 0.7;
-  } else if (tool === 3 || tool === 16) opacity = 0.9;
-  else if (tool === 6) {
-    width *= 2;
-    color = "white";
-  } else if (tool === 23) opacity = 0.1;
+  switch (tool) {
+    case 0:
+    case 12:
+      width = mean(points, (w, p, s, tilt) => 0.7 * ((1 + 1.4 * p) * w - 0.5 * tilt - s / 50));
+      break;
+    case 1:
+    case 14:
+      width = mean(points, (w, p, s, tilt) =>
+        Math.min(0.7 * ((0.8 * t + 0.5 * p) * w - 0.25 * tilt ** 1.8 - (0.6 * s) / 50), 10 * t),
+      );
+      // rmc gives -0.1 (invisible) to zero-pressure points, which v1-era pages have
+      opacity = Math.max(0.3, mean(points, (w, p, s) => clamp01(p - (0.1 * s) / 35) - 0.1));
+      break;
+    case 2:
+    case 15:
+      width = mean(points, (w, p, s) => 0.5 + p + w - (0.5 * s) / 50);
+      break;
+    case 3:
+    case 16:
+      width = mean(points, (w, p, s, tilt) => w - 0.4 * tilt);
+      break;
+    case 4:
+    case 17:
+      width = 1.8 * t;
+      break;
+    case 5:
+    case 18:
+      // the device writes w = 30 here; rmc's fixed 15 would halve it
+      width = Math.max(15, mean(points, (w) => w));
+      opacity = 0.3;
+      break;
+    case 6:
+      width = 2 * t;
+      color = "white";
+      break;
+    case 7:
+    case 13:
+      width = t * t;
+      opacity = 0.7;
+      break;
+    case 21:
+      width = mean(points, (w, p, s, tilt) => (1 + p) * w - 0.3 * tilt);
+      break;
+    case 23:
+      width = 12;
+      opacity = 0.1;
+      break;
+    default:
+      width = mean(points, (w) => w);
+  }
   if (width <= 0) width = 1;
   return { color, width, opacity };
+}
+
+// XML 1.0 forbids these; one of them would fail the whole render.
+const XML_FORBIDDEN = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+function xmlText(text: string): string {
+  return text
+    .replace(XML_FORBIDDEN, "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 export function strokesToSvg(
@@ -391,6 +482,8 @@ export function strokesToSvg(
     width: RM_WIDTH,
     height: RM_HEIGHT,
   },
+  // typed text, drawn under the ink
+  text: RmText | null = null,
 ): string {
   // shortcut: ignore scene group anchors, apply if strokes look shifted off the page
   let n = 0;
@@ -400,6 +493,14 @@ export function strokesToSvg(
   // PDF pages: the canvas is the union of the page and the ink, so notes outside the page still show
   let [minX, minY, maxX, maxY] = [-x0, 0, x0, page.height];
   const lines: string[] = [];
+  const typed = text ? layoutRootText(text, 2 * page.height) : [];
+  const box = textBox(typed);
+  if (page.href && box) {
+    minX = Math.min(minX, box.x);
+    maxX = Math.max(maxX, box.x + box.width);
+    minY = Math.min(minY, box.y);
+    maxY = Math.max(maxY, box.y + box.height);
+  }
   for (const stroke of strokes) {
     const pts = stroke.points.filter(
       (p) => Number.isFinite(p.x) && Number.isFinite(p.y),
@@ -419,7 +520,7 @@ export function strokesToSvg(
     // a tap is one point; a zero-length polyline draws nothing, so repeat it to get a round-cap dot
     const d = (pts.length === 1 ? [pts[0], pts[0]] : pts).map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
     lines.push(
-      `<polyline points="${d}" fill="none" stroke="${style.color}" stroke-width="${style.width}" stroke-opacity="${style.opacity}" stroke-linecap="round" stroke-linejoin="round"/>`,
+      `<polyline points="${d}" fill="none" stroke="${style.color}" stroke-width="${+style.width.toFixed(2)}" stroke-opacity="${+style.opacity.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"/>`,
     );
   }
   // one far-out point must not collapse the page: clip ink beyond a page-sized margin (at least the device frame)
@@ -436,6 +537,11 @@ export function strokesToSvg(
   if (page.href) {
     head.push(
       `<image x="${-x0}" y="0" width="${page.width}" height="${page.height}" href="${page.href}"/>`,
+    );
+  }
+  for (const l of typed) {
+    head.push(
+      `<text x="${l.x.toFixed(1)}" y="${l.y.toFixed(1)}" font-family="Liberation Sans" font-size="${l.size.toFixed(2)}" font-weight="${l.bold ? 700 : 400}" fill="black" xml:space="preserve">${xmlText(l.text)}</text>`,
     );
   }
   lines.unshift(...head);
@@ -609,22 +715,30 @@ function wrap(style: number, text: string): string {
   }
 }
 
-function renderText(items: Item[], styles: Map<string, number>): string {
-  const paras: string[] = [];
+function paragraphs(items: Item[], styles: Map<string, number>): RmParagraph[] {
+  const paras: RmParagraph[] = [];
   let start = END;
   let buf = "";
   for (const item of order(items)) {
     if (item.deleted || !item.text) continue;
     if (item.text === "\n") {
-      paras.push(buf ? wrap(styles.get(start) ?? 0, buf) : "");
+      paras.push({ style: styles.get(start) ?? 1, text: buf });
       buf = "";
       start = key(item.id);
     } else {
       buf += item.text;
     }
   }
-  if (buf) paras.push(wrap(styles.get(start) ?? 0, buf));
-  return paras.join("\n");
+  paras.push({ style: styles.get(start) ?? 1, text: buf });
+  return paras;
+}
+
+function renderText(paras: RmParagraph[]): string {
+  const last = paras.length - 1;
+  return paras
+    .filter((p, i) => p.text || i < last)
+    .map((p) => (p.text ? wrap(p.style, p.text) : ""))
+    .join("\n");
 }
 
 // v3/v5: u32 layers; per layer u32 strokes; per stroke u32 pen, u32 color,
@@ -667,11 +781,12 @@ export function parseRm(buf: Uint8Array): RmPage {
   if (!version) fail();
   const cur = new Cur(buf, HEADER_LEN);
   if (version !== 6) {
-    return { text: "", highlights: [], strokes: readLegacy(cur, version) };
+    return { text: "", highlights: [], strokes: readLegacy(cur, version), rootText: null };
   }
   let text = "";
   const highlights: RmHighlight[] = [];
   const strokes: RmStroke[] = [];
+  let rootText: RmText | null = null;
   const tally = { n: 0 };
   while (cur.left > 0) {
     if (cur.left < 8) fail();
@@ -683,8 +798,10 @@ export function parseRm(buf: Uint8Array): RmPage {
     if (unknown !== 0 || min > current) fail();
     const body = new Cur(cur.bytes(size));
     if (type === 0x07) {
-      const { items, styles } = readRootText(body);
-      const piece = renderText(items, styles);
+      const { items, styles, pos } = readRootText(body);
+      const paras = paragraphs(items, styles);
+      rootText = { ...pos, paragraphs: paras };
+      const piece = renderText(paras);
       text = text ? `${text}\n${piece}` : piece;
     } else if (type === 0x03) {
       const highlight = readGlyph(body);
@@ -694,5 +811,5 @@ export function parseRm(buf: Uint8Array): RmPage {
       if (stroke) strokes.push(stroke);
     }
   }
-  return { text, highlights, strokes };
+  return { text, highlights, strokes, rootText };
 }

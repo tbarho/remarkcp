@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { PdfBackground } from "./pdf-render";
 import { getSql, hashRmBytes, storedOcr } from "../page-index";
-import { RmError, parseRm, strokesToSvg, type RmStroke } from "../rm";
+import { RmError, parseRm, strokesToSvg, type RmStroke, type RmText } from "../rm";
 
 const AUTH_HOST = "https://webapp-prod.cloud.remarkable.engineering";
 const DEVICE_TOKEN_URL = `${AUTH_HOST}/token/json/2/device/new`;
@@ -742,7 +742,7 @@ export async function readDocument(
     const parsedPages = await mapLimit(selected, LIST_CONCURRENCY, async (n) => {
       const pageId = ids[n - 1]?.id;
       const rm = pageId ? findRmFile(files, pageId) : undefined;
-      if (!rm) return { text: "", highlights: [] as { text: string; color: string }[], strokes: [] as RmStroke[] };
+      if (!rm) return { text: "", highlights: [] as { text: string; color: string }[], strokes: [] as RmStroke[], rootText: null };
       try {
         const bytes = await getFile(rm);
         // Notebook pages: the page index keys a page's OCR by the hash of its .rm bytes.
@@ -871,9 +871,10 @@ export async function readDocument(
 export async function composePng(
   strokes: RmStroke[],
   background: PdfBackground | null,
+  text: RmText | null = null,
 ): Promise<Uint8Array> {
   const { svgToPng } = await import("../rm/png");
-  return svgToPng(strokesToSvg(strokes, background ?? undefined));
+  return svgToPng(strokesToSvg(strokes, background ?? undefined, text));
 }
 
 export async function renderPage(
@@ -893,8 +894,9 @@ export async function renderPage(
   const pageId = ids[page - 1]?.id;
   const rm = pageId ? findRmFile(files, pageId) : undefined;
   let strokes: RmStroke[] = [];
+  let rootText: RmText | null = null;
   try {
-    if (rm) strokes = parseRm(await getFile(rm)).strokes;
+    if (rm) ({ strokes, rootText } = parseRm(await getFile(rm)));
     // shortcut: the source PDF is downloaded on every render; cache it if renders get slow
     // inferFileType says pdf only when a .pdf file exists
     const pdfFile = files.find((file) => file.id.endsWith(".pdf"))!;
@@ -904,7 +906,7 @@ export async function renderPage(
         ? await (await import("./pdf-render")).renderPdfBackground(await getFile(pdfFile), pdfPage)
         : null;
     return {
-      png: await composePng(strokes, background),
+      png: await composePng(strokes, background, rootText),
       text:
         fileType === "epub"
           ? `${name} page ${page}. Book text is not included.`
