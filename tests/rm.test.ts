@@ -602,6 +602,14 @@ describe("strokesToSvg margin on small PDF pages", () => {
   });
 });
 
+describe("penStyle with no finite point", () => {
+  it("falls to a zero mean, not NaN", () => {
+    const pt = { x: 0, y: 0, speed: NaN, direction: NaN, width: NaN, pressure: NaN };
+    const w = penStyle({ tool: 2, color: "black", thickness: 1, points: [pt] })!.width;
+    expect(Number.isNaN(w)).toBe(false);
+  });
+});
+
 describe("parseRm rootText", () => {
   it("reads the tablet's position and width, with defaults when the block has none", () => {
     const framed = parseRm(writeRm({ paragraphs: [{ text: "Hi" }], frame: textFrame(-100.5, 300, 700) })).rootText;
@@ -610,6 +618,16 @@ describe("parseRm rootText", () => {
     expect(noWidth).toMatchObject({ x: 5, y: 6, width: 936 });
     const bare = parseRm(writeRm({ paragraphs: [{ text: "Hi" }] })).rootText;
     expect(bare).toMatchObject({ x: -468, y: 234, width: 936 });
+  });
+
+  it("falls back to the default frame for a non-finite position or an out-of-range width", () => {
+    const read = (x: number, y: number, width: number) =>
+      parseRm(writeRm({ paragraphs: [{ text: "Hi" }], frame: textFrame(x, y, width) })).rootText;
+    expect(read(NaN, NaN, 1e9)).toMatchObject({ x: -468, y: 234, width: 936 });
+    expect(read(Infinity, 1, Infinity)).toMatchObject({ x: -468, y: 1, width: 936 });
+    expect(read(1, 2, NaN)).toMatchObject({ x: 1, y: 2, width: 936 });
+    expect(read(1, 2, -5)).toMatchObject({ width: 936 });
+    expect(read(1, 2, 2808)).toMatchObject({ width: 2808 });
   });
 
   it("keeps each paragraph's style, empty paragraphs, and drops deleted characters", () => {

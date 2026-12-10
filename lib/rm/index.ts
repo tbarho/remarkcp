@@ -281,7 +281,13 @@ export function readRootText(cur: Cur): {
   const x = at ? at.f64() : TEXT_X;
   const y = at ? at.f64() : TEXT_Y;
   const width = cur.has(4, 0x4) ? cur.taggedF32(4) : TEXT_WIDTH;
-  return { items, styles, stamps, pos: { x, y, width } };
+  // a corrupt frame must not stall the wrap or put NaN in the page geometry
+  const pos = {
+    x: Number.isFinite(x) ? x : TEXT_X,
+    y: Number.isFinite(y) ? y : TEXT_Y,
+    width: width > 0 && width <= 2 * RM_WIDTH ? width : TEXT_WIDTH,
+  };
+  return { items, styles, stamps, pos };
 }
 
 function hex6(packed: number): string {
@@ -383,12 +389,13 @@ function mean(points: RmPoint[], f: (w: number, p: number, s: number, tilt: numb
   let n = 0;
   for (const pt of points) {
     const v = f(pt.width / 4, pt.pressure / 255, pt.speed / 4, (Math.abs(pt.direction) * 2 * Math.PI) / 255);
-    // a non-finite point is skipped so it cannot poison the stroke's width
+    // a non-finite point is skipped so it cannot poison the stroke's width; negative directions (v1 f32)
+    // are folded to positive for every tool, which deviates from rmc for the linear formulas
     if (!Number.isFinite(v)) continue;
     sum += v;
     n++;
   }
-  return sum / n;
+  return n ? sum / n : 0;
 }
 
 // Widths follow rmc writing_tools.py (page units, one width per stroke: the mean over its points).

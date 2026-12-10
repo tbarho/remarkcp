@@ -51,7 +51,7 @@ async function fitted(svg: string): Promise<InstanceType<typeof Resvg>> {
     try {
       font = { loadSystemFonts: false, fontBuffers: await fontBuffers(), defaultFontFamily: "Liberation Sans" };
     } catch (err) {
-      console.warn("render: fonts unavailable", (err as Error).name);
+      console.warn("render: fonts unavailable", (err as NodeJS.ErrnoException).code ?? (err as Error).name);
     }
   }
   const open = (fitTo: { mode: "height" | "width"; value: number }) => new Resvg(svg, { fitTo, font });
