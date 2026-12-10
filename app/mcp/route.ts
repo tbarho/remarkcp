@@ -97,7 +97,7 @@ const mcp = createMcpHandler(
       "read_document",
       {
         description:
-          "Read a document by id. Optional pages (a range like 1-3, max 20 per call). A cut range sets truncated and nextPage. Returns page count plus per-page text and highlights. Notebooks use typed text from .rm pages plus handwriting OCR already stored by the page index for the same page version (source: ocr; read only, empty until /api/index has indexed the page). PDFs add extracted text; PDF pages with no text layer are OCRed (source: ocr, stored in the page index, needs the page index database) from the rendered page including the PDF background. EPUB text extraction is unsupported; highlights still return.",
+          "Read a document by id. Optional pages (a range like 1-3, max 20 per call). A cut range sets truncated and nextPage. Returns page count plus per-page text and highlights. Notebooks use typed text from .rm pages plus handwriting OCR already stored by the page index for the same page version (source: ocr; read only, empty until /api/index has indexed the page; if the lookup fails, message says some pages could not be OCRed). PDFs add extracted text; PDF pages with no text layer are OCRed (source: ocr, stored in the page index, needs the page index database) from the rendered page including the PDF background. EPUB text extraction is unsupported; highlights still return.",
         inputSchema: z.object({
           id: z.string().min(1).max(80),
           pages: z

@@ -63,7 +63,7 @@ const counts = async () =>
 beforeEach(async () => {
   process.env.REMARKABLE_TOKEN = "fixture-device-token";
   resetRemarkableClient();
-  vi.mocked(storedOcr).mockClear();
+  vi.clearAllMocks();
   await sql`TRUNCATE page_chunks, page_text_layers, page_versions, page_assets`;
 });
 
@@ -183,8 +183,13 @@ describe("read_document notebook handwriting from the page index", () => {
       vi.mocked(storedOcr).mockReturnValueOnce(new Promise(() => {}));
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       seed([typed]);
-      const read = readDocument(DOC);
-      await vi.advanceTimersByTimeAsync(3000);
+      let settled = false;
+      const read = readDocument(DOC).finally(() => {
+        settled = true;
+      });
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
       const doc = await read;
       expect(doc.pages.map(({ text }) => text)).toEqual(["Typed line"]);
       expect(doc.message).toBe("some pages could not be OCRed");
@@ -226,7 +231,7 @@ describe("read_document notebook handwriting from the page index", () => {
   });
 
   it("returns what /api/index stored, and nothing once the page bytes change", async () => {
-    vi.mocked(ocrPage).mockResolvedValue({ ocr: "hand words" });
+    vi.mocked(ocrPage).mockResolvedValueOnce({ ocr: "hand words" });
     process.env.REMARKCP_AUTH_SECRET = "test-secret";
     seed([ink]);
     const res = await POST(
