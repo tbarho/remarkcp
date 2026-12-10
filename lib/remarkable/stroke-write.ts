@@ -111,15 +111,26 @@ const authorShape = z.looseObject({
 });
 
 // The tablet's own author: first cPages.uuids entry, registered in the page's author block.
-function authorFor(scan: Scan, content: Record<string, unknown>): number {
+// Otherwise PR 210 parity: the author of the page's highest line id, which must be a real
+// author (>= 1) and registered when the page has an author block.
+function authorFor(scan: Scan, content: Record<string, unknown>): { author: number; source: "content" | "lines" } {
   const parsed = authorShape.safeParse(content);
   if (parsed.success) {
     const { first, second } = parsed.data.cPages.uuids[0];
     for (const [index, uuid] of scan.authors) {
-      if (uuid === first.toLowerCase() && index >= 1 && (second === undefined || second === index)) return index;
+      if (uuid === first.toLowerCase() && index >= 1 && (second === undefined || second === index)) {
+        return { author: index, source: "content" };
+      }
     }
   }
-  throw invalid("page author not registered");
+  const line = scan.maxLineId?.[0];
+  if (line !== undefined && line >= 1 && (!scan.hasAuthorBlock || scan.authors.has(line))) {
+    return { author: line, source: "lines" };
+  }
+  const contentAuthors = parsed.success ? parsed.data.cPages.uuids.length : 0;
+  throw invalid(
+    `page author not registered (authorBlock: ${scan.hasAuthorBlock ? "yes" : "no"}, authors: ${scan.authors.size}, contentAuthors: ${contentAuthors}, lineAuthor: ${line ?? "none"})`,
+  );
 }
 
 export type WriteInput = {
@@ -139,13 +150,14 @@ type Built = {
   bbox: Bbox;
   nonWhiteBefore: number;
   layer: "existing" | "new";
+  authorSource: "content" | "lines";
 };
 
 async function build(snap: Snapshot, rmId: string, text: string, input: WriteInput): Promise<Built> {
   try {
     const orig = snap.bytes.get(rmId)!;
     const scan = scanV6(orig);
-    const author = authorFor(scan, snap.content);
+    const { author, source: authorSource } = authorFor(scan, snap.content);
     const parsed = parseRm(orig);
     const place = placeText(text, parsed, scan.paper, input.region);
     const nonWhiteBefore = await nonWhitePixels(strokesToSvg(parsed.strokes));
@@ -161,7 +173,7 @@ async function build(snap: Snapshot, rmId: string, text: string, input: WriteInp
       throw new RemarkableError("unavailable", 0, "encode self-check failed");
     }
     scanV6(next);
-    return { orig, next, parsed, added: place.strokes.length, bbox: place.bbox, nonWhiteBefore, layer };
+    return { orig, next, parsed, added: place.strokes.length, bbox: place.bbox, nonWhiteBefore, layer, authorSource };
   } catch (err) {
     if (err instanceof RemarkableError) throw err;
     if (err instanceof RmError) throw invalid("unsupported page");
@@ -319,6 +331,7 @@ export async function writePageStrokes(input: WriteInput) {
         restored,
         restoreVerified,
         layer: built.layer,
+        authorSource: built.authorSource,
         bbox: built.bbox,
       };
     } catch (err) {
