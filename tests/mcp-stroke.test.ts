@@ -8,7 +8,7 @@ import { DOC, OTHER, notebook } from "./device-page";
 vi.mock("@vercel/blob", () => import("./fake-blob"));
 
 const SECRET = "test-secret";
-const STROKE_TOOLS = ["backup_document", "write_page_strokes", "restore_document"];
+const STROKE_TOOLS = ["backup_document", "write_page_strokes", "write_page_text", "restore_document"];
 const WRITE_TOOLS = ["create_folder", "move_document", "upload_document"];
 
 beforeEach(() => {
@@ -90,6 +90,15 @@ describe("stroke tools registration", () => {
     ]) {
       expect((await callTool("write_page_strokes", bad)).isError).toBe(true);
     }
+    for (const bad of [
+      { id: DOC, page: 1, text: "" },
+      { id: DOC, page: 1, text: "x".repeat(1001) },
+      { id: DOC, page: 0, text: "HI" },
+      { id: DOC, page: 1, text: "HI", expectedPageHash: "xyz" },
+      { id: DOC, page: 1, text: "HI", region: { x: 0, y: 0, width: 0, height: 10 } },
+    ]) {
+      expect((await callTool("write_page_text", bad)).isError).toBe(true);
+    }
     expect(cloud.requests).toEqual([]);
   });
 
@@ -119,5 +128,19 @@ describe("stroke tools registration", () => {
     const restored = JSON.parse((await callTool("restore_document", { backupId })).text);
     expect(restored).toMatchObject({ restored: true, docId: DOC });
     expect(cloud.root()[0].hash).toBe(lineBefore);
+  });
+
+  it("M5: write_page_text over JSON-RPC, and its refusals map to short errors", async () => {
+    const cloud = fakeCloud([notebook()]);
+    const { pages } = JSON.parse((await callTool("backup_document", { id: DOC })).text);
+    const wrote = JSON.parse((await callTool("write_page_text", { id: DOC, page: 1, text: "Hi\nthere", expectedPageHash: pages[0].rmHash })).text);
+    expect(wrote).toMatchObject({ verified: true, restored: false, chars: 8, paragraphs: 2, pos: { x: -468, y: 234, width: 936 } });
+    expect(wrote.nonWhiteAfter).toBeGreaterThan(wrote.nonWhiteBefore);
+    const again = await callTool("write_page_text", { id: DOC, page: 1, text: "More" });
+    expect(again).toMatchObject({ isError: true });
+    expect(again.text).toContain("page already has typed text");
+    const bad = await callTool("write_page_text", { id: DOC, page: 1, text: "caf\u00e9" });
+    expect(bad.text).toBe(JSON.stringify({ error: "invalid_input", message: "unsupported character at position 3" }));
+    expect(cloud.root()).toHaveLength(1);
   });
 });

@@ -25,6 +25,7 @@ export default defineConfig({
         "lib/remarkable/pdf-ocr.ts",
         "lib/remarkable/pdf-render.ts",
         "lib/remarkable/stroke-write.ts",
+        "lib/remarkable/text-write.ts",
         "lib/remarkable/write.ts",
         "lib/rm/font.ts",
         "lib/rm/index.ts",
