@@ -3,7 +3,7 @@ import { RemarkableError, renderPage, resetRemarkableClient } from "@/lib/remark
 import { assertAllowed, backupDocument, restoreDocument, strokeWriteIds } from "@/lib/remarkable/backup";
 import { writePageStrokes } from "@/lib/remarkable/stroke-write";
 import { parseRm } from "@/lib/rm";
-import { block, encodeLinesAppend, lineBlock, sub, taggedId, taggedU32 } from "@/lib/rm/write";
+import { block, encodeLinesAppend, lineBlock, taggedId, taggedU32 } from "@/lib/rm/write";
 import { nonWhitePixels } from "@/lib/rm/png";
 import { ROOT_GET_URL, ROOT_PUT_URL, fakeCloud, sha256, type Seed } from "./fake-cloud";
 import { blobCalls, blobFail, blobHook, blobStore, resetBlob } from "./fake-blob";
