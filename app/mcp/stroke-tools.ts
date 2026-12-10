@@ -1,0 +1,59 @@
+import type { createMcpHandler } from "mcp-handler";
+import { z } from "zod";
+import { backupDocument, restoreDocument } from "../../lib/remarkable/backup";
+import { writePageStrokes } from "../../lib/remarkable/stroke-write";
+import { toolError, toolResult } from "./results";
+
+type Server = Parameters<Parameters<typeof createMcpHandler>[0]>[0];
+
+const id = z.string().min(1).max(80);
+const num = z.number().finite();
+
+async function run<T>(fn: () => Promise<T>) {
+  try {
+    return toolResult(await fn());
+  } catch (err) {
+    return toolError(err);
+  }
+}
+
+export function registerStrokeTools(server: Server): void {
+  server.registerTool(
+    "backup_document",
+    {
+      description:
+        "Save a notebook (root line, index and every file) to private Vercel Blob. id is required and must be listed in REMARKCP_STROKE_WRITE_IDS. Returns {backupId, rootHash, generation, docSchemaHash, pages: [{page, pageId, rmHash, strokes}]}.",
+      inputSchema: z.object({ id }),
+      annotations: { readOnlyHint: false, destructiveHint: false },
+    },
+    ({ id }) => run(() => backupDocument(id)),
+  );
+
+  server.registerTool(
+    "write_page_strokes",
+    {
+      description:
+        "Draw text as black fineliner strokes on a new layer of a notebook page, in empty space or in region, never over existing ink. id (listed in REMARKCP_STROKE_WRITE_IDS), page (1-based) and text (at most 60 characters: letters, digits, space, . , ! ? ' \" - : ; ( ) /) are required. Optional expectedPageHash (rmHash from backup_document; a different current page aborts) and region {x, y, width, height} in page units (x centred on 0, y down from the top). Every call backs up first, retries up to 3 attempts on a root or page change, verifies the page after the commit and restores the document on failure. Returns hashes, stroke counts, nonWhiteBefore and nonWhiteAfter, backupId, attempts, verified, restored and the text's bbox.",
+      inputSchema: z.object({
+        id,
+        page: z.number().int().min(1).max(10000),
+        text: z.string().min(1).max(60),
+        expectedPageHash: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+        region: z.object({ x: num, y: num, width: num.positive(), height: num.positive() }).optional(),
+      }),
+      annotations: { readOnlyHint: false, destructiveHint: true },
+    },
+    (input) => run(() => writePageStrokes(input)),
+  );
+
+  server.registerTool(
+    "restore_document",
+    {
+      description:
+        "Put one notebook's backed-up line back into the current root, keeping every other document. backupId is required. Returns {backupId, docId, restored, rootHash, generation}.",
+      inputSchema: z.object({ backupId: z.string().max(100) }),
+      annotations: { readOnlyHint: false, destructiveHint: true },
+    },
+    ({ backupId }) => run(() => restoreDocument(backupId)),
+  );
+}
