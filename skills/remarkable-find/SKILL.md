@@ -7,6 +7,7 @@ description: Use when you need to locate a notebook, document or page in the use
 Read only.
 
 - Search the page index with search_pages before walking folders or pages one at a time.
+- search_pages exists only when the server has a page index database. If it isn't in your tool list, use search_documents or list_documents, then read_document.
 - Search matches the user's own wording, so a miss is not proof. Try another phrasing or two before saying it isn't there.
 - A hit gives a page id, not a page number. Map it to a page number by reading the notebook with read_document and matching the snippet.
 - search_documents matches names only. Use it when the user names a document; fall back to list_documents.
