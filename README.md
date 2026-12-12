@@ -90,6 +90,10 @@ With `REMARKCP_ENABLE_WRITES=true` and `REMARKCP_STROKE_WRITE_IDS` set, the serv
 - `restore_document`: required `backupId`. Replaces only that document's line in the current root with the backed-up one; it never puts back an old whole root. Any change to that notebook since the backup is discarded. If the read-back does not show the restore it returns `verified: false`.
 - Only native notebooks listed in `REMARKCP_STROKE_WRITE_IDS` are touched. Each write, restore and backup logs JSON lines (ids, hashes, generation, attempt, outcome; never page text or the id list). Backups stay in Blob until you delete them.
 
+## Skills
+
+The [skills](skills/) folder has four short agent skills for MCP client agents: `remarkable-find`, `remarkable-print`, `remarkable-page-to-printable` and `remarkable-agent-write`.
+
 ## Example
 
 ```bash

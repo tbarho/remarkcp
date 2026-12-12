@@ -4,6 +4,7 @@
 
 ### Added
 
+- Agent skills in `skills/`: `remarkable-find`, `remarkable-print`, `remarkable-page-to-printable` and `remarkable-agent-write`, plain Markdown any MCP client agent can load.
 - `render_page` draws typed text (position, heading, bold, bullet, checkbox and numbered styles from the page's text block) in Liberation Sans under the ink; the page index render stays ink only.
 - `read_document` returns handwriting OCR stored by `/api/index` for notebook pages (after typed text, `source: "ocr"`); read only, so unindexed or edited pages return typed text only; the lookup is bounded to 3 s and a failure reports "some pages could not be OCRed".
 - Experimental `write_page_strokes`, `backup_document` and `restore_document` tools, for notebooks listed in `REMARKCP_STROKE_WRITE_IDS` only (with `REMARKCP_ENABLE_WRITES=true`). They add text strokes by appending line blocks to the page's existing `.rm` bytes (the page's last ink layer by default, a new `reMarkCP` layer with `layer: "new"`), back up to private Vercel Blob before every attempt, re-read the root and retry up to 3 attempts, verify after the commit and restore the document's line on failure.
