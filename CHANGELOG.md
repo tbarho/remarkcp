@@ -4,6 +4,7 @@
 
 ### Added
 
+- Experimental `add_image_page` tool (same allowlist and safety flow as `write_page_strokes`): appends a PNG as a new last notebook page drawn as fine strokes; existing pages are never edited. Unproven on devices.
 - Agent skills in `skills/`: `remarkable-find`, `remarkable-print`, `remarkable-page-to-printable` and `remarkable-agent-write`, plain Markdown any MCP client agent can load.
 - `render_page` draws typed text (position, heading, bold, bullet, checkbox and numbered styles from the page's text block) in Liberation Sans under the ink; the page index render stays ink only.
 - `read_document` returns handwriting OCR stored by `/api/index` for notebook pages (after typed text, `source: "ocr"`); read only, so unindexed or edited pages return typed text only; the lookup is bounded to 3 s and a failure reports "some pages could not be OCRed".
