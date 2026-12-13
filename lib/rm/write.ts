@@ -62,11 +62,11 @@ export function block(type: number, version: number, body: Buffer): Buffer {
   return Buffer.concat([u32(body.length), u8(0), u8(version), u8(version), u8(type), body]);
 }
 
-const item = (parent: Id, id: Id, value: Buffer) =>
+const item = (parent: Id, id: Id, value: Buffer, left: Id) =>
   Buffer.concat([
     taggedId(1, parent),
     taggedId(2, id),
-    taggedId(3, [0, 0]),
+    taggedId(3, left),
     taggedId(4, [0, 0]),
     taggedU32(5, 0),
     sub(6, value),
@@ -78,7 +78,7 @@ const FINELINER: Pen = { tool: TOOL, scale: SCALE, width: WIDTH, pressure: PRESS
 // so rows one unit apart just overlap: no gaps between rows, no smear.
 export const IMAGE_PEN: Pen = { tool: TOOL, scale: 0.7, width: 5, pressure: PRESSURE };
 
-export function lineBlock(parent: Id, id: Id, points: Pt[], pen: Pen = FINELINER): Buffer {
+export function lineBlock(parent: Id, id: Id, points: Pt[], pen: Pen = FINELINER, left: Id = [0, 0]): Buffer {
   const raw = Buffer.concat(
     points.map((p) => Buffer.concat([f32(p.x), f32(p.y), u16(0), u16(pen.width), u8(0), u8(pen.pressure)])),
   );
@@ -91,7 +91,7 @@ export function lineBlock(parent: Id, id: Id, points: Pt[], pen: Pen = FINELINER
     sub(5, raw),
     taggedId(6, [0, 1]),
   ]);
-  return block(0x05, 2, item(parent, id, value));
+  return block(0x05, 2, item(parent, id, value, left));
 }
 
 // Line blocks only, under an existing layer node: PR 210 append_strokes. Ids are (author, c0 + n).
@@ -183,7 +183,7 @@ export function uuidToBytesLe(uuid: string): Buffer {
 // A whole new page in the order the tablet writes one (tests/device-page.ts), fields as rmscene 0.8.0
 // writes them: the tablet author registered at its index, page and scene info, the root group (0:1)
 // and one layer "Layer 1" (0:11, label stamp 0:12, group item 0:13), then the strokes under the
-// layer with ids (author, 14 + n).
+// layer with ids (author, 14 + n), each one's left id the stroke before it, as a tablet append chains them.
 export function encodeNewPage(authorUuid: string, author: number, strokes: Pt[][]): Buffer {
   const layer: Id = [0, 11];
   return Buffer.concat([
@@ -216,7 +216,7 @@ export function encodeNewPage(authorUuid: string, author: number, strokes: Pt[][
         sub(6, Buffer.concat([u8(2), taggedId(2, layer)])),
       ]),
     ),
-    ...strokes.map((points, i) => lineBlock(layer, [author, 14 + i], points, IMAGE_PEN)),
+    ...strokes.map((points, i) => lineBlock(layer, [author, 14 + i], points, IMAGE_PEN, i ? [author, 13 + i] : [0, 0])),
   ]);
 }
 

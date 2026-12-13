@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { parseRm, penStyle } from "@/lib/rm";
+import { Cur, parseRm, penStyle } from "@/lib/rm";
 import { MAX_PNG_BASE64, MAX_STROKES, decodePng, imageStrokes, pngSize } from "@/lib/rm/image";
-import { encodeNewPage, scanV6 } from "@/lib/rm/write";
+import { encodeLinesAppend, encodeNewPage, scanV6 } from "@/lib/rm/write";
 import { nextIdx } from "@/lib/remarkable/page-add";
 import { AUTHOR } from "./device-page";
 import { ihdrOnly, makePng, rect } from "./make-png";
@@ -86,12 +86,12 @@ describe("imageStrokes", () => {
     expect(thin.strokes).toEqual([[{ x: -702, y: 936 }, { x: 702, y: 936 }]]);
   });
 
-  it("I6: refuses an image past 80000 strokes and one that does not decode", async () => {
+  it("I6: refuses an image past 60000 strokes and one that does not decode", async () => {
     const stripes = makePng(1404, 1872, (ctx) => {
       for (let x = 0; x < 1404; x += 2) rect(x, 0, 1, 1872)(ctx);
     });
     await expect(imageStrokes(stripes)).rejects.toThrow(refused("image too dense"));
-    // exactly the cap is allowed: 80000 one pixel runs
+    // exactly the cap is allowed: 60000 one pixel runs
     const cap = makePng(1404, 1872, (ctx) => {
       for (let x = 0; x < 1000; x += 2) rect(x, 0, 1, MAX_STROKES / 500)(ctx);
     });
@@ -130,6 +130,31 @@ describe("encodeNewPage", () => {
       maxCounter: 15,
       paper: { w: 1404, h: 1872 },
     });
+  });
+
+  it("E3: line items are chained: the first after 0:0, each next after the one before, right 0:0", () => {
+    const ids = (rm: Buffer, from: number) => {
+      const out: string[][] = [];
+      const cur = new Cur(rm, from);
+      while (cur.left > 0) {
+        const size = cur.u32();
+        cur.bytes(3);
+        const type = cur.u8();
+        const body = new Cur(cur.bytes(size));
+        if (type === 0x05) out.push([1, 2, 3, 4].map((i) => body.id(i).join(":")));
+      }
+      return out;
+    };
+    expect(ids(encodeNewPage(AUTHOR, 3, [...strokes, strokes[0]]), 43)).toEqual([
+      ["0:11", "3:14", "0:0", "0:0"],
+      ["0:11", "3:15", "3:14", "0:0"],
+      ["0:11", "3:16", "3:15", "0:0"],
+    ]);
+    // the stroke tools' append is unchanged
+    expect(ids(encodeLinesAppend([0, 11], 2, 40, strokes), 0)).toEqual([
+      ["0:11", "2:40", "0:0", "0:0"],
+      ["0:11", "2:41", "0:0", "0:0"],
+    ]);
   });
 
   it("E2: a page with no strokes still has the layer tree", () => {
