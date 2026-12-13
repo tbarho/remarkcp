@@ -14,7 +14,7 @@ const TOOL = "add_image_page";
 // .rm blobs are content addressed and untouched, so the old docSchema line restores the document.
 const SMALL = /\.(content|metadata|pagedata)$/;
 
-export type AddPageInput = { id: string; png: string; expectedPageCount?: number };
+export type AddPageInput = { id: string; png: string; expectedPageCount: number };
 
 const contentShape = z.looseObject({
   cPages: z.looseObject({
@@ -39,6 +39,17 @@ export function nextIdx(values: string[]): string {
   return c && c >= "a" && c < "z" ? last.slice(0, -1) + String.fromCharCode(c.charCodeAt(0) + 1) : `${last}n`;
 }
 
+// Highest counter of the author's "<author>:<n>" timestamps anywhere under v.
+function maxStamp(v: unknown, author: number): number {
+  if (typeof v !== "object" || v === null) return 0;
+  let max = 0;
+  for (const [k, x] of Object.entries(v)) {
+    const m = k === "timestamp" && typeof x === "string" ? /^(\d+):(\d+)$/.exec(x) : null;
+    max = Math.max(max, m ? (Number(m[1]) === author ? Number(m[2]) : 0) : maxStamp(x, author));
+  }
+  return max;
+}
+
 const entryOf = (name: string, bytes: Buffer): FileEntry => ({ hash: sha256(bytes), id: name, size: bytes.length });
 
 type Built = {
@@ -56,18 +67,23 @@ function build(snap: Snapshot, strokes: Pt[][]): Built {
   const parsed = contentShape.safeParse(snap.content);
   if (!parsed.success) throw invalid("unsupported notebook content");
   const { pages, uuids } = parsed.data.cPages;
+  const author = uuids[0].second ?? 1;
   const pageId = randomUUID();
   const rmName = `${snap.entry.id}/${pageId}.rm`;
-  const rm = encodeNewPage(uuids[0].first.toLowerCase(), uuids[0].second ?? 1, strokes);
+  const rm = encodeNewPage(uuids[0].first.toLowerCase(), author, strokes);
   if (parseRm(rm).strokes.length !== strokes.length) throw new RemarkableError("unavailable", 0, "encode self-check failed");
   scanV6(rm);
-  const last = pages.at(-1)!;
+  // zod only validates: existing entries go back as they came, key order and all
+  const cPages = snap.content.cPages as { pages: typeof pages };
+  const last = cPages.pages.at(-1)!;
+  // fresh LWW stamps after every one this author has in .content
+  const n = maxStamp(snap.content, author) + 1;
   const entry = {
     id: pageId,
-    idx: { ...last.idx, value: nextIdx(pages.map((p) => p.idx.value)) },
-    ...(last.template ? { template: { ...last.template, value: "Blank" } } : {}),
+    idx: { ...last.idx, timestamp: `${author}:${n}`, value: nextIdx(pages.map((p) => p.idx.value)) },
+    ...(last.template ? { template: { ...last.template, timestamp: `${author}:${n + 1}`, value: "Blank" } } : {}),
   };
-  const content: Record<string, unknown> = { ...snap.content, cPages: { ...parsed.data.cPages, pages: [...pages, entry] } };
+  const content: Record<string, unknown> = { ...snap.content, cPages: { ...cPages, pages: [...cPages.pages, entry] } };
   if (Array.isArray(snap.content.pages)) content.pages = [...snap.content.pages, pageId];
   if (typeof snap.content.pageCount === "number") content.pageCount = snap.content.pageCount + 1;
   const contentFile = snap.files.find((f) => f.id.endsWith(".content"))!;
@@ -141,8 +157,8 @@ export async function addImagePage(input: AddPageInput) {
   assertAllowed(input.id);
   const { id } = input;
   // refusals on the image come before any cloud read
-  const image = await imageStrokes(decodePng(input.png));
   const started = Date.now();
+  const image = await imageStrokes(decodePng(input.png));
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     if (attempt > 1) await sleep(attempt * 50 + Math.random() * 50);
     const root0 = await loadRoot();
@@ -150,7 +166,7 @@ export async function addImagePage(input: AddPageInput) {
     const before = snap.pages.length;
     const log = (outcome: string, extra: Record<string, string | number | undefined> = {}) =>
       logWrite({ tool: TOOL, docId: id, oldRootHash: root0.hash, pageCount: before, attempt, outcome, ...extra });
-    if (input.expectedPageCount !== undefined && input.expectedPageCount !== before) {
+    if (input.expectedPageCount !== before) {
       log("page_count_changed");
       throw invalid("page count changed");
     }

@@ -71,11 +71,11 @@ export function registerStrokeTools(server: Server): void {
     "add_image_page",
     {
       description:
-        "Append a PNG image as a new last page of a notebook, drawn as fine black fineliner strokes (dark pixels, one stroke per run per row, scaled to fit the page and centred). Never edits existing pages or their order. id (listed in REMARKCP_STROKE_WRITE_IDS) and png (base64, at most 3 MB decoded, at most 4096 px on a side, at most 80000 strokes after conversion) are required. Callers should pass expectedPageCount (the pages count from backup_document): a different current count aborts, and a retried call cannot add twice. Every call backs up first (the document line, index, .content, .metadata and .pagedata), retries up to 3 attempts on a root change, verifies the append after the commit and restores the document on failure. Unproven on devices. Returns backupId, pageId, page, pageCountBefore, pageCountAfter, strokes, imageWidth, imageHeight, newPageHash, oldRootHash, newRootHash, generation, nonWhiteAfter, verified, reason, restored and restoreVerified (null when no restore ran).",
+        "Append a PNG image as a new last page of a notebook, drawn as fine black fineliner strokes (dark pixels, one stroke per run per row, scaled to fit the page and centred). Never edits existing pages or their order. id (listed in REMARKCP_STROKE_WRITE_IDS) and png (base64, at most 3 MB decoded, at most 4096 px on a side, at most 60000 strokes after conversion) and expectedPageCount (the pages count from backup_document) are required: a different current count aborts, so a retried call cannot add twice. Every call backs up first (the document line, index, .content, .metadata and .pagedata), retries up to 3 attempts on a root change, verifies the append after the commit and restores the document on failure. Unproven on devices. Returns backupId, pageId, page, pageCountBefore, pageCountAfter, strokes, imageWidth, imageHeight, newPageHash, oldRootHash, newRootHash, generation, nonWhiteAfter, verified, reason, restored and restoreVerified (null when no restore ran).",
       inputSchema: z.object({
         id,
         png: z.string().min(1).max(MAX_PNG_BASE64),
-        expectedPageCount: z.number().int().min(0).max(100000).optional(),
+        expectedPageCount: z.number().int().min(0).max(100000),
       }),
       annotations: { readOnlyHint: false, destructiveHint: true },
     },

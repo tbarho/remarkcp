@@ -74,16 +74,17 @@ describe("add_image_page over MCP", () => {
   it("A2: input validation errors never reach the cloud", async () => {
     const cloud = fakeCloud([notebook()]);
     for (const bad of [
-      { id: DOC },
-      { id: DOC, png: "" },
-      { id: DOC, png: "A".repeat(MAX_PNG_BASE64 + 4) },
-      { id: "x".repeat(81), png: PNG },
+      { id: DOC, expectedPageCount: 2 },
+      { id: DOC, png: "", expectedPageCount: 2 },
+      { id: DOC, png: "A".repeat(MAX_PNG_BASE64 + 4), expectedPageCount: 2 },
+      { id: "x".repeat(81), png: PNG, expectedPageCount: 2 },
       { id: DOC, png: PNG, expectedPageCount: 1.5 },
       { id: DOC, png: PNG, expectedPageCount: -1 },
+      { id: DOC, png: PNG },
     ]) {
       expect((await callTool("add_image_page", bad)).isError).toBe(true);
     }
-    const refused = await callTool("add_image_page", { id: OTHER, png: PNG });
+    const refused = await callTool("add_image_page", { id: OTHER, png: PNG, expectedPageCount: 2 });
     expect(refused.text).toBe(JSON.stringify({ error: "invalid_input", message: "document not enabled for stroke writes" }));
     expect(cloud.requests).toEqual([]);
   });

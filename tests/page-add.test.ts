@@ -87,7 +87,7 @@ const IMAGE = makePng(1404, 1872, (ctx) => {
   for (const x of [100, 300, 500]) rect(x, 600, 40, 12)(ctx);
 });
 const PNG = IMAGE.toString("base64");
-const add = (extra: Partial<Parameters<typeof addImagePage>[0]> = {}) => addImagePage({ id: DOC, png: PNG, ...extra });
+const add = (extra: Partial<Parameters<typeof addImagePage>[0]> = {}) => addImagePage({ id: DOC, png: PNG, expectedPageCount: 2, ...extra });
 const content = (c: Cloud) => JSON.parse(c.file(DOC, `${DOC}.content`).toString());
 
 describe("add_image_page", () => {
@@ -132,7 +132,7 @@ describe("add_image_page", () => {
     const json = content(c);
     expect(json.cPages.pages).toEqual([
       ...deviceContent.cPages.pages,
-      { id: res.pageId, idx: { timestamp: "1:2", value: "bc" }, template: { timestamp: "1:1", value: "Blank" } },
+      { id: res.pageId, idx: { timestamp: "1:3", value: "bc" }, template: { timestamp: "1:4", value: "Blank" } },
     ]);
     expect(json).toEqual({
       ...deviceContent,
@@ -177,6 +177,35 @@ describe("add_image_page", () => {
     expect(c.file(DOC, RM1).equals(page1)).toBe(true);
   });
 
+  it("P3b: a later restore refuses when a page blob the backup does not hold is gone or changed", async () => {
+    const c = setup();
+    const { backupId } = await add();
+    const committed = line(c, DOC);
+    const rm1 = c.docFiles(DOC).find((f) => f.id === RM1)!.hash;
+    const rm2 = c.docFiles(DOC).find((f) => f.id === RM2)!.hash;
+    const saved = c.blobs.get(rm1)!;
+    const refused = async (message: string) => {
+      const puts = c.puts().length;
+      await expect(restoreDocument(backupId)).rejects.toMatchObject({ code: "unavailable", message });
+      expect(c.puts()).toHaveLength(puts);
+      expect(line(c, DOC)).toEqual(committed);
+    };
+    c.blobs.delete(rm1);
+    await refused("backup incomplete");
+    expect(events("restored")).toHaveLength(0);
+    c.blobs.set(rm1, saved);
+    c.blobs.set(rm2, Buffer.from("changed"));
+    await refused("backup incomplete");
+    c.blobs.set(rm2, page2);
+    // any other read failure is not taken for a missing blob
+    c.state.intercept = (req) => (req.url.endsWith(rm1) ? new Response("", { status: 500 }) : undefined);
+    const err = await restoreDocument(backupId).catch((e) => e);
+    expect(err).toMatchObject({ code: "unavailable", status: 500 });
+    expect(line(c, DOC)).toEqual(committed);
+    c.state.intercept = undefined;
+    expect(await restoreDocument(backupId)).toMatchObject({ restored: true, verified: true });
+  });
+
   it("P4: a v4 docSchema stays v4; compact content without templates or legacy fields gets a bare entry", async () => {
     const c = fakeCloud([notebook({ schema: "4" })]);
     const before = c.docFiles(DOC);
@@ -186,7 +215,7 @@ describe("add_image_page", () => {
     const entry = c.root().find((r) => r.id === DOC)!;
     expect(c.text(entry.hash).startsWith(`4\n0:${DOC}:${before.length + 1}:`)).toBe(true);
     const json = content(c);
-    expect(json.cPages.pages.at(-1)).toEqual({ id: res.pageId, idx: { value: "c" } });
+    expect(json.cPages.pages.at(-1)).toEqual({ id: res.pageId, idx: { value: "c", timestamp: "1:1" } });
     expect(json).toEqual({ ...JSON.parse(raw), cPages: { ...JSON.parse(raw).cPages, pages: json.cPages.pages } });
     expect("pageCount" in json || "pages" in json).toBe(false);
     expect(c.file(DOC, `${DOC}.content`).toString()).toBe(JSON.stringify(json));
@@ -215,8 +244,30 @@ describe("add_image_page", () => {
     const res = await add({ expectedPageCount: 2 });
     expect(res).toMatchObject({ page: 3, pageCountBefore: 2, verified: true });
     const json = content(c);
-    expect(json.cPages.pages.at(-1)).toEqual({ id: res.pageId, idx: { timestamp: "1:2", value: "bzn" } });
+    expect(json.cPages.pages.at(-1)).toEqual({ id: res.pageId, idx: { timestamp: "1:4", value: "bzn" } });
     expect(pageIdsFromContent(json, []).map((p) => p.id)).toEqual([PAGE1, PAGE2, res.pageId]);
+  });
+
+  it("P7: old entries go back byte for byte; new stamps follow the author's highest counter", async () => {
+    // key orders zod would move, stamps of two authors, odd timestamp values
+    const pages = [
+      { deleted: { timestamp: "2:9", value: 0 }, id: PAGE1, idx: { timestamp: "1:50", value: "ba" }, template: { value: "Blank", timestamp: "2:7" } },
+      { scrollTime: { timestamp: "2:12", value: 3 }, template: { timestamp: "x", value: "Blank" }, idx: { value: "bb", timestamp: 5 }, id: PAGE2 },
+    ];
+    const odd = {
+      ...deviceContent,
+      cPages: { uuids: [{ second: 2, first: AUTHOR }], lastOpened: { timestamp: "2:3", value: PAGE2 }, pages, tags: [{ timestamp: "2:11" }] },
+    };
+    const c = setup(device({ content: odd }));
+    const res = await add();
+    expect(res).toMatchObject({ page: 3, verified: true });
+    expect(scanV6(c.file(DOC, `${DOC}/${res.pageId}.rm`)).authors).toEqual(new Map([[2, AUTHOR]]));
+    const json = content(c);
+    expect(json.cPages.pages.slice(0, 2).map((p: unknown) => JSON.stringify(p))).toEqual(pages.map((p) => JSON.stringify(p)));
+    expect(JSON.stringify(json.cPages.uuids)).toBe(JSON.stringify(odd.cPages.uuids));
+    expect(JSON.stringify(json.cPages.pages[2])).toBe(
+      JSON.stringify({ id: res.pageId, idx: { value: "bc", timestamp: "2:13" }, template: { timestamp: "2:14", value: "Blank" } }),
+    );
   });
 
   describe("refusals write nothing and save no backup", () => {
@@ -227,7 +278,7 @@ describe("add_image_page", () => {
 
     it("R1: a notebook not on the allowlist, before any cloud read", async () => {
       const c = setup();
-      await expect(addImagePage({ id: OTHER, png: PNG })).rejects.toMatchObject({ code: "invalid_input", message: "document not enabled for stroke writes" });
+      await expect(addImagePage({ id: OTHER, png: PNG, expectedPageCount: 0 })).rejects.toMatchObject({ code: "invalid_input", message: "document not enabled for stroke writes" });
       expect(c.requests).toHaveLength(0);
       nothing(c);
     });
@@ -270,7 +321,8 @@ describe("add_image_page", () => {
       ];
       for (const body of bad) {
         const c = setup(device({ content: body }));
-        await expect(add()).rejects.toMatchObject({ code: "invalid_input", message: "unsupported notebook content" });
+        const expectedPageCount = pageIdsFromContent(body, c.docFiles(DOC)).length;
+        await expect(add({ expectedPageCount })).rejects.toMatchObject({ code: "invalid_input", message: "unsupported notebook content" });
         nothing(c);
       }
     });

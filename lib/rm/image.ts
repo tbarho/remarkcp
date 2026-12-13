@@ -6,7 +6,7 @@ import type { Pt } from "./write";
 export const MAX_PNG_BYTES = 3 * 1024 * 1024;
 export const MAX_PNG_BASE64 = (MAX_PNG_BYTES / 3) * 4;
 export const MAX_SIDE = 4096;
-export const MAX_STROKES = 80_000;
+export const MAX_STROKES = 60_000;
 // luminance below this is ink
 const DARK = 160;
 const PAGE_W = 1404;
