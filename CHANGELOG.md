@@ -4,6 +4,7 @@
 
 ### Added
 
+- Experimental `add_image_page` tool (same allowlist and safety flow as `write_page_strokes`): appends a PNG as a new last notebook page drawn as fine strokes; existing pages are never edited; `expectedPageCount` is required. Unproven on devices.
 - Agent skills in `skills/`: `remarkable-find`, `remarkable-print`, `remarkable-page-to-printable` and `remarkable-agent-write`, plain Markdown any MCP client agent can load.
 - `render_page` draws typed text (position, heading, bold, bullet, checkbox and numbered styles from the page's text block) in Liberation Sans under the ink; the page index render stays ink only.
 - `read_document` returns handwriting OCR stored by `/api/index` for notebook pages (after typed text, `source: "ocr"`); read only, so unindexed or edited pages return typed text only; the lookup is bounded to 3 s and a failure reports "some pages could not be OCRed".
@@ -21,6 +22,7 @@
 
 ### Fixed
 
+- `restore_document` refuses with `backup incomplete`, committing nothing, when a file the backed-up document line needs is neither in the backup nor intact in the cloud.
 - PDF pages with ink are OCRed once more after this change: their page index key is the hash of the render, which the new pen widths change.
 - Rendered pen widths follow the rmc formulas and no longer count the selected size twice: a fineliner stroke of point width 16 and thickness 2 draws 3.6 wide (was 14.4), a ballpoint at thickness 2.38 about 4.1 (was 8.3); pencil and marker use pressure, tilt and speed, and `write_page_strokes` placement pads shrink with them.
 - `write_page_strokes` no longer refuses pages whose author block lacks the notebook's first content uuid: it falls back to the author of the page's highest line id (PR 210 allocate_ids restricted to line item ids, plus a registered-author check), requires it to be >= 1 and registered when an author block exists, and reports `authorSource` (`content` or `lines`). The refusal adds counts and flags only.

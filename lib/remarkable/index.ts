@@ -239,7 +239,7 @@ export async function listLibrary(): Promise<{
   };
 }
 
-function isNotFound(err: unknown): boolean {
+export function isNotFound(err: unknown): boolean {
   return err instanceof RemarkableError && err.status === 404;
 }
 

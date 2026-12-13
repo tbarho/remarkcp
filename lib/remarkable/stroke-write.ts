@@ -6,11 +6,11 @@ import { checkText, layoutText } from "../rm/font";
 import { nonWhitePixels } from "../rm/png";
 import { encodeLayerAppend, encodeLinesAppend, scanV6, type Pt, type Scan } from "../rm/write";
 import { assertAllowed, logWrite, restoreDocument, saveBackup, snapshotDocument, type Snapshot } from "./backup";
-import { documentFiles, getBytes, loadRoot, putBlob, putDocument, putRoot, rootHead, rootIndex, sha256, sleep } from "./write";
+import { documentFiles, getBytes, loadRoot, putBlob, putDocument, putRoot, rootHead, rootIndex, sha256, sleep, type RootEntry } from "./write";
 
-const MAX_ATTEMPTS = 3;
+export const MAX_ATTEMPTS = 3;
 // No commit after this long, so verify and restore always fit in maxDuration.
-const DEADLINE_MS = 150_000;
+export const DEADLINE_MS = 150_000;
 export const MARGIN = 72;
 export const CLEARANCE = 24;
 export const PAD = 4;
@@ -233,8 +233,63 @@ async function verify<B extends Base>(
   return { ok: true, prefixIdentical, nonWhiteAfter };
 }
 
+// Puts a root that gives document id the line doc, if the root is still root0 (a page change moves
+// the root hash). null when the root moved or on a 412: the caller starts over.
+export async function swapRoot(
+  id: string,
+  root0: Snapshot["root"],
+  doc: RootEntry,
+  log: (outcome: string) => void,
+): Promise<{ newRootHash: string; generation: number } | null> {
+  const { hash: newRootHash } = await putBlob("root.docSchema", rootIndex(root0.entries.map((e) => (e.id === id ? doc : e))));
+  if ((await rootHead()).hash !== root0.hash) {
+    log("root_changed");
+    return null;
+  }
+  let generation: number | null;
+  try {
+    generation = await putRoot(newRootHash, root0.generation);
+  } catch (err) {
+    // a lost acknowledgement: only our write can give this document our docSchema hash
+    let landed: number | null = null;
+    try {
+      const now = await loadRoot();
+      if (now.entries.find((e) => e.id === id)?.hash === doc.hash) landed = now.generation;
+    } catch {
+      // the check failed too; the original error is what is reported
+    }
+    if (landed === null) {
+      log("error");
+      throw err;
+    }
+    generation = landed;
+  }
+  if (generation === null) {
+    log("conflict_412");
+    return null;
+  }
+  return { newRootHash, generation };
+}
+
+// After a failed verify, puts the backed-up line back unless someone else changed the document.
+export async function restoreAfter(
+  v: { ok: boolean; reason?: string },
+  backupId: string,
+  docHash: string,
+  failed: () => void,
+): Promise<{ restored: boolean; restoreVerified: boolean | null }> {
+  if (v.ok || v.reason === "doc_changed") return { restored: false, restoreVerified: null };
+  try {
+    const r = await restoreDocument(backupId, { expectDocHash: docHash });
+    return { restored: r.restored, restoreVerified: r.restored ? r.verified !== false : false };
+  } catch {
+    failed();
+    return { restored: false, restoreVerified: null };
+  }
+}
+
 // Every failure after the backup names it, so the caller has an undo handle.
-function withBackupId(err: unknown, backupId: string): RemarkableError {
+export function withBackupId(err: unknown, backupId: string): RemarkableError {
   const suffix = `; backupId ${backupId}`;
   if (err instanceof RemarkableError) return new RemarkableError(err.code, err.status, err.message + suffix);
   return new RemarkableError("unavailable", 0, "unexpected error" + suffix);
@@ -278,51 +333,13 @@ export async function writePage<B extends Base, R extends Record<string, unknown
       const newPageHash = sha256(built.next);
       const rmEntry = await putBlob(ref.rm.id, built.next);
       const doc = await putDocument(id, snap.files.map((f) => (f.id === ref.rm!.id ? rmEntry : f)), snap.schema);
-      const { hash: newRootHash } = await putBlob(
-        "root.docSchema",
-        rootIndex(root0.entries.map((e) => (e.id === id ? doc : e))),
-      );
-      // root and page must still be what this attempt read; a page change moves the root hash
-      if ((await rootHead()).hash !== root0.hash) {
-        log("root_changed", { backupId });
-        continue;
-      }
-      let generation: number | null;
-      try {
-        generation = await putRoot(newRootHash, root0.generation);
-      } catch (err) {
-        // a lost acknowledgement: only our write can give this document our docSchema hash
-        let landed: number | null = null;
-        try {
-          const now = await loadRoot();
-          if (now.entries.find((e) => e.id === id)?.hash === doc.hash) landed = now.generation;
-        } catch {
-          // the check failed too; the original error is what is reported
-        }
-        if (landed === null) {
-          log("error", { backupId });
-          throw err;
-        }
-        generation = landed;
-      }
-      if (generation === null) {
-        log("conflict_412", { backupId });
-        continue;
-      }
+      const swapped = await swapRoot(id, root0, doc, (outcome) => log(outcome, { backupId }));
+      if (!swapped) continue;
+      const { newRootHash, generation } = swapped;
       log("committed", { backupId, newPageHash, newRootHash, generation });
       const v = await verify(id, ref.pageId, doc.hash, built, newPageHash, check);
       log(v.ok ? "verified" : "verify_failed", { backupId, reason: v.reason, newPageHash, generation });
-      let restored = false;
-      let restoreVerified: boolean | null = null;
-      if (!v.ok && v.reason !== "doc_changed") {
-        try {
-          const r = await restoreDocument(backupId, { expectDocHash: doc.hash });
-          restored = r.restored;
-          restoreVerified = r.restored ? r.verified !== false : false;
-        } catch {
-          log("restore_failed", { backupId });
-        }
-      }
+      const { restored, restoreVerified } = await restoreAfter(v, backupId, doc.hash, () => log("restore_failed", { backupId }));
       return {
         backupId,
         pageId: ref.pageId,

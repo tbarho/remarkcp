@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { get, put } from "@vercel/blob";
 import { z } from "zod";
-import { RemarkableError, findRmFile, mapLimit, pageIdsFromContent, type FileEntry } from ".";
+import { RemarkableError, findRmFile, isNotFound, mapLimit, pageIdsFromContent, type FileEntry } from ".";
 import { parseRm } from "../rm";
 import {
   getBytes,
@@ -76,9 +76,11 @@ function parseJson(bytes: Buffer): Record<string, unknown> {
 }
 
 // Reads the whole document from the cloud, checking every hash, for a notebook that is allowed.
+// With only, files lists every file but bytes holds just the files only picks.
 export async function snapshotDocument(
   id: string,
   root?: Snapshot["root"],
+  only: (file: FileEntry) => boolean = () => true,
 ): Promise<Snapshot> {
   assertAllowed(id);
   const current = root ?? (await loadRoot());
@@ -91,9 +93,10 @@ export async function snapshotDocument(
     throw new RemarkableError("unavailable", 0, "blob hash mismatch");
   }
   const files = parsed.entries.map(({ hash, id: fileId, size }) => ({ hash, id: fileId, size }));
-  if (files.reduce((sum, f) => sum + f.size, 0) > MAX_BYTES) throw invalid("document is larger than 50 MB");
+  const fetched = files.filter(only);
+  if (fetched.reduce((sum, f) => sum + f.size, 0) > MAX_BYTES) throw invalid("document is larger than 50 MB");
   const bytes = new Map<string, Buffer>();
-  await mapLimit(files, FETCH_CONCURRENCY, async (file) => {
+  await mapLimit(fetched, FETCH_CONCURRENCY, async (file) => {
     const body = await getBytes(file.hash, file.id);
     if (sha256(body) !== file.hash) throw new RemarkableError("unavailable", 0, "blob hash mismatch");
     bytes.set(file.id, body);
@@ -226,13 +229,25 @@ export async function restoreDocument(backupId: string, guard?: { expectDocHash:
     if (!body) throw new RemarkableError("unavailable", 0, "backup blob missing");
     return body;
   };
+  const doc = await read(manifest.rootLine.hash);
+  if (docHash(manifest.schema, doc) !== manifest.rootLine.hash) throw new RemarkableError("unavailable", 0, "blob hash mismatch");
+  // A partial backup (add_image_page) leans on cloud blobs it does not hold: each must still be there.
+  const held = new Set(manifest.files.map((f) => f.hash));
+  const lines = parseIndex(doc.toString().trim(), `${docId}.docSchema`, docId).entries.filter((e) => !held.has(e.hash));
+  const present = await mapLimit(lines, FETCH_CONCURRENCY, async (e) => {
+    try {
+      return sha256(await getBytes(e.hash, e.id)) === e.hash;
+    } catch (err) {
+      if (isNotFound(err)) return false;
+      throw err;
+    }
+  });
+  if (present.includes(false)) throw new RemarkableError("unavailable", 0, "backup incomplete");
   await mapLimit(manifest.files, FETCH_CONCURRENCY, async (file) => {
     const body = await read(file.hash);
     if (sha256(body) !== file.hash) throw new RemarkableError("unavailable", 0, "blob hash mismatch");
     await putBlob(file.id, body);
   });
-  const doc = await read(manifest.rootLine.hash);
-  if (docHash(manifest.schema, doc) !== manifest.rootLine.hash) throw new RemarkableError("unavailable", 0, "blob hash mismatch");
   await putBlob(`${docId}.docSchema`, doc, manifest.rootLine.hash);
   const target: RootEntry = { id: docId, ...manifest.rootLine };
   const log = (outcome: string, extra: Record<string, string | number> = {}) =>
