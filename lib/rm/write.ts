@@ -168,12 +168,6 @@ export function encodeRootTextAppend(
   );
 }
 
-export function uuidToBytesLe(uuid: string): Buffer {
-  const h = uuid.replace(/-/g, "");
-  const part = (a: number, b: number) => Buffer.from(h.slice(a, b), "hex");
-  return Buffer.concat([part(0, 8).reverse(), part(8, 12).reverse(), part(12, 16).reverse(), part(16, 32)]);
-}
-
 // The 16-byte author uuid is stored as bytes_le: three groups are byte reversed.
 export function uuidFromBytesLe(b: Uint8Array): string {
   const hex = (from: number, to: number, reverse: boolean) => {

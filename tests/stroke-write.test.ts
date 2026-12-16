@@ -153,6 +153,29 @@ describe("backup_document", () => {
     await expect(backupDocument(DOC)).rejects.toMatchObject({ message: "blob hash mismatch" });
   });
 
+  it("B4: a partial backup (made before add_image_page became a PDF upload) restores only while the blobs it lacks are still in the cloud", async () => {
+    const c = setup();
+    const { backupId } = await backupDocument(DOC);
+    const key = `backups/${backupId}/manifest.json`;
+    const manifest = JSON.parse(blobStore.get(key)!.toString());
+    const rm1 = c.docFiles(DOC).find((f) => f.id === RM1)!.hash;
+    manifest.files = manifest.files.filter((f: { hash: string }) => f.hash !== rm1);
+    blobStore.set(key, Buffer.from(JSON.stringify(manifest)));
+    const saved = c.blobs.get(rm1)!;
+    const puts = c.puts().length;
+    c.blobs.delete(rm1);
+    await expect(restoreDocument(backupId)).rejects.toMatchObject({ code: "unavailable", message: "backup incomplete" });
+    c.blobs.set(rm1, Buffer.from("changed"));
+    await expect(restoreDocument(backupId)).rejects.toMatchObject({ code: "unavailable", message: "backup incomplete" });
+    c.blobs.set(rm1, saved);
+    // any other read failure is not taken for a missing blob
+    c.state.intercept = (req) => (req.url.endsWith(rm1) ? new Response("", { status: 500 }) : undefined);
+    await expect(restoreDocument(backupId)).rejects.toMatchObject({ code: "unavailable", status: 500 });
+    expect(c.puts()).toHaveLength(puts);
+    c.state.intercept = undefined;
+    expect(await restoreDocument(backupId)).toMatchObject({ docId: DOC });
+  });
+
   it("strokeWriteIds trims and drops blanks", () => {
     process.env.REMARKCP_STROKE_WRITE_IDS = " a , ,b,";
     expect(strokeWriteIds()).toEqual(["a", "b"]);
