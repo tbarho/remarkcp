@@ -62,8 +62,8 @@ async function callTool(name: string, args: unknown) {
 describe("add_image_page over MCP", () => {
   it("A1: registered only with writes enabled and an allowlist", async () => {
     const tool = (await tools()).find((t) => t.name === "add_image_page")!;
-    expect(tool.description).toContain("new last page");
-    expect(tool.description).toContain("Never edits existing pages");
+    expect(tool.description).toContain("its own new one page PDF document");
+    expect(tool.description).toContain("NOT drawn into a notebook");
     process.env.REMARKCP_STROKE_WRITE_IDS = " , ";
     expect((await tools()).map((t) => t.name)).not.toContain("add_image_page");
     process.env.REMARKCP_STROKE_WRITE_IDS = DOC;
@@ -81,6 +81,8 @@ describe("add_image_page over MCP", () => {
       { id: DOC, png: PNG, expectedPageCount: 1.5 },
       { id: DOC, png: PNG, expectedPageCount: -1 },
       { id: DOC, png: PNG },
+      { id: DOC, png: PNG, expectedPageCount: 2, title: " " },
+      { id: DOC, png: PNG, expectedPageCount: 2, parent: "" },
     ]) {
       expect((await callTool("add_image_page", bad)).isError).toBe(true);
     }
@@ -89,16 +91,14 @@ describe("add_image_page over MCP", () => {
     expect(cloud.requests).toEqual([]);
   });
 
-  it("A3: backup, append with expectedPageCount, restore", async () => {
+  it("A3: an old-style call creates a PDF document and leaves the notebook alone", async () => {
     const cloud = fakeCloud([notebook()]);
     const lineBefore = cloud.root()[0].hash;
-    const { backupId, pages } = JSON.parse((await callTool("backup_document", { id: DOC })).text);
-    const added = JSON.parse((await callTool("add_image_page", { id: DOC, png: PNG, expectedPageCount: pages.length })).text);
-    expect(added).toMatchObject({ page: 3, pageCountBefore: 2, pageCountAfter: 3, imageWidth: 200, imageHeight: 100, verified: true, restored: false });
-    expect(added.strokes).toBeGreaterThan(0);
-    const again = await callTool("add_image_page", { id: DOC, png: PNG, expectedPageCount: pages.length });
-    expect(again.text).toContain("page count changed");
-    expect(JSON.parse((await callTool("restore_document", { backupId })).text)).toMatchObject({ restored: true });
-    expect(cloud.root()[0].hash).toBe(lineBefore);
+    const res = await callTool("add_image_page", { id: DOC, png: PNG, expectedPageCount: 2, title: "Sketch" });
+    expect(res.isError).toBe(false);
+    const added = JSON.parse(res.text);
+    expect(added).toMatchObject({ title: "Sketch", parent: "", imageWidth: 200, imageHeight: 100 });
+    expect(cloud.root().find((r) => r.id === DOC)!.hash).toBe(lineBefore);
+    expect(cloud.file(added.id, `${added.id}.pdf`).subarray(0, 5).toString()).toBe("%PDF-");
   });
 });

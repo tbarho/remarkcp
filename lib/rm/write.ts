@@ -62,36 +62,30 @@ export function block(type: number, version: number, body: Buffer): Buffer {
   return Buffer.concat([u32(body.length), u8(0), u8(version), u8(version), u8(type), body]);
 }
 
-const item = (parent: Id, id: Id, value: Buffer, left: Id) =>
+const item = (parent: Id, id: Id, value: Buffer) =>
   Buffer.concat([
     taggedId(1, parent),
     taggedId(2, id),
-    taggedId(3, left),
+    taggedId(3, [0, 0]),
     taggedId(4, [0, 0]),
     taggedU32(5, 0),
     sub(6, value),
   ]);
 
-export type Pen = { tool: number; scale: number; width: number; pressure: number };
-const FINELINER: Pen = { tool: TOOL, scale: SCALE, width: WIDTH, pressure: PRESSURE };
-// Image pages: fineliner v2 at 0.7, drawn 1.8 * 0.7 = 1.26 units wide (rmc), point width 5 / 4 = 1.25,
-// so rows one unit apart just overlap: no gaps between rows, no smear.
-export const IMAGE_PEN: Pen = { tool: TOOL, scale: 0.7, width: 5, pressure: PRESSURE };
-
-export function lineBlock(parent: Id, id: Id, points: Pt[], pen: Pen = FINELINER, left: Id = [0, 0]): Buffer {
+export function lineBlock(parent: Id, id: Id, points: Pt[]): Buffer {
   const raw = Buffer.concat(
-    points.map((p) => Buffer.concat([f32(p.x), f32(p.y), u16(0), u16(pen.width), u8(0), u8(pen.pressure)])),
+    points.map((p) => Buffer.concat([f32(p.x), f32(p.y), u16(0), u16(WIDTH), u8(0), u8(PRESSURE)])),
   );
   const value = Buffer.concat([
     u8(3),
-    taggedU32(1, pen.tool),
+    taggedU32(1, TOOL),
     taggedU32(2, 0),
-    Buffer.concat([tag(3, 0x8), f64(pen.scale)]),
+    Buffer.concat([tag(3, 0x8), f64(SCALE)]),
     Buffer.concat([tag(4, 0x4), f32(0)]),
     sub(5, raw),
     taggedId(6, [0, 1]),
   ]);
-  return block(0x05, 2, item(parent, id, value, left));
+  return block(0x05, 2, item(parent, id, value));
 }
 
 // Line blocks only, under an existing layer node: PR 210 append_strokes. Ids are (author, c0 + n).
@@ -166,58 +160,6 @@ export function encodeRootTextAppend(
       Buffer.concat([tag(4, 0x4), f32(pos.width)]),
     ]),
   );
-}
-
-const lwwBool = (index: number, v: boolean) => sub(index, Buffer.concat([taggedId(1, [0, 0]), taggedBool(2, v)]));
-const lwwString = (index: number, stamp: Id, text: string) => {
-  const bytes = Buffer.from(text);
-  return sub(index, Buffer.concat([taggedId(1, stamp), sub(2, Buffer.concat([varuint(bytes.length), u8(1), bytes]))]));
-};
-
-export function uuidToBytesLe(uuid: string): Buffer {
-  const h = uuid.replace(/-/g, "");
-  const part = (a: number, b: number) => Buffer.from(h.slice(a, b), "hex");
-  return Buffer.concat([part(0, 8).reverse(), part(8, 12).reverse(), part(12, 16).reverse(), part(16, 32)]);
-}
-
-// A whole new page in the order the tablet writes one (tests/device-page.ts), fields as rmscene 0.8.0
-// writes them: the tablet author registered at its index, page and scene info, the root group (0:1)
-// and one layer "Layer 1" (0:11, label stamp 0:12, group item 0:13), then the strokes under the
-// layer with ids (author, 14 + n), each one's left id the stroke before it, as a tablet append chains them.
-export function encodeNewPage(authorUuid: string, author: number, strokes: Pt[][]): Buffer {
-  const layer: Id = [0, 11];
-  return Buffer.concat([
-    Buffer.from(`reMarkable .lines file, version=6${" ".repeat(10)}`),
-    block(0x09, 1, Buffer.concat([varuint(1), sub(0, Buffer.concat([varuint(16), uuidToBytesLe(authorUuid), u16(author)]))])),
-    block(0x00, 1, Buffer.concat([taggedId(1, [1, 1]), taggedBool(2, true)])),
-    block(0x0a, 1, Buffer.concat([taggedU32(1, 1), taggedU32(2, 0), taggedU32(3, 1), taggedU32(4, 1)])),
-    block(
-      0x0d,
-      1,
-      Buffer.concat([
-        sub(1, Buffer.concat([taggedId(1, [0, 0]), taggedId(2, layer)])),
-        lwwBool(2, true),
-        lwwBool(3, true),
-        sub(5, Buffer.concat([u32(1404), u32(1872)])),
-      ]),
-    ),
-    block(0x01, 1, Buffer.concat([taggedId(1, layer), taggedId(2, [0, 0]), taggedBool(3, true), sub(4, taggedId(1, [0, 1]))])),
-    block(0x02, 1, Buffer.concat([taggedId(1, [0, 1]), lwwString(2, [0, 0], ""), lwwBool(3, true)])),
-    block(0x02, 1, Buffer.concat([taggedId(1, layer), lwwString(2, [0, 12], "Layer 1"), lwwBool(3, true)])),
-    block(
-      0x04,
-      1,
-      Buffer.concat([
-        taggedId(1, [0, 1]),
-        taggedId(2, [0, 13]),
-        taggedId(3, [0, 0]),
-        taggedId(4, [0, 0]),
-        taggedU32(5, 0),
-        sub(6, Buffer.concat([u8(2), taggedId(2, layer)])),
-      ]),
-    ),
-    ...strokes.map((points, i) => lineBlock(layer, [author, 14 + i], points, IMAGE_PEN, i ? [author, 13 + i] : [0, 0])),
-  ]);
 }
 
 // The 16-byte author uuid is stored as bytes_le: three groups are byte reversed.

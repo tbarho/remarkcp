@@ -11,6 +11,9 @@ import { documentFiles, getBytes, loadRoot, putBlob, putDocument, putRoot, rootH
 export const MAX_ATTEMPTS = 3;
 // No commit after this long, so verify and restore always fit in maxDuration.
 export const DEADLINE_MS = 150_000;
+// A page past this many strokes is too heavy to sync (a 44,000 stroke page failed); a typed
+// line is a few hundred strokes, so 5000 leaves room for dense handwriting.
+export const MAX_PAGE_STROKES = 5000;
 export const MARGIN = 72;
 export const CLEARANCE = 24;
 export const PAD = 4;
@@ -160,6 +163,10 @@ async function build(snap: Snapshot, rmId: string, text: string, input: WriteInp
     const { author, source: authorSource } = authorFor(scan, snap.content);
     const parsed = parseRm(orig);
     const place = placeText(text, parsed, scan.paper, input.region);
+    const total = parsed.strokes.length + place.strokes.length;
+    if (total > MAX_PAGE_STROKES) {
+      throw invalid(`page would have ${total} strokes, over the ${MAX_PAGE_STROKES} stroke limit; nothing written`);
+    }
     const nonWhiteBefore = await nonWhitePixels(strokesToSvg(parsed.strokes));
     const layer = input.layer ?? "existing";
     let tail: Buffer;

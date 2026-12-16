@@ -36,7 +36,7 @@ export function registerStrokeTools(server: Server): void {
     "write_page_strokes",
     {
       description:
-        "Draw text as black fineliner strokes on the page's existing ink layer (default), in empty space or in region, never over existing ink. id (listed in REMARKCP_STROKE_WRITE_IDS), page (1-based) and text (at most 60 characters: letters, digits, space, . , ! ? ' \" - : ; ( ) /) are required. Optional layer: \"existing\" (default, appends line blocks to the page's last ink layer, refuses a page with no ink) or \"new\" (adds a reMarkCP layer; unproven on devices, avoid). Callers should pass expectedPageHash, the rmHash from backup_document: a different current page aborts, and a retried call cannot write twice. Optional region {x, y, width, height} in page units (x centred on 0, y down from the top). Every call backs up first, retries up to 3 attempts on a root or page change, verifies the page after the commit and restores the document on failure. Returns hashes, stroke counts, nonWhiteBefore and nonWhiteAfter, backupId, attempts, verified, restored, restoreVerified (null when no restore ran), the layer used and the text's bbox.",
+        "Draw text as black fineliner strokes on the page's existing ink layer (default), in empty space or in region, never over existing ink. id (listed in REMARKCP_STROKE_WRITE_IDS), page (1-based) and text (at most 60 characters: letters, digits, space, . , ! ? ' \" - : ; ( ) /) are required. Optional layer: \"existing\" (default, appends line blocks to the page's last ink layer, refuses a page with no ink) or \"new\" (adds a reMarkCP layer; unproven on devices, avoid). Callers should pass expectedPageHash, the rmHash from backup_document: a different current page aborts, and a retried call cannot write twice. Optional region {x, y, width, height} in page units (x centred on 0, y down from the top). Every call backs up first, retries up to 3 attempts on a root or page change, verifies the page after the commit and restores the document on failure. Refused, before any backup, if the page would end with more than 5000 strokes. Returns hashes, stroke counts, nonWhiteBefore and nonWhiteAfter, backupId, attempts, verified, restored, restoreVerified (null when no restore ran), the layer used and the text's bbox.",
       inputSchema: z.object({
         id,
         page: z.number().int().min(1).max(10000),
@@ -71,13 +71,15 @@ export function registerStrokeTools(server: Server): void {
     "add_image_page",
     {
       description:
-        "Append a PNG image as a new last page of a notebook, drawn as fine black fineliner strokes (dark pixels, one stroke per run per row, scaled to fit the page and centred). Never edits existing pages or their order. id (listed in REMARKCP_STROKE_WRITE_IDS) and png (base64, at most 3 MB decoded, at most 4096 px on a side, at most 60000 strokes after conversion) and expectedPageCount (the pages count from backup_document) are required: a different current count aborts, so a retried call cannot add twice. Every call backs up first (the document line, index, .content, .metadata and .pagedata), retries up to 3 attempts on a root change, verifies the append after the commit and restores the document on failure. Unproven on devices. Returns backupId, pageId, page, pageCountBefore, pageCountAfter, strokes, imageWidth, imageHeight, newPageHash, oldRootHash, newRootHash, generation, nonWhiteAfter, verified, reason, restored and restoreVerified (null when no restore ran).",
+        "Save a PNG image as its own new one page PDF document; it is NOT drawn into a notebook and no notebook is changed. id (a notebook listed in REMARKCP_STROKE_WRITE_IDS, kept for client compatibility: it is only checked, never read or written), png (base64, at most 3 MB decoded, at most 4096 px on a side) and expectedPageCount (any count, ignored since nothing is appended; kept so existing clients validate) are required. Optional title (default \"Image YYYY-MM-DD HH:mm\", UTC) and parent (a folder id outside trash; omit for the root), checked like upload_document. The PDF page is the image's pixel size in points, scaled down so the long side is at most 842, with the image filling the page. Goes through upload_document, so it always creates a new id and never overwrites. Returns {id, title, parent, imageWidth, imageHeight, pdfBytes}.",
       inputSchema: z.object({
         id,
         png: z.string().min(1).max(MAX_PNG_BASE64),
         expectedPageCount: z.number().int().min(0).max(100000),
+        title: z.string().trim().min(1).max(200).optional(),
+        parent: id.optional(),
       }),
-      annotations: { readOnlyHint: false, destructiveHint: true },
+      annotations: { readOnlyHint: false, destructiveHint: false },
     },
     (input) => run(() => addImagePage(input)),
   );
