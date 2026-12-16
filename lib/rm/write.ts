@@ -62,36 +62,30 @@ export function block(type: number, version: number, body: Buffer): Buffer {
   return Buffer.concat([u32(body.length), u8(0), u8(version), u8(version), u8(type), body]);
 }
 
-const item = (parent: Id, id: Id, value: Buffer, left: Id) =>
+const item = (parent: Id, id: Id, value: Buffer) =>
   Buffer.concat([
     taggedId(1, parent),
     taggedId(2, id),
-    taggedId(3, left),
+    taggedId(3, [0, 0]),
     taggedId(4, [0, 0]),
     taggedU32(5, 0),
     sub(6, value),
   ]);
 
-export type Pen = { tool: number; scale: number; width: number; pressure: number };
-const FINELINER: Pen = { tool: TOOL, scale: SCALE, width: WIDTH, pressure: PRESSURE };
-// Image pages: fineliner v2 at 0.7, drawn 1.8 * 0.7 = 1.26 units wide (rmc), point width 5 / 4 = 1.25,
-// so rows one unit apart just overlap: no gaps between rows, no smear.
-export const IMAGE_PEN: Pen = { tool: TOOL, scale: 0.7, width: 5, pressure: PRESSURE };
-
-export function lineBlock(parent: Id, id: Id, points: Pt[], pen: Pen = FINELINER, left: Id = [0, 0]): Buffer {
+export function lineBlock(parent: Id, id: Id, points: Pt[]): Buffer {
   const raw = Buffer.concat(
-    points.map((p) => Buffer.concat([f32(p.x), f32(p.y), u16(0), u16(pen.width), u8(0), u8(pen.pressure)])),
+    points.map((p) => Buffer.concat([f32(p.x), f32(p.y), u16(0), u16(WIDTH), u8(0), u8(PRESSURE)])),
   );
   const value = Buffer.concat([
     u8(3),
-    taggedU32(1, pen.tool),
+    taggedU32(1, TOOL),
     taggedU32(2, 0),
-    Buffer.concat([tag(3, 0x8), f64(pen.scale)]),
+    Buffer.concat([tag(3, 0x8), f64(SCALE)]),
     Buffer.concat([tag(4, 0x4), f32(0)]),
     sub(5, raw),
     taggedId(6, [0, 1]),
   ]);
-  return block(0x05, 2, item(parent, id, value, left));
+  return block(0x05, 2, item(parent, id, value));
 }
 
 // Line blocks only, under an existing layer node: PR 210 append_strokes. Ids are (author, c0 + n).
