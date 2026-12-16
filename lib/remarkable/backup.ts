@@ -76,11 +76,9 @@ function parseJson(bytes: Buffer): Record<string, unknown> {
 }
 
 // Reads the whole document from the cloud, checking every hash, for a notebook that is allowed.
-// With only, files lists every file but bytes holds just the files only picks.
 export async function snapshotDocument(
   id: string,
   root?: Snapshot["root"],
-  only: (file: FileEntry) => boolean = () => true,
 ): Promise<Snapshot> {
   assertAllowed(id);
   const current = root ?? (await loadRoot());
@@ -93,10 +91,9 @@ export async function snapshotDocument(
     throw new RemarkableError("unavailable", 0, "blob hash mismatch");
   }
   const files = parsed.entries.map(({ hash, id: fileId, size }) => ({ hash, id: fileId, size }));
-  const fetched = files.filter(only);
-  if (fetched.reduce((sum, f) => sum + f.size, 0) > MAX_BYTES) throw invalid("document is larger than 50 MB");
+  if (files.reduce((sum, f) => sum + f.size, 0) > MAX_BYTES) throw invalid("document is larger than 50 MB");
   const bytes = new Map<string, Buffer>();
-  await mapLimit(fetched, FETCH_CONCURRENCY, async (file) => {
+  await mapLimit(files, FETCH_CONCURRENCY, async (file) => {
     const body = await getBytes(file.hash, file.id);
     if (sha256(body) !== file.hash) throw new RemarkableError("unavailable", 0, "blob hash mismatch");
     bytes.set(file.id, body);

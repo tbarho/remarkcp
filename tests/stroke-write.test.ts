@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemarkableError, renderPage, resetRemarkableClient } from "@/lib/remarkable";
 import { assertAllowed, backupDocument, restoreDocument, strokeWriteIds } from "@/lib/remarkable/backup";
-import { writePage, writePageStrokes } from "@/lib/remarkable/stroke-write";
+import { MAX_PAGE_STROKES, writePage, writePageStrokes } from "@/lib/remarkable/stroke-write";
 import { RmError, parseRm, strokesToSvg } from "@/lib/rm";
 import { block, encodeLinesAppend, lineBlock, taggedId, taggedU32 } from "@/lib/rm/write";
 import { nonWhitePixels } from "@/lib/rm/png";
 import { ROOT_GET_URL, ROOT_PUT_URL, fakeCloud, sha256, type Seed } from "./fake-cloud";
 import { blobCalls, blobFail, blobHook, blobStore, resetBlob } from "./fake-blob";
-import { DOC, OTHER, PAGE1, PAGE2, PAGE3, AUTHOR, bar, devicePage, notebook } from "./device-page";
+import { DOC, OTHER, PAGE1, PAGE2, PAGE3, AUTHOR, bar, dot, devicePage, notebook } from "./device-page";
 import { pngPixels } from "./png-pixels";
 import { writeLegacyRm } from "./rm-write";
 
@@ -498,6 +498,27 @@ describe("write_page_strokes", () => {
     expect(blobCalls.filter((b) => b.op === "put")).toHaveLength(0);
     expect(events("backed_up")).toHaveLength(0);
     expect(await write({ layer: "new" })).toMatchObject({ layer: "new", verified: true });
+  });
+
+  it("W17b: refuses a write that would leave the page over the stroke cap; exactly the cap is allowed", async () => {
+    setup();
+    const n = (await write()).newStrokes as number;
+    const crowded = (existing: number) =>
+      setup({ pages: { [PAGE1]: devicePage({ strokes: Array.from({ length: existing }, () => dot(0, 100)) }) } });
+    crowded(MAX_PAGE_STROKES - n);
+    expect(await write()).toMatchObject({ originalStrokes: MAX_PAGE_STROKES - n, totalStrokes: MAX_PAGE_STROKES, verified: true });
+    blobCalls.length = 0;
+    logs.length = 0;
+    const c = crowded(MAX_PAGE_STROKES - n + 1);
+    const before = c.root();
+    await expect(write()).rejects.toMatchObject({
+      code: "invalid_input",
+      message: `page would have ${MAX_PAGE_STROKES + 1} strokes, over the ${MAX_PAGE_STROKES} stroke limit; nothing written`,
+    });
+    expect(c.puts()).toHaveLength(0);
+    expect(c.root()).toEqual(before);
+    expect(blobCalls.filter((b) => b.op === "put")).toHaveLength(0);
+    expect(events("backed_up")).toHaveLength(0);
   });
 
   it("W18: past the deadline nothing is committed", async () => {
