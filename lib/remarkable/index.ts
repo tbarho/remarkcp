@@ -18,7 +18,8 @@ export type RemarkableErrorClass =
   | "unavailable"
   | "not_found"
   | "ambiguous"
-  | "invalid_input";
+  | "invalid_input"
+  | "forbidden";
 
 export class RemarkableError extends Error {
   constructor(
@@ -311,7 +312,7 @@ function inferFileType(type: string, files: FileEntry[]): string {
   return "notebook";
 }
 
-function isFolder(doc: Document): boolean {
+export function isFolder(doc: Document): boolean {
   return doc.type === "CollectionType";
 }
 

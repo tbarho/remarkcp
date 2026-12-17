@@ -6,6 +6,7 @@ import {
   moveDocument,
   uploadDocument,
 } from "../../lib/remarkable/write";
+import { accessOf, requireMaster } from "./guard";
 import { toolError, toolResult } from "./results";
 
 type Server = Parameters<Parameters<typeof createMcpHandler>[0]>[0];
@@ -38,7 +39,11 @@ export function registerWriteTools(server: Server): void {
       inputSchema: z.object({ name, parent: id.optional() }),
       annotations,
     },
-    ({ name, parent }) => run(() => createFolder(name, parent)),
+    ({ name, parent }, ctx) =>
+      run(async () => {
+        requireMaster(accessOf(ctx), "create_folder");
+        return createFolder(name, parent);
+      }),
   );
 
   server.registerTool(
@@ -54,7 +59,11 @@ export function registerWriteTools(server: Server): void {
       }),
       annotations,
     },
-    (input) => run(() => uploadDocument(input)),
+    (input, ctx) =>
+      run(async () => {
+        requireMaster(accessOf(ctx), "upload_document");
+        return uploadDocument(input);
+      }),
   );
 
   server.registerTool(
@@ -69,6 +78,10 @@ export function registerWriteTools(server: Server): void {
       }),
       annotations,
     },
-    (input) => run(() => moveDocument(input)),
+    (input, ctx) =>
+      run(async () => {
+        requireMaster(accessOf(ctx), "move_document");
+        return moveDocument(input);
+      }),
   );
 }

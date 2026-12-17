@@ -1,17 +1,17 @@
-import { createMcpHandler } from "mcp-handler";
+import { createMcpHandler, withMcpAuth } from "mcp-handler";
 import { z } from "zod";
 import { version } from "../../package.json";
-import { authorize } from "../../lib/auth";
+import { authenticate } from "../../lib/auth";
 import { getSql, schemaReady } from "../../lib/page-index";
 import { searchPages } from "../../lib/page-index/search";
 import {
   checkConnection,
-  listDocuments,
   listFolder,
   readDocument,
   renderPage,
   searchDocuments,
 } from "../../lib/remarkable";
+import { accessOf, audit, requireVisible, searchableIds, visibleDocs } from "./guard";
 import { toolError, toolResult } from "./results";
 import { strokeWriteIds } from "../../lib/remarkable/backup";
 import { registerStrokeTools } from "./stroke-tools";
@@ -22,13 +22,20 @@ export const maxDuration = 300;
 
 const mcp = createMcpHandler(
   (server) => {
+    audit(server);
     server.registerTool(
       "status",
       {
         description:
           "Server name, version, read-only and writesEnabled flags, whether a reMarkable token is configured, whether the cloud accepted a token exchange, and whether page search is available (DATABASE_URL is set and the schema is applied). Connection errors are a short class only.",
       },
-      async () => {
+      async (ctx) => {
+        const { label, scope } = accessOf(ctx);
+        // A scoped token learns nothing about the deployment: no cloud, token or database state.
+        if (scope) {
+          const canWrite = scope.allowWrites && writesEnabled();
+          return toolResult({ name: "remarkcp", version, readOnly: !canWrite, tokenLabel: label });
+        }
         const remarkable = await checkConnection();
         return {
           content: [
@@ -61,10 +68,10 @@ const mcp = createMcpHandler(
         }),
         annotations: { readOnlyHint: true },
       },
-      async ({ folder, includeTrash }) => {
+      async ({ folder, includeTrash }, ctx) => {
         try {
           return toolResult(
-            listFolder(await listDocuments(), folder, includeTrash ?? false),
+            listFolder(await visibleDocs(accessOf(ctx)), folder, includeTrash ?? false),
           );
         } catch (err) {
           return toolError(err);
@@ -84,10 +91,10 @@ const mcp = createMcpHandler(
         }),
         annotations: { readOnlyHint: true },
       },
-      async ({ query, type, limit }) => {
+      async ({ query, type, limit }, ctx) => {
         try {
           return toolResult(
-            searchDocuments(await listDocuments(), query, { type, limit }),
+            searchDocuments(await visibleDocs(accessOf(ctx)), query, { type, limit }),
           );
         } catch (err) {
           return toolError(err);
@@ -109,8 +116,9 @@ const mcp = createMcpHandler(
         }),
         annotations: { readOnlyHint: true },
       },
-      async ({ id, pages }) => {
+      async ({ id, pages }, ctx) => {
         try {
+          await requireVisible(accessOf(ctx), id);
           return toolResult(await readDocument(id, pages));
         } catch (err) {
           return toolError(err);
@@ -129,8 +137,9 @@ const mcp = createMcpHandler(
         }),
         annotations: { readOnlyHint: true },
       },
-      async ({ id, page }) => {
+      async ({ id, page }, ctx) => {
         try {
+          await requireVisible(accessOf(ctx), id);
           const result = await renderPage(id, page);
           return {
             content: [
@@ -160,9 +169,11 @@ const mcp = createMcpHandler(
           }),
           annotations: { readOnlyHint: true },
         },
-        async ({ query, limit }) => {
+        async ({ query, limit }, ctx) => {
           try {
-            const hits = await searchPages(query, limit ?? 10);
+            const ids = await searchableIds(accessOf(ctx));
+            if (ids?.length === 0) return toolResult([]);
+            const hits = await searchPages(query, limit ?? 10, ids);
             return toolResult(hits);
           } catch (err) {
             return toolError(err);
@@ -188,8 +199,13 @@ async function pageSearchReady(): Promise<boolean> {
   }
 }
 
+// authenticate() decides who the caller is (401/503 included); withMcpAuth carries
+// that to the tool callbacks as ctx.http.authInfo.extra.access. The token itself is not kept.
 async function handle(request: Request): Promise<Response> {
-  return authorize(request) ?? mcp(request);
+  const access = authenticate(request);
+  if (access instanceof Response) return access;
+  const authInfo = { token: "", clientId: access.label, scopes: [], extra: { access } };
+  return withMcpAuth(mcp, () => authInfo, { required: true })(request);
 }
 
 export { handle as DELETE, handle as GET, handle as POST };

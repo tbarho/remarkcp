@@ -204,7 +204,11 @@ export type RestoreResult = {
 
 // Puts one document's backed-up line back into the CURRENT root; other lines are kept.
 // With a guard, nothing is done if the document is no longer the line the write produced.
-export async function restoreDocument(backupId: string, guard?: { expectDocHash: string }): Promise<RestoreResult> {
+export async function restoreDocument(
+  backupId: string,
+  guard?: { expectDocHash: string },
+  check?: (docId: string) => Promise<void>,
+): Promise<RestoreResult> {
   if (!BACKUP_ID.test(backupId)) throw invalid("invalid backupId");
   blobEnabled();
   const base = `backups/${backupId}`;
@@ -220,6 +224,7 @@ export async function restoreDocument(backupId: string, guard?: { expectDocHash:
   if (!parsed.success || parsed.data.backupId !== backupId) throw new RemarkableError("unavailable", 0, "unreadable backup");
   const manifest = parsed.data;
   const docId = manifest.docId;
+  await check?.(docId);
   assertAllowed(docId);
   const read = async (hash: string) => {
     const body = await blobBytes(`${base}/blobs/${hash}`);

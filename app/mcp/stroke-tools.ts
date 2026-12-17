@@ -5,6 +5,7 @@ import { addImagePage } from "../../lib/remarkable/page-add";
 import { MAX_PNG_BASE64 } from "../../lib/rm/image";
 import { writePageStrokes } from "../../lib/remarkable/stroke-write";
 import { writePageText } from "../../lib/remarkable/text-write";
+import { accessOf, requireNotebookWrite, requireParentInScope, requireWrites } from "./guard";
 import { toolError, toolResult } from "./results";
 
 type Server = Parameters<Parameters<typeof createMcpHandler>[0]>[0];
@@ -29,7 +30,11 @@ export function registerStrokeTools(server: Server): void {
       inputSchema: z.object({ id }),
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    ({ id }) => run(() => backupDocument(id)),
+    ({ id }, ctx) =>
+      run(async () => {
+        await requireNotebookWrite(accessOf(ctx), id);
+        return backupDocument(id);
+      }),
   );
 
   server.registerTool(
@@ -47,7 +52,11 @@ export function registerStrokeTools(server: Server): void {
       }),
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
-    (input) => run(() => writePageStrokes(input)),
+    (input, ctx) =>
+      run(async () => {
+        await requireNotebookWrite(accessOf(ctx), input.id);
+        return writePageStrokes(input);
+      }),
   );
 
   server.registerTool(
@@ -64,7 +73,11 @@ export function registerStrokeTools(server: Server): void {
       }),
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
-    (input) => run(() => writePageText(input)),
+    (input, ctx) =>
+      run(async () => {
+        await requireNotebookWrite(accessOf(ctx), input.id);
+        return writePageText(input);
+      }),
   );
 
   server.registerTool(
@@ -81,7 +94,13 @@ export function registerStrokeTools(server: Server): void {
       }),
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    (input) => run(() => addImagePage(input)),
+    (input, ctx) =>
+      run(async () => {
+        const access = accessOf(ctx);
+        await requireNotebookWrite(access, input.id);
+        await requireParentInScope(access, input.parent);
+        return addImagePage(input);
+      }),
   );
 
   server.registerTool(
@@ -92,6 +111,12 @@ export function registerStrokeTools(server: Server): void {
       inputSchema: z.object({ backupId: z.string().max(100) }),
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
-    ({ backupId }) => run(() => restoreDocument(backupId)),
+    ({ backupId }, ctx) =>
+      run(async () => {
+        const access = accessOf(ctx);
+        requireWrites(access);
+        // The notebook id comes from the manifest: an out of scope one reads as an unknown backupId.
+        return restoreDocument(backupId, undefined, (docId) => requireNotebookWrite(access, docId, "backup not found"));
+      }),
   );
 }
