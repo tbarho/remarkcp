@@ -8,6 +8,7 @@
 
 ### Added
 
+- Scoped MCP tokens: `REMARKCP_SCOPED_TOKENS` gives another agent a bearer token limited to listed notebooks and folders (read only unless `allowWrites`), a bad config ignores scoped tokens and master keeps working, plus one `mcp_tool` audit log line per tool call.
 - `add_image_page` tool: saves a PNG as its own new one page PDF document (not drawn into a notebook; `expectedPageCount` is accepted and ignored).
 - Agent skills in `skills/`: `remarkable-find`, `remarkable-print`, `remarkable-page-to-printable` and `remarkable-agent-write`, plain Markdown any MCP client agent can load.
 - `render_page` draws typed text (position, heading, bold, bullet, checkbox and numbered styles from the page's text block) in Liberation Sans under the ink; the page index render stays ink only.

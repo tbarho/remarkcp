@@ -13,10 +13,15 @@ const QUERY_EMBED_TIMEOUT_MS = 5_000;
 // Candidates per ranker before the RRF merge.
 const CANDIDATES = 50;
 
+// notebookIds limits the candidates before ranking and LIMIT (undefined: all).
 // Current version per asset only; hidden assets and restricted versions never match.
 // With a query embedding, keyword and vector ranks merge by RRF (k=60). One hit
 // per page: its best-scoring chunk.
-export async function searchPages(query: string, limit: number): Promise<PageHit[]> {
+export async function searchPages(
+  query: string,
+  limit: number,
+  notebookIds?: string[],
+): Promise<PageHit[]> {
   const sql = getSql();
   if (!sql) throw new Error("unconfigured");
   const embedding = await embedText(query, AbortSignal.timeout(QUERY_EMBED_TIMEOUT_MS));
@@ -29,6 +34,7 @@ export async function searchPages(query: string, limit: number): Promise<PageHit
       JOIN page_assets a ON a.current_version_id = c.version_id
       JOIN page_versions v ON v.id = c.version_id
       WHERE NOT a.hidden AND NOT v.restricted
+        AND (${notebookIds ?? null}::text[] IS NULL OR a.notebook_id = ANY(${notebookIds ?? null}::text[]))
     ),
     keyword AS (
       SELECT id, RANK() OVER (ORDER BY score DESC) AS rank

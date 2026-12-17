@@ -170,14 +170,14 @@ describe("/mcp", () => {
     const ok = parseRpc(await (await call(1, { query: "groceries" })).text());
     const okContent = (ok.result as { content: { text: string }[] }).content;
     expect(JSON.parse(okContent[0].text)).toEqual([hit]);
-    expect(searchPages).toHaveBeenCalledWith("groceries", 10);
+    expect(searchPages).toHaveBeenCalledWith("groceries", 10, undefined);
 
     vi.mocked(searchPages).mockRejectedValueOnce(new Error("connection refused postgres://secret"));
     const bad = parseRpc(await (await call(2, { query: "x", limit: 3 })).text());
     const badResult = bad.result as { isError: boolean; content: { text: string }[] };
     expect(badResult.isError).toBe(true);
     expect(JSON.parse(badResult.content[0].text)).toEqual({ error: "unavailable" });
-    expect(searchPages).toHaveBeenLastCalledWith("x", 3);
+    expect(searchPages).toHaveBeenLastCalledWith("x", 3, undefined);
   });
 
   it("calls status without exposing the reMarkable token", async () => {

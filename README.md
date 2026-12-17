@@ -41,6 +41,7 @@ The MCP endpoint is `http://localhost:3000/mcp`.
 | `DATABASE_URL` | No | Postgres with pgvector. Enables `search_pages` and `POST /api/index`. |
 | `BLOB_STORE_ID` | No | When set, `/api/index` stores a private PNG per page in Vercel Blob. |
 | `REMARKCP_ENABLE_WRITES` | No | Set to exactly `true` to register the write tools. Off by default. See [Write tools](#write-tools). |
+| `REMARKCP_SCOPED_TOKENS` | No | JSON array of `{label, token, notebooks, folders, allowWrites?}`. Each entry is an extra bearer token for `/mcp` that sees only the listed notebook and folder ids. See [Scoped tokens](#scoped-tokens). Invalid config ignores every scoped token (they get 401); master keeps working. |
 | `REMARKCP_STROKE_WRITE_IDS` | No | Comma-separated notebook ids that `write_page_strokes`, `write_page_text`, `backup_document` and `restore_document` may touch, and the id `add_image_page` requires (only checked, never changed). The tools are registered only with `REMARKCP_ENABLE_WRITES=true` and at least one id; any other id is refused. Backups need `BLOB_STORE_ID`. |
 
 ## Tools
@@ -90,6 +91,33 @@ With `REMARKCP_ENABLE_WRITES=true` and `REMARKCP_STROKE_WRITE_IDS` set, the serv
 - `add_image_page`: required `id` (a notebook listed in `REMARKCP_STROKE_WRITE_IDS`; only checked, the notebook is never read or changed), `png` (base64, at most 3 MB decoded and 4096 px on a side) and `expectedPageCount` (accepted so existing clients validate, ignored: nothing is appended). Optional `title` (default `Image YYYY-MM-DD HH:mm`, UTC) and `parent` (folder id outside trash, default the root). The image is saved as its own new one page PDF document through the `upload_document` path (always a new id, never an overwrite, same size and folder checks), not drawn into a notebook. The PDF page is the image's pixel size in points, scaled down so the long side is at most 842, with the image filling the page. Returns `id`, `title`, `parent`, `imageWidth`, `imageHeight` and `pdfBytes`.
 - `restore_document`: required `backupId`. Replaces only that document's line in the current root with the backed-up one; it never puts back an old whole root. Any change to that notebook since the backup is discarded. If the read-back does not show the restore it returns `verified: false`.
 - Only native notebooks listed in `REMARKCP_STROKE_WRITE_IDS` are touched. Each write, restore and backup logs JSON lines (ids, hashes, generation, attempt, outcome; never page text or the id list). Backups stay in Blob until you delete them.
+
+## Scoped tokens
+
+Give a second agent its own token that sees only some notebooks. `REMARKCP_AUTH_SECRET` stays the master token with full access; with `REMARKCP_SCOPED_TOKENS` unset nothing changes.
+
+1. Generate a token per agent: `openssl rand -hex 32`.
+2. Find ids: call `list_documents` on the master connection (and open folders with its `folder` argument). Use the `id` values, not names.
+3. Set `REMARKCP_SCOPED_TOKENS` on the Vercel project (Sensitive) to one line of JSON. This one is read only with one notebook and one folder; delete the key you do not need, but keep at least one id:
+
+   ```json
+   [{"label":"agent-b","token":"<paste the openssl output>","notebooks":["<notebook-id>"],"folders":["<folder-id>"]}]
+   ```
+
+   To let it write, add `"allowWrites":true`, and also set `REMARKCP_ENABLE_WRITES=true` and put each notebook id it may write in `REMARKCP_STROKE_WRITE_IDS`.
+4. Redeploy.
+5. Point the other agent at `https://<your-project>.vercel.app/mcp` with the header `Authorization: Bearer <that token>`. Its `status` call returns its `tokenLabel`, whether it is `readOnly`, and the `scope` ids it was given; if it gets 401, call `status` with the master token: `scopedTokensConfig: "invalid: ..."` names the entry and the field to fix (the same line is logged once per instance).
+
+Rules:
+
+- `label` is 1 to 40 letters, digits, `_` or `-`, unique, not `master`; `token` is at least 32 characters, unique, never the master secret. At least one id in `notebooks` or `folders`. Unknown keys are rejected.
+- A folder covers every document and subfolder in it now and added later (resolved from the live library on each call). Trash is never in scope.
+- Read tools show a filtered view: out of scope ids return `not_found` exactly like a missing id, paths start at the scope root (ancestor folder names never appear), `search_pages` ranks only in-scope documents, and `status` reports no deployment detail.
+- `create_folder`, `upload_document` and `move_document` need the master token.
+- `backup_document`, `write_page_strokes`, `write_page_text`, `add_image_page` and `restore_document` need `allowWrites: true`, the id in scope, and the id in `REMARKCP_STROKE_WRITE_IDS`. A denial says which: `forbidden` "read only" (set `allowWrites`), `forbidden` "not enabled for stroke writes" (add the id to the allowlist), `not_found` (not in scope, same as a missing id). `add_image_page` also needs a `parent` folder in scope (it creates a new PDF there).
+- Invalid config (bad JSON, missing or duplicate label or token, token equal to the master, bad ids, unknown keys) fails closed for scoped tokens only: all of them get a plain 401, master keeps working, and master `status` shows `scopedTokensConfig` with the problem, never a token value.
+- A tool without scope checks is denied to scoped tokens (`forbidden`), so a new tool stays closed until it is made scope aware. Single id tools read the id and its parent chain, not the whole library; a scoped call for an out of scope id can therefore return slightly faster or slower than one for a missing id.
+- Each tool call logs one JSON line `{event: "mcp_tool", tokenLabel, tool, outcome, latencyMs}` (`outcome`: `ok`, `denied`, `not_found`, `error`); no token, id, name or content. `/api/index` stays master only.
 
 ## Skills
 

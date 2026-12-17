@@ -1,10 +1,12 @@
 import type { createMcpHandler } from "mcp-handler";
 import { z } from "zod";
+import { openLibrary } from "../../lib/remarkable/library";
 import { backupDocument, restoreDocument } from "../../lib/remarkable/backup";
 import { addImagePage } from "../../lib/remarkable/page-add";
 import { MAX_PNG_BASE64 } from "../../lib/rm/image";
 import { writePageStrokes } from "../../lib/remarkable/stroke-write";
 import { writePageText } from "../../lib/remarkable/text-write";
+import { accessOf, requireNotebookWrite, requireParentInScope, requireWrites } from "./guard";
 import { toolError, toolResult } from "./results";
 
 type Server = Parameters<Parameters<typeof createMcpHandler>[0]>[0];
@@ -29,7 +31,11 @@ export function registerStrokeTools(server: Server): void {
       inputSchema: z.object({ id }),
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    ({ id }) => run(() => backupDocument(id)),
+    ({ id }, ctx) =>
+      run(async () => {
+        await requireNotebookWrite(accessOf(ctx), id);
+        return backupDocument(id);
+      }),
   );
 
   server.registerTool(
@@ -47,7 +53,11 @@ export function registerStrokeTools(server: Server): void {
       }),
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
-    (input) => run(() => writePageStrokes(input)),
+    (input, ctx) =>
+      run(async () => {
+        await requireNotebookWrite(accessOf(ctx), input.id);
+        return writePageStrokes(input);
+      }),
   );
 
   server.registerTool(
@@ -64,14 +74,18 @@ export function registerStrokeTools(server: Server): void {
       }),
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
-    (input) => run(() => writePageText(input)),
+    (input, ctx) =>
+      run(async () => {
+        await requireNotebookWrite(accessOf(ctx), input.id);
+        return writePageText(input);
+      }),
   );
 
   server.registerTool(
     "add_image_page",
     {
       description:
-        "Save a PNG image as its own new one page PDF document; it is NOT drawn into a notebook and no notebook is changed. id (a notebook listed in REMARKCP_STROKE_WRITE_IDS, kept for client compatibility: it is only checked, never read or written), png (base64, at most 3 MB decoded, at most 4096 px on a side) and expectedPageCount (any count, ignored since nothing is appended; kept so existing clients validate) are required. Optional title (default \"Image YYYY-MM-DD HH:mm\", UTC) and parent (a folder id outside trash; omit for the root), checked like upload_document. The PDF page is the image's pixel size in points, scaled down so the long side is at most 842, with the image filling the page. Goes through upload_document, so it always creates a new id and never overwrites. Returns {id, title, parent, imageWidth, imageHeight, pdfBytes}.",
+        "Save a PNG image as its own new one page PDF document; it is NOT drawn into a notebook and no notebook is changed. id (a notebook listed in REMARKCP_STROKE_WRITE_IDS, kept for client compatibility: it is only checked, never read or written), png (base64, at most 3 MB decoded, at most 4096 px on a side) and expectedPageCount (any count, ignored since nothing is appended; kept so existing clients validate) are required. Optional title (default \"Image YYYY-MM-DD HH:mm\", UTC) and parent (a folder id outside trash; omit for the root, but a scoped token must give a folder id inside its scope), checked like upload_document. The PDF page is the image's pixel size in points, scaled down so the long side is at most 842, with the image filling the page. Goes through upload_document, so it always creates a new id and never overwrites. Returns {id, title, parent, imageWidth, imageHeight, pdfBytes}.",
       inputSchema: z.object({
         id,
         png: z.string().min(1).max(MAX_PNG_BASE64),
@@ -81,7 +95,14 @@ export function registerStrokeTools(server: Server): void {
       }),
       annotations: { readOnlyHint: false, destructiveHint: false },
     },
-    (input) => run(() => addImagePage(input)),
+    (input, ctx) =>
+      run(async () => {
+        const access = accessOf(ctx);
+        const load = openLibrary();
+        await requireNotebookWrite(access, input.id, undefined, load);
+        await requireParentInScope(access, input.parent, load);
+        return addImagePage(input);
+      }),
   );
 
   server.registerTool(
@@ -92,6 +113,12 @@ export function registerStrokeTools(server: Server): void {
       inputSchema: z.object({ backupId: z.string().max(100) }),
       annotations: { readOnlyHint: false, destructiveHint: true },
     },
-    ({ backupId }) => run(() => restoreDocument(backupId)),
+    ({ backupId }, ctx) =>
+      run(async () => {
+        const access = accessOf(ctx);
+        requireWrites(access);
+        // The notebook id comes from the manifest: an out of scope one reads as an unknown backupId.
+        return restoreDocument(backupId, undefined, (docId) => requireNotebookWrite(access, docId, "backup not found"));
+      }),
   );
 }
