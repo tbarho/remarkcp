@@ -14,10 +14,12 @@ export default defineConfig({
       include: [
         "app/api/index/route.ts",
         "app/mcp/route.ts",
+        "app/mcp/guard.ts",
         "app/mcp/results.ts",
         "app/mcp/stroke-tools.ts",
         "app/mcp/write-tools.ts",
         "lib/auth.ts",
+        "lib/scope.ts",
         "lib/page-index/**/*.ts",
         "lib/remarkable/backup.ts",
         "lib/remarkable/index.ts",
