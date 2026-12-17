@@ -177,7 +177,7 @@ describe("/mcp", () => {
     const badResult = bad.result as { isError: boolean; content: { text: string }[] };
     expect(badResult.isError).toBe(true);
     expect(JSON.parse(badResult.content[0].text)).toEqual({ error: "unavailable" });
-    expect(searchPages).toHaveBeenLastCalledWith("x", 3);
+    expect(searchPages).toHaveBeenLastCalledWith("x", 3, undefined);
   });
 
   it("calls status without exposing the reMarkable token", async () => {
