@@ -40,7 +40,7 @@ export function requireMaster(access: Access, tool: string): void {
 
 // Same answer for any id, so it leaks nothing.
 export function requireWrites(access: Access): void {
-  if (access.scope && !access.scope.allowWrites) throw forbidden("this token is read only");
+  if (access.scope && !access.scope.allowWrites) throw forbidden("this token is read only; its REMARKCP_SCOPED_TOKENS entry needs allowWrites: true");
 }
 
 // Scoped notebook write: allowWrites, then scope, then the same allowlist the master obeys.
@@ -48,13 +48,13 @@ export async function requireNotebookWrite(access: Access, id: string, message?:
   requireWrites(access);
   if (!access.scope) return;
   await requireVisible(access, id, message);
-  if (!strokeWriteIds().includes(id)) throw forbidden("document not enabled for stroke writes");
+  if (!strokeWriteIds().includes(id)) throw forbidden("document not enabled for stroke writes; its id must be in REMARKCP_STROKE_WRITE_IDS");
 }
 
 // add_image_page creates a PDF: a scoped token must put it in a folder it can see.
 export async function requireParentInScope(access: Access, parent?: string): Promise<void> {
   if (!access.scope) return;
-  if (!parent) throw forbidden("add_image_page needs a parent folder in scope for this token");
+  if (!parent) throw forbidden("add_image_page needs a parent folder id in scope for this token (a notebook only scope cannot use it)");
   await requireVisible(access, parent);
 }
 

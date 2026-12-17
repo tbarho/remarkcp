@@ -64,19 +64,22 @@ describe("authenticate", () => {
     ["not JSON", "{nope", "not valid JSON"],
     ["not an array", "{}", "not a JSON array"],
     ["entry not an object", "[1]", "entry 1 is not an object"],
-    ["missing label", JSON.stringify([entry(), { token: OTHER, notebooks: ["n"] }]), "entry 2 missing label"],
-    ["missing token", JSON.stringify([{ label: "a", notebooks: ["n"] }]), "entry 1 missing token"],
-    ["empty label", JSON.stringify([entry({ label: "" })]), "entry 1 invalid label"],
-    ["bad label chars", JSON.stringify([entry({ label: "a b" })]), "entry 1 invalid label"],
-    ["short token", JSON.stringify([entry({ token: "short" })]), "entry 1 invalid token"],
-    ["non-string ids", JSON.stringify([entry({ notebooks: [1] })]), "entry 1 invalid notebooks"],
-    ["folders not array", JSON.stringify([entry({ folders: "f1" })]), "entry 1 invalid folders"],
-    ["allowWrites not boolean", JSON.stringify([entry({ allowWrites: "yes" })]), "entry 1 invalid allowWrites"],
-    ["unknown key", JSON.stringify([entry({ extra: 1 })]), "entry 1 has an unknown key"],
-    ["empty scope", JSON.stringify([entry({ notebooks: [] })]), "entry 1 needs a notebook or folder id"],
-    ["duplicate label", JSON.stringify([entry(), entry({ token: OTHER })]), "entry 2 has a duplicate label"],
-    ["reserved label", JSON.stringify([entry({ label: "master" })]), "entry 1 has a duplicate label"],
-    ["duplicate token", JSON.stringify([entry(), entry({ label: "agent-c" })]), "entry 2 has a duplicate token"],
+    ["null entry", "[null]", "entry 1 is not an object"],
+    ["odd unknown key", JSON.stringify([entry({ "a b!": 1 })]), "entry 1 (agent-b) has an unknown key"],
+    ["a token in the label is never echoed", JSON.stringify([entry({ label: `${TOKEN}-x` })]), "entry 1 invalid label: needs 1 to 40 letters, digits, _ or -"],
+    ["missing label", JSON.stringify([entry(), { token: OTHER, notebooks: ["n"] }]), "entry 2 missing label: needs 1 to 40 letters, digits, _ or -"],
+    ["missing token", JSON.stringify([{ label: "a", notebooks: ["n"] }]), "entry 1 (a) missing token: needs at least 32 characters"],
+    ["empty label", JSON.stringify([entry({ label: "" })]), "entry 1 invalid label: needs 1 to 40 letters, digits, _ or -"],
+    ["bad label chars", JSON.stringify([entry({ label: "a b" })]), "entry 1 invalid label: needs 1 to 40 letters, digits, _ or -"],
+    ["short token", JSON.stringify([entry({ token: "short" })]), "entry 1 (agent-b) invalid token: needs at least 32 characters"],
+    ["non-string ids", JSON.stringify([entry({ notebooks: [1] })]), "entry 1 (agent-b) invalid notebooks: needs an array of id strings"],
+    ["folders not array", JSON.stringify([entry({ folders: "f1" })]), "entry 1 (agent-b) invalid folders: needs an array of id strings"],
+    ["allowWrites not boolean", JSON.stringify([entry({ allowWrites: "yes" })]), "entry 1 (agent-b) invalid allowWrites: needs true or false"],
+    ["unknown key", JSON.stringify([entry({ extra: 1 })]), "entry 1 (agent-b) has an unknown key \"extra\""],
+    ["empty scope", JSON.stringify([entry({ notebooks: [] })]), "entry 1 (agent-b) needs a notebook or folder id"],
+    ["duplicate label", JSON.stringify([entry(), entry({ token: OTHER })]), "entry 2 (agent-b) repeats the label of entry 1"],
+    ["reserved label", JSON.stringify([entry({ label: "master" })]), "entry 1 (master) uses the reserved label master"],
+    ["duplicate token", JSON.stringify([entry(), entry({ label: "agent-c" })]), "entry 2 (agent-c) token repeats entry 1"],
   ];
 
   it.each(bad)("fails closed for every token: %s", async (_name, raw, message) => {
@@ -97,7 +100,7 @@ describe("authenticate", () => {
     const res = authenticate(req(`Bearer ${TOKEN}`)) as Response;
     expect(res.status).toBe(503);
     const body = await res.text();
-    expect(body).toBe("REMARKCP_SCOPED_TOKENS invalid: entry 1 has a duplicate token");
+    expect(body).toBe("REMARKCP_SCOPED_TOKENS invalid: entry 1 (agent-b) token equals REMARKCP_AUTH_SECRET");
     expect(body).not.toContain(TOKEN);
   });
 });

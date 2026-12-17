@@ -97,14 +97,16 @@ With `REMARKCP_ENABLE_WRITES=true` and `REMARKCP_STROKE_WRITE_IDS` set, the serv
 Give a second agent its own token that sees only some notebooks. `REMARKCP_AUTH_SECRET` stays the master token with full access; with `REMARKCP_SCOPED_TOKENS` unset nothing changes.
 
 1. Generate a token per agent: `openssl rand -hex 32`.
-2. Set `REMARKCP_SCOPED_TOKENS` as a Sensitive env var on the Vercel project (ids come from `list_documents` on the master connection):
+2. Find ids: call `list_documents` on the master connection (and open folders with its `folder` argument). Use the `id` values, not names.
+3. Set `REMARKCP_SCOPED_TOKENS` on the Vercel project (Sensitive) to one line of JSON. This one is read only with one notebook and one folder; delete the key you do not need, but keep at least one id:
 
    ```json
-   [{"label":"agent-b","token":"<random 32+ char secret>","notebooks":["<notebook-id>"],"folders":["<folder-id>"],"allowWrites":false}]
+   [{"label":"agent-b","token":"<paste the openssl output>","notebooks":["<notebook-id>"],"folders":["<folder-id>"]}]
    ```
 
-3. Redeploy.
-4. Point the other agent at `https://remarkcp.vercel.app/mcp` (your own project URL) with the header `Authorization: Bearer <that token>`.
+   To let it write, add `"allowWrites":true`, and also set `REMARKCP_ENABLE_WRITES=true` and put each notebook id it may write in `REMARKCP_STROKE_WRITE_IDS`.
+4. Redeploy.
+5. Point the other agent at `https://<your-project>.vercel.app/mcp` with the header `Authorization: Bearer <that token>`. Its `status` call returns its `tokenLabel`, whether it is `readOnly`, and the `scope` ids it was given; a 503 `REMARKCP_SCOPED_TOKENS invalid: ...` names the entry, its label and the field to fix.
 
 Rules:
 
@@ -112,7 +114,7 @@ Rules:
 - A folder covers every document and subfolder in it now and added later (resolved from the live library on each call). Trash is never in scope.
 - Read tools show a filtered view: out of scope ids return `not_found` exactly like a missing id, paths start at the scope root (ancestor folder names never appear), `search_pages` ranks only in-scope documents, and `status` reports no deployment detail.
 - `create_folder`, `upload_document` and `move_document` need the master token.
-- `backup_document`, `write_page_strokes`, `write_page_text`, `add_image_page` and `restore_document` need `allowWrites: true`, the id in scope, and the id in `REMARKCP_STROKE_WRITE_IDS`. `add_image_page` also needs a `parent` folder in scope (it creates a new PDF there).
+- `backup_document`, `write_page_strokes`, `write_page_text`, `add_image_page` and `restore_document` need `allowWrites: true`, the id in scope, and the id in `REMARKCP_STROKE_WRITE_IDS`. A denial says which: `forbidden` "read only" (set `allowWrites`), `forbidden` "not enabled for stroke writes" (add the id to the allowlist), `not_found` (not in scope, same as a missing id). `add_image_page` also needs a `parent` folder in scope (it creates a new PDF there).
 - Invalid config (bad JSON, missing or duplicate label or token, token equal to the master, bad ids, unknown keys) fails closed: every request, master included, gets 503 `REMARKCP_SCOPED_TOKENS invalid: <problem>`, never a token value.
 - Each tool call logs one JSON line `{event: "mcp_tool", tokenLabel, tool, outcome, latencyMs}` (`outcome`: `ok`, `denied`, `not_found`, `error`); no token, id, name or content. `/api/index` stays master only.
 

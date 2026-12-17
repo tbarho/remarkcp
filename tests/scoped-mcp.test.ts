@@ -127,7 +127,7 @@ describe("/mcp auth", () => {
       const res = await send(token, "tools/list", {});
       expect(res.status).toBe(503);
       const body = await res.text();
-      expect(body).toBe("REMARKCP_SCOPED_TOKENS invalid: entry 1 needs a notebook or folder id");
+      expect(body).toBe("REMARKCP_SCOPED_TOKENS invalid: entry 1 (x) needs a notebook or folder id");
       expect(body).not.toContain(T.nb);
     }
   });
@@ -204,7 +204,7 @@ describe("scoped reads", () => {
   });
 
   it("status hides the deployment and reports the label and write ability", async () => {
-    expect(await json(T.nb, "status")).toEqual({ name: "remarkcp", version: "0.1.0", readOnly: true, tokenLabel: "nb-agent" });
+    expect(await json(T.nb, "status")).toEqual({ name: "remarkcp", version: "0.1.0", readOnly: true, tokenLabel: "nb-agent", scope: { notebooks: [DOC], folders: [] } });
     expect(await json(T.write, "status")).toMatchObject({ readOnly: false, tokenLabel: "write-agent" });
     process.env.REMARKCP_ENABLE_WRITES = "false";
     expect(await json(T.write, "status")).toMatchObject({ readOnly: true });
@@ -263,7 +263,7 @@ describe("scoped writes", () => {
     ];
     for (const [tool, args] of calls) {
       const res = await call(T.nb, tool, args);
-      expect(JSON.parse(res.text)).toEqual({ error: "forbidden", message: "this token is read only" });
+      expect(JSON.parse(res.text)).toEqual({ error: "forbidden", message: "this token is read only; its REMARKCP_SCOPED_TOKENS entry needs allowWrites: true" });
     }
     expect(cloud.puts()).toHaveLength(0);
   });
@@ -288,7 +288,7 @@ describe("scoped writes", () => {
     expect(await call(T.write, "backup_document", { id: "no-such-id" })).toEqual(outside);
     process.env.REMARKCP_STROKE_WRITE_IDS = OTHER;
     const unlisted = await call(T.write, "backup_document", { id: DOC });
-    expect(JSON.parse(unlisted.text)).toEqual({ error: "forbidden", message: "document not enabled for stroke writes" });
+    expect(JSON.parse(unlisted.text)).toEqual({ error: "forbidden", message: "document not enabled for stroke writes; its id must be in REMARKCP_STROKE_WRITE_IDS" });
     expect((await call(T.other, "backup_document", { id: OTHER })).isError).toBe(false);
   });
 
@@ -305,7 +305,7 @@ describe("scoped writes", () => {
     const noParent = await call(T.write, "add_image_page", args);
     expect(JSON.parse(noParent.text)).toEqual({
       error: "forbidden",
-      message: "add_image_page needs a parent folder in scope for this token",
+      message: "add_image_page needs a parent folder id in scope for this token (a notebook only scope cannot use it)",
     });
     const outside = await call(T.write, "add_image_page", { ...args, parent: EMPTY });
     expect(JSON.parse(outside.text)).toEqual({ error: "not_found" });
@@ -315,6 +315,15 @@ describe("scoped writes", () => {
     expect(ids(await listed(T.write, { folder: SUB }))).toContain(ok.id);
     // Master may still use the root.
     expect((await call(MASTER, "add_image_page", args)).isError).toBe(false);
+  });
+});
+
+describe("discoverability", () => {
+  it("add_image_page says a scoped token must pass a parent folder in scope", async () => {
+    const text = (await (await send(T.write, "tools/list", {})).text()).trim();
+    const line = text.startsWith("{") ? text : text.split("\n").find((l) => l.startsWith("data:"))!.slice(5);
+    const tools = (JSON.parse(line) as { result: { tools: { name: string; description: string }[] } }).result.tools;
+    expect(tools.find((t) => t.name === "add_image_page")!.description).toContain("scoped token must give a folder id inside its scope");
   });
 });
 

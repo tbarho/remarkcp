@@ -34,7 +34,7 @@ const mcp = createMcpHandler(
         // A scoped token learns nothing about the deployment: no cloud, token or database state.
         if (scope) {
           const canWrite = scope.allowWrites && writesEnabled();
-          return toolResult({ name: "remarkcp", version, readOnly: !canWrite, tokenLabel: label });
+          return toolResult({ name: "remarkcp", version, readOnly: !canWrite, tokenLabel: label, scope: { notebooks: scope.notebooks, folders: scope.folders } });
         }
         const remarkable = await checkConnection();
         return {

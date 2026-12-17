@@ -50,31 +50,44 @@ const entrySchema = z.strictObject({
 
 type ScopedToken = Scope & { label: string; token: string };
 
-// Messages name the entry number and field only, never a value.
+const HINTS: Record<string, string> = {
+  label: "needs 1 to 40 letters, digits, _ or -",
+  token: "needs at least 32 characters",
+  notebooks: "needs an array of id strings",
+  folders: "needs an array of id strings",
+  allowWrites: "needs true or false",
+};
+
+// Messages name the entry number, its label when it is a plain label, and the field; never a value.
 function configError(raw: unknown, master: string): string | ScopedToken[] {
   if (!Array.isArray(raw)) return "not a JSON array";
   const entries: ScopedToken[] = [];
   for (const [index, item] of raw.entries()) {
-    const n = index + 1;
     const parsed = entrySchema.safeParse(item);
+    const label = (item as { label?: unknown } | null)?.label;
+    const named = typeof label === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(label) ? ` (${label})` : "";
+    const where = `entry ${index + 1}${named}`;
     if (!parsed.success) {
       const issue = parsed.error.issues[0];
+      if (issue.code === "unrecognized_keys") {
+        const key = issue.keys[0];
+        return `${where} has an unknown key${/^[A-Za-z_]{1,30}$/.test(key) ? ` "${key}"` : ""}`;
+      }
       const field = String(issue.path[0] ?? "");
-      if (issue.code === "unrecognized_keys") return `entry ${n} has an unknown key`;
-      if (!field) return `entry ${n} is not an object`;
+      if (!field) return `${where} is not an object`;
       const missing = (item as Record<string, unknown>)[field] === undefined;
-      return `entry ${n} ${missing ? "missing" : "invalid"} ${field}`;
+      return `${where} ${missing ? "missing" : "invalid"} ${field}: ${HINTS[field]}`;
     }
     const entry = parsed.data;
     if (entry.notebooks.length + entry.folders.length === 0) {
-      return `entry ${n} needs a notebook or folder id`;
+      return `${where} needs a notebook or folder id`;
     }
-    if (entry.label === MASTER || entries.some((e) => e.label === entry.label)) {
-      return `entry ${n} has a duplicate label`;
-    }
-    if (entry.token === master || entries.some((e) => e.token === entry.token)) {
-      return `entry ${n} has a duplicate token`;
-    }
+    if (entry.label === MASTER) return `${where} uses the reserved label master`;
+    const sameLabel = entries.findIndex((e) => e.label === entry.label);
+    if (sameLabel !== -1) return `${where} repeats the label of entry ${sameLabel + 1}`;
+    if (entry.token === master) return `${where} token equals REMARKCP_AUTH_SECRET`;
+    const sameToken = entries.findIndex((e) => e.token === entry.token);
+    if (sameToken !== -1) return `${where} token repeats entry ${sameToken + 1}`;
     entries.push(entry);
   }
   return entries;
