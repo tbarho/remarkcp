@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { authenticate } from "@/lib/auth";
+import { authenticate, resetAuthLog } from "@/lib/auth";
 
 const MASTER = "master-secret";
 const TOKEN = "scoped-token-0123456789abcdef-0123456789";
 const OTHER = "scoped-token-other-0123456789abcdef-01";
 
 beforeEach(() => {
+  resetAuthLog();
   process.env.REMARKCP_AUTH_SECRET = MASTER;
   delete process.env.REMARKCP_SCOPED_TOKENS;
   vi.spyOn(console, "error").mockImplementation(() => undefined);
@@ -82,25 +83,39 @@ describe("authenticate", () => {
     ["duplicate token", JSON.stringify([entry(), entry({ label: "agent-c" })]), "entry 2 (agent-c) token repeats entry 1"],
   ];
 
-  it.each(bad)("fails closed for every token: %s", async (_name, raw, message) => {
+  it.each(bad)("ignores every scoped token and keeps master, with the problem in its config hint: %s", async (_name, raw, message) => {
     process.env.REMARKCP_SCOPED_TOKENS = raw;
-    for (const token of [MASTER, TOKEN, OTHER, "wrong"]) {
+    expect(authenticate(req(`Bearer ${MASTER}`))).toEqual({ label: "master", configError: `invalid: ${message}` });
+    for (const token of [TOKEN, OTHER, "wrong"]) {
       const res = authenticate(req(`Bearer ${token}`)) as Response;
-      expect(res.status).toBe(503);
-      const body = await res.text();
-      expect(body).toBe(`REMARKCP_SCOPED_TOKENS invalid: ${message}`);
-      for (const secret of [MASTER, TOKEN, OTHER]) expect(body).not.toContain(secret);
-      expect(console.error).toHaveBeenLastCalledWith(body);
+      expect(res.status).toBe(401);
+      expect(res.headers.get("www-authenticate")).toBe("Bearer");
+      expect(await res.text()).toBe("Unauthorized");
     }
   });
 
-  it("fails closed when a scoped token equals the master secret, without printing it", async () => {
+  it("logs the detail once per instance and never a token value", () => {
+    config(entry({ label: `${TOKEN}-x` }));
+    for (const token of [MASTER, TOKEN, "wrong", MASTER]) authenticate(req(`Bearer ${token}`));
+    expect(console.error).toHaveBeenCalledTimes(1);
+    const logged = String(vi.mocked(console.error).mock.calls[0][0]);
+    expect(logged).toBe("REMARKCP_SCOPED_TOKENS invalid: entry 1 invalid label: needs 1 to 40 letters, digits, _ or -");
+    for (const secret of [MASTER, TOKEN, OTHER]) expect(logged).not.toContain(secret);
+  });
+
+  it("a scoped token equal to the master secret is rejected without printing it", () => {
     process.env.REMARKCP_AUTH_SECRET = TOKEN;
     config(entry());
-    const res = authenticate(req(`Bearer ${TOKEN}`)) as Response;
-    expect(res.status).toBe(503);
-    const body = await res.text();
-    expect(body).toBe("REMARKCP_SCOPED_TOKENS invalid: entry 1 (agent-b) token equals REMARKCP_AUTH_SECRET");
-    expect(body).not.toContain(TOKEN);
+    expect(authenticate(req(`Bearer ${TOKEN}`))).toEqual({
+      label: "master",
+      configError: "invalid: entry 1 (agent-b) token equals REMARKCP_AUTH_SECRET",
+    });
+    expect(String(vi.mocked(console.error).mock.calls[0][0])).not.toContain(TOKEN);
+  });
+
+  it("a valid config logs nothing", () => {
+    config(entry());
+    authenticate(req(`Bearer ${TOKEN}`));
+    expect(console.error).not.toHaveBeenCalled();
   });
 });

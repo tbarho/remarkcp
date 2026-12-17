@@ -120,23 +120,30 @@ describe("/mcp auth", () => {
     expect((await send(MASTER, "tools/list", {})).status).toBe(200);
   });
 
-  it("a broken scoped config fails closed for master too, naming the problem and no token", async () => {
+  it("a broken scoped config rejects scoped tokens with a plain 401, keeps master and shows the hint in master status", async () => {
     process.env.REMARKCP_SCOPED_TOKENS = JSON.stringify([{ label: "x", token: T.nb }, { token: T.nb }]);
-    vi.spyOn(console, "error").mockImplementation(() => undefined);
-    for (const token of [MASTER, T.nb]) {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    for (const token of [undefined, "wrong", T.nb]) {
       const res = await send(token, "tools/list", {});
-      expect(res.status).toBe(503);
-      const body = await res.text();
-      expect(body).toBe("REMARKCP_SCOPED_TOKENS invalid: entry 1 (x) needs a notebook or folder id");
-      expect(body).not.toContain(T.nb);
+      expect(res.status).toBe(401);
+      expect(await res.text()).toBe("Unauthorized");
     }
+    expect((await send(MASTER, "tools/list", {})).status).toBe(200);
+    expect(await json(MASTER, "status")).toMatchObject({
+      remarkableConnected: true,
+      scopedTokensConfig: "invalid: entry 1 (x) needs a notebook or folder id",
+    });
+    expect(error).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(error.mock.calls)).not.toContain(T.nb);
   });
 });
 
 describe("master token", () => {
   it("keeps full access", async () => {
     expect(ids(await listed(MASTER))).toEqual([HIDDEN, EMPTY, DOC, OTHER].sort());
-    expect((await json(MASTER, "status")).remarkableConnected).toBe(true);
+    const status = await json(MASTER, "status");
+    expect(status.remarkableConnected).toBe(true);
+    expect(status).not.toHaveProperty("scopedTokensConfig");
     expect((await json(MASTER, "read_document", { id: D_HIDDEN })).pages).toBeDefined();
     const created = await json(MASTER, "create_folder", { name: "Master made" });
     expect(created.id).toBeTruthy();
@@ -324,6 +331,56 @@ describe("discoverability", () => {
     const line = text.startsWith("{") ? text : text.split("\n").find((l) => l.startsWith("data:"))!.slice(5);
     const tools = (JSON.parse(line) as { result: { tools: { name: string; description: string }[] } }).result.tools;
     expect(tools.find((t) => t.name === "add_image_page")!.description).toContain("scoped token must give a folder id inside its scope");
+  });
+});
+
+describe("single id checks", () => {
+  const gets = () => cloud.requests.filter((r) => r.method === "GET").length;
+
+  it("a scoped read walks parents instead of loading the library, and out of scope still equals missing", async () => {
+    await json(MASTER, "list_documents");
+    const full = gets();
+    expect(full).toBe(2 + 2 * library().length);
+    cloud.requests.length = 0;
+    await json(T.folder, "read_document", { id: D_SUB });
+    const scopedRead = gets();
+    cloud.requests.length = 0;
+    await json(MASTER, "read_document", { id: D_SUB });
+    const masterRead = gets();
+    // root + index, then D_SUB, SUB, F (root), HIDDEN, plus the read itself
+    expect(scopedRead - masterRead).toBe(2 + 2 * 4);
+    expect(scopedRead).toBeLessThan(full);
+
+    const hidden = await call(T.folder, "read_document", { id: D_HIDDEN });
+    const missing = await call(T.folder, "read_document", { id: "nope" });
+    expect(hidden).toEqual(missing);
+    expect(JSON.parse(hidden.text)).toEqual({ error: "not_found" });
+  });
+
+  it("add_image_page walks id and parent over one shared root index", async () => {
+    const rootGets = () => cloud.requests.filter((r) => r.method === "GET" && r.url.endsWith("/sync/v4/root")).length;
+    const args = { id: DOC, png: PNG, expectedPageCount: 1, parent: F };
+    await json(MASTER, "add_image_page", args);
+    const master = rootGets();
+    cloud.requests.length = 0;
+    await json(T.write, "add_image_page", args);
+    expect(rootGets() - master).toBe(1);
+  });
+});
+
+describe("default deny", () => {
+  it("a tool not on the scope aware list is forbidden to scoped tokens but works for master", async () => {
+    const { audit } = await import("@/app/mcp/guard");
+    const registered = new Map<string, (...args: unknown[]) => unknown>();
+    const server = { registerTool: (name: string, _config: unknown, cb: (...args: unknown[]) => unknown) => registered.set(name, cb) };
+    audit(server as never);
+    server.registerTool("brand_new_tool", {}, async () => ({ content: [{ type: "text", text: "ran" }] }));
+    const ctx = (access: object) => ({ http: { authInfo: { extra: { access } } } });
+    const cb = registered.get("brand_new_tool")!;
+    const denied = (await cb(ctx({ label: "nb-agent", scope: { notebooks: [DOC], folders: [], allowWrites: true } }))) as { isError: boolean; content: { text: string }[] };
+    expect(denied.isError).toBe(true);
+    expect(JSON.parse(denied.content[0].text).error).toBe("forbidden");
+    expect(await cb(ctx({ label: "master" }))).toEqual({ content: [{ type: "text", text: "ran" }] });
   });
 });
 

@@ -22,6 +22,7 @@ export default defineConfig({
         "lib/scope.ts",
         "lib/page-index/**/*.ts",
         "lib/remarkable/backup.ts",
+        "lib/remarkable/library.ts",
         "lib/remarkable/index.ts",
         "lib/remarkable/pdf.ts",
         "lib/remarkable/pdf-ocr.ts",

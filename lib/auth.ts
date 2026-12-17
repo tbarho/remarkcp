@@ -36,7 +36,8 @@ export function authorize(request: Request): Response | null {
 export type Scope = { notebooks: string[]; folders: string[]; allowWrites: boolean };
 
 // Who a request is. Master has no scope and full access.
-export type Access = { label: string; scope?: Scope };
+// configError is set on master when REMARKCP_SCOPED_TOKENS was rejected.
+export type Access = { label: string; scope?: Scope; configError?: string };
 
 const MASTER = "master";
 const id = z.string().min(1).max(80);
@@ -110,25 +111,33 @@ function bearer(request: Request): string {
   return scheme.toLowerCase() === "bearer" && space !== -1 ? header.slice(space + 1) : "";
 }
 
-// /mcp entry: the master secret or a scoped token. A broken scoped config fails
-// closed for every token, master included.
+let logged = false;
+
+// /mcp entry: the master secret or a scoped token. A broken scoped config ignores
+// every scoped token (they get 401 like a wrong token); master keeps working and
+// its status shows why. The detail is logged once per instance, never to callers.
 export function authenticate(request: Request): Response | Access {
   const secret = process.env.REMARKCP_AUTH_SECRET;
   if (!secret) return new Response("Service Unavailable", { status: 503 });
 
-  const scoped = scopedTokens(secret);
-  if (typeof scoped === "string") {
-    const message = `REMARKCP_SCOPED_TOKENS invalid: ${scoped}`;
-    console.error(message);
-    return new Response(message, { status: 503 });
+  const config = scopedTokens(secret);
+  const scoped = typeof config === "string" ? [] : config;
+  const error = typeof config === "string" ? `invalid: ${config}` : undefined;
+  if (error && !logged) {
+    logged = true;
+    console.error(`REMARKCP_SCOPED_TOKENS ${error}`);
   }
 
   const token = bearer(request);
   // Compare against every token, no early exit.
   let found: Access | null = null;
-  if (tokensEqual(token, secret)) found = { label: MASTER };
+  if (tokensEqual(token, secret)) found = error ? { label: MASTER, configError: error } : { label: MASTER };
   for (const { label, token: candidate, ...scope } of scoped) {
     if (tokensEqual(token, candidate)) found = { label, scope };
   }
   return found ?? unauthorized();
+}
+
+export function resetAuthLog(): void {
+  logged = false;
 }

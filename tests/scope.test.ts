@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { inScopeIds, scopedDocs } from "@/lib/scope";
+import { inScopeIds, isInScope, scopedDocs } from "@/lib/scope";
 import type { Document } from "@/lib/remarkable";
 
 const doc = (id: string, parent: string, type = "DocumentType"): Document => ({
@@ -46,5 +46,41 @@ describe("scope", () => {
     const view = scopedDocs(docs, scope(["d1"], ["f"]));
     const parents = Object.fromEntries(view.map((d) => [d.id, d.parent]));
     expect(parents).toEqual({ f: "", sub: "f", d1: "f", d2: "sub", "gone-in-f": "f" });
+  });
+});
+
+describe("isInScope", () => {
+  const extra = [
+    ...docs,
+    folder("trashed-root", "trash"),
+    doc("under-trashed-root", "trashed-root"),
+    doc("orphan", "missing-parent"),
+    folder("below", "missing-parent"),
+    doc("under-below", "below"),
+  ];
+  const counts = new Map<string, number>();
+  const load = async (id: string) => {
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+    return extra.find((d) => d.id === id) ?? null;
+  };
+  const scopes = [
+    scope(["d4", "gone"], ["f"]),
+    scope(["d3"], ["hidden", "sub"]),
+    scope(["orphan"], ["trashed-root", "below", "loop-a"]),
+    scope(["nothing"], ["missing-parent"]),
+  ];
+
+  it.each(scopes.map((sc) => [JSON.stringify(sc), sc] as const))("matches the full listing for every id: %s", async (_name, sc) => {
+    const expected = inScopeIds(extra, sc);
+    for (const d of [...extra, doc("unknown", "")]) {
+      expect(await isInScope(load, sc, d.id), d.id).toBe(expected.has(d.id));
+    }
+  });
+
+  it("loads only the id and its ancestors, each once", async () => {
+    counts.clear();
+    expect(await isInScope(load, scope([], ["f"]), "d2")).toBe(true);
+    expect([...counts.keys()]).toEqual(["d2", "sub", "f", "hidden"]);
+    expect([...counts.values()]).toEqual([1, 1, 1, 1]);
   });
 });

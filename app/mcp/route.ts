@@ -30,7 +30,7 @@ const mcp = createMcpHandler(
           "Server name, version, read-only and writesEnabled flags, whether a reMarkable token is configured, whether the cloud accepted a token exchange, and whether page search is available (DATABASE_URL is set and the schema is applied). Connection errors are a short class only.",
       },
       async (ctx) => {
-        const { label, scope } = accessOf(ctx);
+        const { label, scope, configError } = accessOf(ctx);
         // A scoped token learns nothing about the deployment: no cloud, token or database state.
         if (scope) {
           const canWrite = scope.allowWrites && writesEnabled();
@@ -50,6 +50,7 @@ const mcp = createMcpHandler(
                 remarkableConnected: remarkable.connected,
                 remarkableError: remarkable.error,
                 pageSearchAvailable: await pageSearchReady(),
+                ...(configError && { scopedTokensConfig: configError }),
               }),
             },
           ],

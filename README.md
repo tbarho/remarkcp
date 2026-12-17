@@ -41,7 +41,7 @@ The MCP endpoint is `http://localhost:3000/mcp`.
 | `DATABASE_URL` | No | Postgres with pgvector. Enables `search_pages` and `POST /api/index`. |
 | `BLOB_STORE_ID` | No | When set, `/api/index` stores a private PNG per page in Vercel Blob. |
 | `REMARKCP_ENABLE_WRITES` | No | Set to exactly `true` to register the write tools. Off by default. See [Write tools](#write-tools). |
-| `REMARKCP_SCOPED_TOKENS` | No | JSON array of `{label, token, notebooks, folders, allowWrites?}`. Each entry is an extra bearer token for `/mcp` that sees only the listed notebook and folder ids. See [Scoped tokens](#scoped-tokens). Invalid config returns 503 for every request. |
+| `REMARKCP_SCOPED_TOKENS` | No | JSON array of `{label, token, notebooks, folders, allowWrites?}`. Each entry is an extra bearer token for `/mcp` that sees only the listed notebook and folder ids. See [Scoped tokens](#scoped-tokens). Invalid config ignores every scoped token (they get 401); master keeps working. |
 | `REMARKCP_STROKE_WRITE_IDS` | No | Comma-separated notebook ids that `write_page_strokes`, `write_page_text`, `backup_document` and `restore_document` may touch, and the id `add_image_page` requires (only checked, never changed). The tools are registered only with `REMARKCP_ENABLE_WRITES=true` and at least one id; any other id is refused. Backups need `BLOB_STORE_ID`. |
 
 ## Tools
@@ -106,7 +106,7 @@ Give a second agent its own token that sees only some notebooks. `REMARKCP_AUTH_
 
    To let it write, add `"allowWrites":true`, and also set `REMARKCP_ENABLE_WRITES=true` and put each notebook id it may write in `REMARKCP_STROKE_WRITE_IDS`.
 4. Redeploy.
-5. Point the other agent at `https://<your-project>.vercel.app/mcp` with the header `Authorization: Bearer <that token>`. Its `status` call returns its `tokenLabel`, whether it is `readOnly`, and the `scope` ids it was given; a 503 `REMARKCP_SCOPED_TOKENS invalid: ...` names the entry, its label and the field to fix.
+5. Point the other agent at `https://<your-project>.vercel.app/mcp` with the header `Authorization: Bearer <that token>`. Its `status` call returns its `tokenLabel`, whether it is `readOnly`, and the `scope` ids it was given; if it gets 401, call `status` with the master token: `scopedTokensConfig: "invalid: ..."` names the entry and the field to fix (the same line is logged once per instance).
 
 Rules:
 
@@ -115,7 +115,8 @@ Rules:
 - Read tools show a filtered view: out of scope ids return `not_found` exactly like a missing id, paths start at the scope root (ancestor folder names never appear), `search_pages` ranks only in-scope documents, and `status` reports no deployment detail.
 - `create_folder`, `upload_document` and `move_document` need the master token.
 - `backup_document`, `write_page_strokes`, `write_page_text`, `add_image_page` and `restore_document` need `allowWrites: true`, the id in scope, and the id in `REMARKCP_STROKE_WRITE_IDS`. A denial says which: `forbidden` "read only" (set `allowWrites`), `forbidden` "not enabled for stroke writes" (add the id to the allowlist), `not_found` (not in scope, same as a missing id). `add_image_page` also needs a `parent` folder in scope (it creates a new PDF there).
-- Invalid config (bad JSON, missing or duplicate label or token, token equal to the master, bad ids, unknown keys) fails closed: every request, master included, gets 503 `REMARKCP_SCOPED_TOKENS invalid: <problem>`, never a token value.
+- Invalid config (bad JSON, missing or duplicate label or token, token equal to the master, bad ids, unknown keys) fails closed for scoped tokens only: all of them get a plain 401, master keeps working, and master `status` shows `scopedTokensConfig` with the problem, never a token value.
+- A tool without scope checks is denied to scoped tokens (`forbidden`), so a new tool stays closed until it is made scope aware. Single id tools read the id and its parent chain, not the whole library; a scoped call for an out of scope id can therefore return slightly faster or slower than one for a missing id.
 - Each tool call logs one JSON line `{event: "mcp_tool", tokenLabel, tool, outcome, latencyMs}` (`outcome`: `ok`, `denied`, `not_found`, `error`); no token, id, name or content. `/api/index` stays master only.
 
 ## Skills

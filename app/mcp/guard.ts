@@ -1,8 +1,10 @@
 import type { createMcpHandler } from "mcp-handler";
 import type { Access } from "../../lib/auth";
 import { RemarkableError, isFolder, listDocuments, type Document } from "../../lib/remarkable";
+import { openLibrary, type LoadDocument } from "../../lib/remarkable/library";
 import { strokeWriteIds } from "../../lib/remarkable/backup";
-import { inScopeIds, scopedDocs } from "../../lib/scope";
+import { isInScope, scopedDocs } from "../../lib/scope";
+import { toolError } from "./results";
 
 export type Server = Parameters<Parameters<typeof createMcpHandler>[0]>[0];
 type Ctx = { http?: { authInfo?: { extra?: Record<string, unknown> } } };
@@ -28,8 +30,9 @@ export async function searchableIds(access: Access): Promise<string[] | undefine
 }
 
 // An out of scope id fails exactly like a missing one.
-export async function requireVisible(access: Access, id: string, message?: string): Promise<void> {
-  if (access.scope && !inScopeIds(await listDocuments(), access.scope).has(id)) {
+// Walks the id's parents from the root index; pass one library to share it between checks.
+export async function requireVisible(access: Access, id: string, message?: string, load?: LoadDocument): Promise<void> {
+  if (access.scope && !(await isInScope(load ?? openLibrary(), access.scope, id))) {
     throw new RemarkableError("not_found", 0, message);
   }
 }
@@ -44,18 +47,18 @@ export function requireWrites(access: Access): void {
 }
 
 // Scoped notebook write: allowWrites, then scope, then the same allowlist the master obeys.
-export async function requireNotebookWrite(access: Access, id: string, message?: string): Promise<void> {
+export async function requireNotebookWrite(access: Access, id: string, message?: string, load?: LoadDocument): Promise<void> {
   requireWrites(access);
   if (!access.scope) return;
-  await requireVisible(access, id, message);
+  await requireVisible(access, id, message, load);
   if (!strokeWriteIds().includes(id)) throw forbidden("document not enabled for stroke writes; its id must be in REMARKCP_STROKE_WRITE_IDS");
 }
 
 // add_image_page creates a PDF: a scoped token must put it in a folder it can see.
-export async function requireParentInScope(access: Access, parent?: string): Promise<void> {
+export async function requireParentInScope(access: Access, parent?: string, load?: LoadDocument): Promise<void> {
   if (!access.scope) return;
   if (!parent) throw forbidden("add_image_page needs a parent folder id in scope for this token (a notebook only scope cannot use it)");
-  await requireVisible(access, parent);
+  await requireVisible(access, parent, undefined, load);
 }
 
 type Handler = (...args: unknown[]) => unknown;
@@ -88,9 +91,35 @@ function timed(tool: string, cb: Handler): Handler {
   };
 }
 
-// Wraps every tool registered on the server: one JSON line per call, no ids, names or token values.
+// Tools that check scope themselves. A scoped token is denied any other tool, so a new tool is closed until listed here.
+const SCOPE_AWARE = new Set([
+  "status",
+  "list_documents",
+  "search_documents",
+  "search_pages",
+  "read_document",
+  "render_page",
+  "create_folder",
+  "upload_document",
+  "move_document",
+  "backup_document",
+  "write_page_strokes",
+  "write_page_text",
+  "add_image_page",
+  "restore_document",
+]);
+
+function scopeChecked(tool: string, cb: Handler): Handler {
+  if (SCOPE_AWARE.has(tool)) return cb;
+  return (...args) =>
+    accessOf(args[args.length - 1] as Ctx).scope
+      ? toolError(forbidden(`${tool} is not available to scoped tokens`))
+      : cb(...args);
+}
+
+// Wraps every tool registered on the server: scope default deny, then one JSON line per call, no ids, names or token values.
 export function audit(server: Server): void {
   const register = server.registerTool.bind(server) as (name: string, config: unknown, cb: Handler) => unknown;
   server.registerTool = ((name: string, config: unknown, cb: Handler) =>
-    register(name, config, timed(name, cb))) as typeof server.registerTool;
+    register(name, config, timed(name, scopeChecked(name, cb)))) as typeof server.registerTool;
 }

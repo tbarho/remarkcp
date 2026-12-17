@@ -1,5 +1,6 @@
 import type { createMcpHandler } from "mcp-handler";
 import { z } from "zod";
+import { openLibrary } from "../../lib/remarkable/library";
 import { backupDocument, restoreDocument } from "../../lib/remarkable/backup";
 import { addImagePage } from "../../lib/remarkable/page-add";
 import { MAX_PNG_BASE64 } from "../../lib/rm/image";
@@ -97,8 +98,9 @@ export function registerStrokeTools(server: Server): void {
     (input, ctx) =>
       run(async () => {
         const access = accessOf(ctx);
-        await requireNotebookWrite(access, input.id);
-        await requireParentInScope(access, input.parent);
+        const load = openLibrary();
+        await requireNotebookWrite(access, input.id, undefined, load);
+        await requireParentInScope(access, input.parent, load);
         return addImagePage(input);
       }),
   );

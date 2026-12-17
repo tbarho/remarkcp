@@ -202,7 +202,7 @@ export async function mapLimit<T, R>(
   return out;
 }
 
-async function loadRootIndex(): Promise<FileEntry[]> {
+export async function loadRootIndex(): Promise<FileEntry[]> {
   const rootRes = await storageGet(null);
   let root: { hash?: string };
   try {
@@ -244,7 +244,7 @@ export function isNotFound(err: unknown): boolean {
   return err instanceof RemarkableError && err.status === 404;
 }
 
-async function loadDocument(
+export async function loadDocument(
   entry: FileEntry,
 ): Promise<Document | "deleted" | null> {
   let files: FileEntry[];
