@@ -9,6 +9,7 @@
 
 ### Added
 
+- `appendNotebooks` scoped token field (read in scope notebooks, append only to listed ones) and one env var per scoped token, `REMARKCP_SCOPED_TOKEN_<NAME>`, so adding a token no longer rewrites the others. Deploy this code before using either.
 - `append_pdf_page` tool, `allowAppend` scoped token permission and `REMARKCP_APPEND_IDS`: add a last page to one rolling PDF document without touching older pages or ink, independent of writes and `REMARKCP_STROKE_WRITE_IDS`. Deploy this code before adding `allowAppend` to `REMARKCP_SCOPED_TOKENS`.
 - Scoped MCP tokens: `REMARKCP_SCOPED_TOKENS` gives another agent a bearer token limited to listed notebooks and folders (read only unless `allowWrites`), a bad config ignores scoped tokens and master keeps working, plus one `mcp_tool` audit log line per tool call.
 - `add_image_page` tool: saves a PNG as its own new one page PDF document (not drawn into a notebook; `expectedPageCount` is accepted and ignored).

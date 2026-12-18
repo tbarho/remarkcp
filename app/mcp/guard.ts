@@ -54,13 +54,13 @@ export async function requireNotebookWrite(access: Access, id: string, message?:
   if (!strokeWriteIds().includes(id)) throw forbidden("document not enabled for stroke writes; its id must be in REMARKCP_STROKE_WRITE_IDS");
 }
 
-// Append is its own permission: allowAppend (the token's one document), then scope, then REMARKCP_APPEND_IDS, which master obeys too.
+// Append is its own permission: a non empty append list, then scope, then the id in that list, then REMARKCP_APPEND_IDS, which master obeys too.
 export async function requireAppend(access: Access, id: string, load?: LoadDocument): Promise<void> {
   if (access.scope) {
     if (!access.scope.allowAppend) throw forbidden("this token cannot append; its REMARKCP_SCOPED_TOKENS entry needs allowAppend: true");
     await requireVisible(access, id, undefined, load);
-    // the token's one document only: a folder id in notebooks must not widen it
-    if (id !== access.scope.notebooks[0]) throw new RemarkableError("not_found", 0);
+    // listed documents only: a folder id in notebooks must not widen it
+    if (!access.scope.appendNotebooks.includes(id)) throw new RemarkableError("not_found", 0);
   }
   if (!appendIds().includes(id)) throw forbidden("document not enabled for append; its id must be in REMARKCP_APPEND_IDS");
 }

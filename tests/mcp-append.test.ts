@@ -44,7 +44,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
-  for (const key of ["REMARKCP_SCOPED_TOKENS", "REMARKCP_ENABLE_WRITES", "REMARKCP_STROKE_WRITE_IDS", "REMARKCP_APPEND_IDS", "REMARKABLE_TOKEN", "BLOB_STORE_ID"]) {
+  for (const key of ["REMARKCP_SCOPED_TOKENS", "REMARKCP_SCOPED_TOKEN_ONE", "REMARKCP_ENABLE_WRITES", "REMARKCP_STROKE_WRITE_IDS", "REMARKCP_APPEND_IDS", "REMARKABLE_TOKEN", "BLOB_STORE_ID"]) {
     delete process.env[key];
   }
   resetRemarkableClient();
@@ -240,5 +240,63 @@ describe("status", () => {
     const res = await POST(new Request("http://localhost/mcp", { method: "POST", headers: { authorization: `Bearer ${T.append}`, "content-type": "application/json" }, body: "{}" }));
     expect(res.status).toBe(401);
     expect((await call(MASTER, "status")).body).toMatchObject({ scopedTokensConfig: "invalid: entry 1 (bad) allowAppend needs exactly one notebook id and no folders" });
+  });
+});
+
+describe("appendNotebooks: read DOC, append to ROLL", () => {
+  const one = tok("one");
+  const entry = { label: "remarkcp-asf", token: one, notebooks: [DOC, ROLL], appendNotebooks: [ROLL] };
+  beforeEach(() => {
+    process.env.REMARKCP_SCOPED_TOKENS = JSON.stringify([entry]);
+  });
+
+  it("M16: appends to the listed notebook with a clean audit line, refused on the read only one and on any other id", async () => {
+    expect((await append(one)).body).toMatchObject({ pageCountAfter: 3, verified: true });
+    const line = JSON.parse(String(info.mock.calls[0][0]));
+    expect(line).toEqual({ event: "mcp_tool", tokenLabel: "remarkcp-asf", tool: "append_pdf_page", outcome: "ok", latencyMs: expect.any(Number) });
+    expect(JSON.stringify(line)).not.toContain(one);
+    const missing = { isError: true, body: { error: "not_found" } };
+    expect(await append(one, { id: DOC })).toEqual(missing);
+    expect(await append(one, { id: SECOND })).toEqual(missing);
+    expect(await append(one, { id: "no-such-id" })).toEqual(missing);
+    expect(cloud.puts().length).toBeGreaterThan(0);
+  });
+
+  it("M17: forbidden when the listed notebook is missing from REMARKCP_APPEND_IDS", async () => {
+    process.env.REMARKCP_APPEND_IDS = DOC;
+    expect(await append(one)).toEqual(denied("document not enabled for append; its id must be in REMARKCP_APPEND_IDS"));
+    unchanged();
+  });
+
+  it("M18: reads both notebooks, but ink and master only tools are refused", async () => {
+    process.env.REMARKCP_ENABLE_WRITES = "true";
+    process.env.REMARKCP_STROKE_WRITE_IDS = `${DOC},${ROLL}`;
+    expect((await call(one, "read_document", { id: DOC })).isError).toBe(false);
+    expect((await call(one, "read_document", { id: ROLL })).isError).toBe(false);
+    const readOnly = denied("this token is read only; its REMARKCP_SCOPED_TOKENS entry needs allowWrites: true");
+    expect(await call(one, "write_page_strokes", { id: DOC, page: 1, text: "hi" })).toEqual(readOnly);
+    expect(await call(one, "add_image_page", { id: ROLL, png: PNG, expectedPageCount: 2 })).toEqual(readOnly);
+    expect(await call(one, "create_folder", { name: "n" })).toEqual(denied("this token is scoped; create_folder needs the master token"));
+    expect(await call(one, "move_document", { id: DOC, parent: "" })).toEqual(denied("this token is scoped; move_document needs the master token"));
+  });
+
+  it("M19: status shows canAppend only while a listed id is in REMARKCP_APPEND_IDS", async () => {
+    expect((await call(one, "status")).body).toEqual({
+      name: "remarkcp",
+      version: "0.1.0",
+      readOnly: false,
+      tokenLabel: "remarkcp-asf",
+      scope: { notebooks: [DOC, ROLL], folders: [] },
+      canAppend: true,
+    });
+    process.env.REMARKCP_APPEND_IDS = DOC;
+    expect((await call(one, "status")).body).toMatchObject({ readOnly: true, canAppend: false });
+  });
+
+  it("M20: the same token from its own env var works the same", async () => {
+    delete process.env.REMARKCP_SCOPED_TOKENS;
+    process.env.REMARKCP_SCOPED_TOKEN_ONE = JSON.stringify(entry);
+    expect((await append(one)).isError).toBe(false);
+    expect(await append(one, { id: DOC })).toEqual({ isError: true, body: { error: "not_found" } });
   });
 });

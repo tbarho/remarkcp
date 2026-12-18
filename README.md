@@ -41,7 +41,8 @@ The MCP endpoint is `http://localhost:3000/mcp`.
 | `DATABASE_URL` | No | Postgres with pgvector. Enables `search_pages` and `POST /api/index`. |
 | `BLOB_STORE_ID` | No | When set, `/api/index` stores a private PNG per page in Vercel Blob. |
 | `REMARKCP_ENABLE_WRITES` | No | Set to exactly `true` to register the write tools. Off by default. See [Write tools](#write-tools). |
-| `REMARKCP_SCOPED_TOKENS` | No | JSON array of `{label, token, notebooks, folders, allowWrites?, allowAppend?}`. Each entry is an extra bearer token for `/mcp` that sees only the listed notebook and folder ids. See [Scoped tokens](#scoped-tokens). Invalid config ignores every scoped token (they get 401); master keeps working. |
+| `REMARKCP_SCOPED_TOKENS` | No | JSON array of `{label, token, notebooks, folders, allowWrites?, allowAppend?, appendNotebooks?}`. Each entry is an extra bearer token for `/mcp` that sees only the listed notebook and folder ids; `appendNotebooks` lists the notebooks it may append to. See [Scoped tokens](#scoped-tokens). Invalid config ignores every scoped token (they get 401); master keeps working. |
+| `REMARKCP_SCOPED_TOKEN_<NAME>` | No | One scoped token per variable (`NAME` is letters, digits and `_`), value one JSON object shaped like an array entry. Adding a token touches no other variable. A bad variable disables only that token. See [Scoped tokens](#scoped-tokens). |
 | `REMARKCP_STROKE_WRITE_IDS` | No | Comma-separated notebook ids that `write_page_strokes`, `write_page_text`, `backup_document` and `restore_document` may touch, and the id `add_image_page` requires (only checked, never changed). The tools are registered only with `REMARKCP_ENABLE_WRITES=true` and at least one id; any other id is refused. Backups need `BLOB_STORE_ID`. |
 | `REMARKCP_APPEND_IDS` | No | Comma-separated ids of PDF documents `append_pdf_page` may add a page to. The tool is registered only when this is not empty; it needs neither `REMARKCP_ENABLE_WRITES` nor `REMARKCP_STROKE_WRITE_IDS` and never enables them. Backups need `BLOB_STORE_ID`. See [Append](#append). |
 
@@ -111,6 +112,28 @@ With `REMARKCP_APPEND_IDS` set, the server registers `append_pdf_page`. It adds 
 
   Rollout: deploy this code first, then add `allowAppend` to the config. An older build rejects the unknown key and every scoped token gets 401.
 
+- One token that reads two notebooks and appends to only one (`appendNotebooks`, here read only `<asf-id>` and read plus append `<briefs-id>`), in its own variable so no other token is rewritten:
+
+  ```
+  REMARKCP_APPEND_IDS=<briefs-id>
+  REMARKCP_SCOPED_TOKEN_REMARKCP_ASF={"label":"remarkcp-asf","token":"<new-token>","notebooks":["<asf-id>","<briefs-id>"],"appendNotebooks":["<briefs-id>"]}
+  ```
+
+  Rollout: deploy this code first, then add the variable. An older build rejects the unknown key and every scoped token gets 401.
+
+- Client setup for that token. The server name is fixed (`remarkcp`); `remarkcp-asf` is only this client's entry name. Field names vary by client:
+
+  ```json
+  {
+    "mcpServers": {
+      "remarkcp-asf": {
+        "url": "https://<your-project>.vercel.app/mcp",
+        "headers": { "Authorization": "Bearer <new-token>" }
+      }
+    }
+  }
+  ```
+
 ## Scoped tokens
 
 Give a second agent its own token that sees only some notebooks. `REMARKCP_AUTH_SECRET` stays the master token with full access; with `REMARKCP_SCOPED_TOKENS` unset nothing changes.
@@ -135,7 +158,9 @@ Rules:
 - `create_folder`, `upload_document` and `move_document` need the master token.
 - `backup_document`, `write_page_strokes`, `write_page_text`, `add_image_page` and `restore_document` need `allowWrites: true`, the id in scope, and the id in `REMARKCP_STROKE_WRITE_IDS`. A denial says which: `forbidden` "read only" (set `allowWrites`), `forbidden` "not enabled for stroke writes" (add the id to the allowlist), `not_found` (not in scope, same as a missing id). `add_image_page` also needs a `parent` folder in scope (it creates a new PDF there).
 - Invalid config (bad JSON, missing or duplicate label or token, token equal to the master, bad ids, unknown keys) fails closed for scoped tokens only: all of them get a plain 401, master keeps working, and master `status` shows `scopedTokensConfig` with the problem, never a token value.
-- `append_pdf_page` needs `allowAppend: true`, the id in scope and the id in `REMARKCP_APPEND_IDS`. `allowAppend` is independent of `allowWrites` and is accepted only on an entry with exactly one notebook id and no folders (otherwise the config fails closed like any bad entry). Without `allowAppend` the call is `forbidden`; an out of scope id is `not_found`. `status` shows `canAppend` for such a token.
+- `append_pdf_page` needs `allowAppend: true` or `appendNotebooks`, the id in scope, the id in the token's append list and the id in `REMARKCP_APPEND_IDS`. It is independent of `allowWrites`. `allowAppend` is accepted only on an entry with exactly one notebook id and no folders and means `appendNotebooks` is that notebook. `appendNotebooks` is an optional array of at most 5 distinct ids, each also listed in `notebooks` (not through a folder); an entry may not have both `allowAppend` and `appendNotebooks`. Any other config fails closed like a bad entry. Without an append list the call is `forbidden`; an id outside scope or outside the list is `not_found`. `status` shows `canAppend` for such a token, true when a listed id is in `REMARKCP_APPEND_IDS`.
+- Each token may live in its own variable `REMARKCP_SCOPED_TOKEN_<NAME>` (`NAME` is letters, digits and `_`), value one JSON object with the same keys as an array entry. The array is read first, then the variables sorted by name. A blank variable counts as unset (blank it and redeploy to revoke one token). A bad variable (bad JSON, not an object, invalid entry) disables only that token and shows in master `status` as `scopedTokensConfig` with the variable name and field, never a value; a bad array still ignores every scoped token. A repeated label, a repeated token or a token equal to the master secret rejects the later one (array first, then names in order), the earlier one keeps working, and `scopedTokensConfig` reports it.
+- Deploy this code before setting `appendNotebooks` or any `REMARKCP_SCOPED_TOKEN_<NAME>` variable: an older build rejects the unknown key and every scoped token gets 401, and ignores the new variables.
 - A tool without scope checks is denied to scoped tokens (`forbidden`), so a new tool stays closed until it is made scope aware. Single id tools read the id and its parent chain, not the whole library; a scoped call for an out of scope id can therefore return slightly faster or slower than one for a missing id.
 - Each tool call logs one JSON line `{event: "mcp_tool", tokenLabel, tool, outcome, latencyMs}` (`outcome`: `ok`, `denied`, `not_found`, `error`); no token, id, name or content. `/api/index` stays master only.
 

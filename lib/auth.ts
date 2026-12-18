@@ -33,13 +33,16 @@ export function authorize(request: Request): Response | null {
   return null;
 }
 
-export type Scope = { notebooks: string[]; folders: string[]; allowWrites: boolean; allowAppend: boolean };
+// allowAppend is derived: true when appendNotebooks is not empty.
+export type Scope = { notebooks: string[]; folders: string[]; allowWrites: boolean; allowAppend: boolean; appendNotebooks: string[] };
 
 // Who a request is. Master has no scope and full access.
-// configError is set on master when REMARKCP_SCOPED_TOKENS was rejected.
+// configError is set on master when a scoped token config was rejected.
 export type Access = { label: string; scope?: Scope; configError?: string };
 
 const MASTER = "master";
+const ARRAY_VAR = "REMARKCP_SCOPED_TOKENS";
+const TOKEN_VAR = /^REMARKCP_SCOPED_TOKEN_[A-Za-z0-9_]+$/;
 const id = z.string().min(1).max(80);
 const entrySchema = z.strictObject({
   label: z.string().regex(/^[A-Za-z0-9_-]{1,40}$/),
@@ -48,9 +51,11 @@ const entrySchema = z.strictObject({
   folders: z.array(id).default([]),
   allowWrites: z.boolean().default(false),
   allowAppend: z.boolean().default(false),
+  appendNotebooks: z.array(id).max(5).default([]),
 });
 
 type ScopedToken = Scope & { label: string; token: string };
+type ConfigError = { name: string; text: string };
 
 const HINTS: Record<string, string> = {
   label: "needs 1 to 40 letters, digits, _ or -",
@@ -59,54 +64,95 @@ const HINTS: Record<string, string> = {
   folders: "needs an array of id strings",
   allowWrites: "needs true or false",
   allowAppend: "needs true or false",
+  appendNotebooks: "needs an array of up to 5 id strings",
 };
 
-// Messages name the entry number, its label when it is a plain label, and the field; never a value.
-function configError(raw: unknown, master: string): string | ScopedToken[] {
+// One entry's own shape and rules. Messages name the entry, its label when it is a plain label, and the field; never a value.
+function parseEntry(item: unknown, where: (named: string) => string): string | ScopedToken {
+  const parsed = entrySchema.safeParse(item);
+  const label = (item as { label?: unknown } | null)?.label;
+  const at = where(typeof label === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(label) ? ` (${label})` : "");
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    if (issue.code === "unrecognized_keys") {
+      const key = issue.keys[0];
+      return `${at} has an unknown key${/^[A-Za-z_]{1,30}$/.test(key) ? ` "${key}"` : ""}`;
+    }
+    const field = String(issue.path[0] ?? "");
+    if (!field) return `${at} is not an object`;
+    const missing = (item as Record<string, unknown>)[field] === undefined;
+    return `${at} ${missing ? "missing" : "invalid"} ${field}: ${HINTS[field]}`;
+  }
+  const { allowAppend, appendNotebooks, ...entry } = parsed.data;
+  if (entry.notebooks.length + entry.folders.length === 0) return `${at} needs a notebook or folder id`;
+  if (allowAppend && (entry.notebooks.length !== 1 || entry.folders.length !== 0)) {
+    return `${at} allowAppend needs exactly one notebook id and no folders`;
+  }
+  const raw = item as Record<string, unknown>;
+  if ("allowAppend" in raw && "appendNotebooks" in raw) return `${at} cannot have both allowAppend and appendNotebooks`;
+  if (appendNotebooks.some((n) => !entry.notebooks.includes(n))) return `${at} appendNotebooks must all be listed in notebooks`;
+  if (new Set(appendNotebooks).size !== appendNotebooks.length) return `${at} appendNotebooks repeats an id`;
+  const append = allowAppend ? [entry.notebooks[0]] : appendNotebooks;
+  return { ...entry, allowAppend: append.length > 0, appendNotebooks: append };
+}
+
+// ref names the earlier token in a message: "entry 2" inside the array, a generic phrase across sources.
+function clash(entry: ScopedToken, earlier: ScopedToken[], master: string, ref: (index: number) => string): string | null {
+  if (entry.label === MASTER) return "uses the reserved label master";
+  const sameLabel = earlier.findIndex((e) => e.label === entry.label);
+  if (sameLabel !== -1) return `repeats the label of ${ref(sameLabel)}`;
+  if (entry.token === master) return "token equals REMARKCP_AUTH_SECRET";
+  const sameToken = earlier.findIndex((e) => e.token === entry.token);
+  if (sameToken !== -1) return `token repeats ${ref(sameToken)}`;
+  return null;
+}
+
+// The array is all or nothing.
+function parseArray(raw: unknown, master: string): string | ScopedToken[] {
   if (!Array.isArray(raw)) return "not a JSON array";
   const entries: ScopedToken[] = [];
   for (const [index, item] of raw.entries()) {
-    const parsed = entrySchema.safeParse(item);
-    const label = (item as { label?: unknown } | null)?.label;
-    const named = typeof label === "string" && /^[A-Za-z0-9_-]{1,40}$/.test(label) ? ` (${label})` : "";
-    const where = `entry ${index + 1}${named}`;
-    if (!parsed.success) {
-      const issue = parsed.error.issues[0];
-      if (issue.code === "unrecognized_keys") {
-        const key = issue.keys[0];
-        return `${where} has an unknown key${/^[A-Za-z_]{1,30}$/.test(key) ? ` "${key}"` : ""}`;
-      }
-      const field = String(issue.path[0] ?? "");
-      if (!field) return `${where} is not an object`;
-      const missing = (item as Record<string, unknown>)[field] === undefined;
-      return `${where} ${missing ? "missing" : "invalid"} ${field}: ${HINTS[field]}`;
-    }
-    const entry = parsed.data;
-    if (entry.notebooks.length + entry.folders.length === 0) {
-      return `${where} needs a notebook or folder id`;
-    }
-    if (entry.allowAppend && (entry.notebooks.length !== 1 || entry.folders.length !== 0)) {
-      return `${where} allowAppend needs exactly one notebook id and no folders`;
-    }
-    if (entry.label === MASTER) return `${where} uses the reserved label master`;
-    const sameLabel = entries.findIndex((e) => e.label === entry.label);
-    if (sameLabel !== -1) return `${where} repeats the label of entry ${sameLabel + 1}`;
-    if (entry.token === master) return `${where} token equals REMARKCP_AUTH_SECRET`;
-    const sameToken = entries.findIndex((e) => e.token === entry.token);
-    if (sameToken !== -1) return `${where} token repeats entry ${sameToken + 1}`;
-    entries.push(entry);
+    const parsed = parseEntry(item, (named) => `entry ${index + 1}${named}`);
+    if (typeof parsed === "string") return parsed;
+    const bad = clash(parsed, entries, master, (i) => `entry ${i + 1}`);
+    if (bad) return `entry ${index + 1} (${parsed.label}) ${bad}`;
+    entries.push(parsed);
   }
   return entries;
 }
 
-function scopedTokens(master: string): string | ScopedToken[] {
-  const raw = process.env.REMARKCP_SCOPED_TOKENS;
-  if (!raw) return [];
-  try {
-    return configError(JSON.parse(raw), master);
-  } catch {
-    return "not valid JSON";
+function scopedTokens(master: string): { tokens: ScopedToken[]; errors: ConfigError[] } {
+  const raw = process.env[ARRAY_VAR];
+  let tokens: ScopedToken[] = [];
+  if (raw) {
+    let parsed: string | ScopedToken[];
+    try {
+      parsed = parseArray(JSON.parse(raw), master);
+    } catch {
+      parsed = "not valid JSON";
+    }
+    if (typeof parsed === "string") return { tokens: [], errors: [{ name: ARRAY_VAR, text: parsed }] };
+    tokens = parsed;
   }
+  // One var per token: a bad one disables only itself.
+  const errors: ConfigError[] = [];
+  for (const name of Object.keys(process.env).filter((key) => TOKEN_VAR.test(key)).sort()) {
+    const value = process.env[name]!;
+    if (!value.trim()) continue;
+    let json: unknown;
+    try {
+      json = JSON.parse(value);
+    } catch {
+      errors.push({ name, text: "not valid JSON" });
+      continue;
+    }
+    const parsed = parseEntry(json, (named) => `entry${named}`);
+    const bad = typeof parsed === "string" ? parsed : clash(parsed, tokens, master, () => "an earlier scoped token");
+    if (typeof parsed === "string") errors.push({ name, text: parsed });
+    else if (bad) errors.push({ name, text: `entry (${parsed.label}) ${bad}` });
+    else tokens.push(parsed);
+  }
+  return { tokens, errors };
 }
 
 function bearer(request: Request): string {
@@ -116,21 +162,23 @@ function bearer(request: Request): string {
   return scheme.toLowerCase() === "bearer" && space !== -1 ? header.slice(space + 1) : "";
 }
 
-let logged = false;
+const logged = new Set<string>();
 
-// /mcp entry: the master secret or a scoped token. A broken scoped config ignores
-// every scoped token (they get 401 like a wrong token); master keeps working and
-// its status shows why. The detail is logged once per instance, never to callers.
+// /mcp entry: the master secret or a scoped token. A broken REMARKCP_SCOPED_TOKENS array
+// ignores every scoped token (they get 401 like a wrong token); a broken per token var
+// ignores only itself. Master keeps working and its status shows why. Each problem is
+// logged once per instance (var name and field only), never to callers.
 export function authenticate(request: Request): Response | Access {
   const secret = process.env.REMARKCP_AUTH_SECRET;
   if (!secret) return new Response("Service Unavailable", { status: 503 });
 
-  const config = scopedTokens(secret);
-  const scoped = typeof config === "string" ? [] : config;
-  const error = typeof config === "string" ? `invalid: ${config}` : undefined;
-  if (error && !logged) {
-    logged = true;
-    console.error(`REMARKCP_SCOPED_TOKENS ${error}`);
+  const { tokens: scoped, errors } = scopedTokens(secret);
+  const messages = errors.map((e) => (e.name === ARRAY_VAR ? `invalid: ${e.text}` : `${e.name} invalid: ${e.text}`));
+  const error = messages.length ? messages.join("; ") : undefined;
+  for (const [index, message] of messages.entries()) {
+    if (logged.has(message)) continue;
+    logged.add(message);
+    console.error(errors[index].name === ARRAY_VAR ? `${ARRAY_VAR} ${message}` : message);
   }
 
   const token = bearer(request);
@@ -144,5 +192,5 @@ export function authenticate(request: Request): Response | Access {
 }
 
 export function resetAuthLog(): void {
-  logged = false;
+  logged.clear();
 }
