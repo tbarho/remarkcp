@@ -71,7 +71,7 @@ describe("append_pdf_page", () => {
     expect(content.cPages.pages.slice(0, 2).map((p: { id: string }) => p.id)).toEqual([PAGE1, PAGE2]);
     expect(content.cPages.pages[2]).toEqual({
       id: res.pageId,
-      idx: { timestamp: "1:2", value: "bbm" },
+      idx: { timestamp: "1:2", value: "bc" },
       redir: { timestamp: "1:2", value: 2 },
       template: { timestamp: "1:1", value: "Blank" },
     });
@@ -99,14 +99,35 @@ describe("append_pdf_page", () => {
     expect(JSON.parse(c.file(ROLL, `${ROLL}.metadata`).toString()).version).toBe(1);
   });
 
-  it("A4: idx sorts after the highest existing idx even with missing idx rows and none at all", async () => {
+  it("A4: idx sorts after the highest existing idx, even with missing idx rows and a numeric one", async () => {
+    const rowsOf = (c: Cloud) => JSON.parse(c.file(ROLL, `${ROLL}.content`).toString()).cPages.pages;
     const c = await setup({ content: { fileType: "pdf", cPages: { pages: [{ id: PAGE1, redir: { value: 0 } }, { id: PAGE2, idx: { value: "zz" }, redir: { value: 1 } }, { id: "p3", idx: { value: "a" } }] } } });
     await append({ expectedPageCount: 3 });
-    const rows = JSON.parse(c.file(ROLL, `${ROLL}.content`).toString()).cPages.pages;
-    expect(rows.at(-1).idx.value).toBe("zzm");
-    const d = await setup({ content: { fileType: "pdf", cPages: { pages: [] } } });
-    expect(await append({ expectedPageCount: 2 })).toMatchObject({ pageCountBefore: 2 });
-    expect(JSON.parse(d.file(ROLL, `${ROLL}.content`).toString()).cPages.pages).toEqual([expect.objectContaining({ idx: { timestamp: "1:2", value: "m" }, redir: { timestamp: "1:2", value: 2 } })]);
+    expect(rowsOf(c).at(-1).idx.value).toBe("zzm");
+    const d = await setup({ content: { fileType: "pdf", cPages: { pages: [{ id: PAGE1, idx: { value: 7 }, redir: { value: 0 } }, { id: PAGE2, redir: { value: 1 } }] } } });
+    await append();
+    expect(rowsOf(d).at(-1).idx.value).toBe("7m");
+  });
+
+  it("A5: the idx keeps its length append after append and only grows past z", async () => {
+    const c = await setup();
+    const last = () => JSON.parse(c.file(ROLL, `${ROLL}.content`).toString()).cPages.pages.at(-1).idx.value;
+    await append();
+    expect(last()).toBe("bc");
+    await append({ expectedPageCount: 3 });
+    expect(last()).toBe("bd");
+    const d = await setup({ content: { fileType: "pdf", cPages: { pages: [{ id: PAGE1, idx: { value: "ay" }, redir: { value: 0 } }, { id: PAGE2, idx: { value: "az" }, redir: { value: 1 } }] } } });
+    const lastD = () => JSON.parse(d.file(ROLL, `${ROLL}.content`).toString()).cPages.pages.at(-1).idx.value;
+    await append();
+    expect(lastD()).toBe("azm");
+    await append({ expectedPageCount: 3 });
+    expect(lastD()).toBe("azn");
+  });
+
+  it("A6: a notebook page inserted in the PDF (no redir) is fine as long as every PDF page is listed", async () => {
+    const c = await setup({ content: { fileType: "pdf", cPages: { pages: [{ id: PAGE1, idx: { value: "ba" }, redir: { value: 0 } }, { id: "ins", idx: { value: "bb" } }, { id: PAGE2, idx: { value: "bc" }, redir: { value: 1 } }] } } });
+    await append({ expectedPageCount: 3 });
+    expect(JSON.parse(c.file(ROLL, `${ROLL}.content`).toString()).cPages.pages.at(-1)).toMatchObject({ idx: { value: "bd" }, redir: { value: 2 } });
   });
 
   describe("refusals write nothing", () => {
@@ -201,6 +222,29 @@ describe("append_pdf_page", () => {
       vi.spyOn(PDFDocument.prototype, "save").mockResolvedValueOnce(old);
       await expect(append()).rejects.toMatchObject({ code: "unavailable", message: expect.stringContaining("merged PDF does not match the original") });
       nothing(c);
+    });
+
+    it("R12: a page list that does not show every PDF page is refused before any backup", async () => {
+      const rows = (extra: object[]) => ({ fileType: "pdf", cPages: { pages: extra } });
+      const cases: Record<string, { content: Record<string, unknown>; expected: number }> = {
+        "empty cPages list": { content: rows([]), expected: 2 },
+        "one page missing": { content: rows([{ id: PAGE1, idx: { value: "ba" }, redir: { value: 0 } }]), expected: 1 },
+        "a deleted row": { content: rows([{ id: PAGE1, idx: { value: "ba" }, redir: { value: 0 } }, { id: PAGE2, idx: { value: "bb" }, redir: { value: 1 }, deleted: { value: 1 } }]), expected: 1 },
+      };
+      for (const { content, expected } of Object.values(cases)) {
+        const c = await setup({ content });
+        await expect(append({ expectedPageCount: expected })).rejects.toThrow(refused("unsupported page list: the document's page list does not match its PDF"));
+        nothing(c);
+      }
+    });
+
+    it("R13: an older content.pages list or ink files without any list are refused", async () => {
+      const old = await setup({ content: { fileType: "pdf", pageCount: 2, pages: [PAGE1, PAGE2] } });
+      await expect(append()).rejects.toThrow(refused("unsupported page list: the document lists its pages outside cPages"));
+      nothing(old);
+      const ink = await setup({ content: { fileType: "pdf", pageCount: 2 } });
+      await expect(append({ expectedPageCount: 1 })).rejects.toThrow(refused("unsupported page list: the document lists its pages outside cPages"));
+      nothing(ink);
     });
 
     it("R11: no backup storage stops before any cloud write", async () => {
@@ -300,6 +344,20 @@ describe("append_pdf_page", () => {
       };
       expect(await append()).toMatchObject({ verified: false, restored: false, reason: "doc_changed" });
       expect(c.file(ROLL, rm1).equals(inked)).toBe(true);
+    });
+
+    it("V5: a read-back that fails once is retried and the append stands", async () => {
+      const c = await setup();
+      let n = 0;
+      tamper(c, () => (n++ ? c.file(ROLL, `${ROLL}.pdf`) : Buffer.from("tampered")));
+      expect(await append()).toMatchObject({ verified: true, restored: false, restoreVerified: null });
+      expect(n).toBe(2);
+    });
+
+    it("V6: a read-back that fails twice restores and reports restoreVerified", async () => {
+      const c = await setup();
+      tamper(c, () => Buffer.from("tampered"));
+      expect(await append()).toMatchObject({ verified: false, restored: true, restoreVerified: true, reason: "error" });
     });
 
     it("V4: a failed restore is logged", async () => {

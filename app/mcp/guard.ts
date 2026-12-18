@@ -59,6 +59,8 @@ export async function requireAppend(access: Access, id: string, load?: LoadDocum
   if (access.scope) {
     if (!access.scope.allowAppend) throw forbidden("this token cannot append; its REMARKCP_SCOPED_TOKENS entry needs allowAppend: true");
     await requireVisible(access, id, undefined, load);
+    // the token's one document only: a folder id in notebooks must not widen it
+    if (id !== access.scope.notebooks[0]) throw new RemarkableError("not_found", 0);
   }
   if (!appendIds().includes(id)) throw forbidden("document not enabled for append; its id must be in REMARKCP_APPEND_IDS");
 }

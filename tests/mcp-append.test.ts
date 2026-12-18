@@ -159,6 +159,14 @@ describe("append_pdf_page access", () => {
     unchanged();
   });
 
+  it("M8b: a folder id in notebooks does not widen the token to the documents inside", async () => {
+    const wide = tok("wide");
+    process.env.REMARKCP_SCOPED_TOKENS = JSON.stringify([{ label: "wide-agent", token: wide, notebooks: [FOLDER], allowAppend: true }]);
+    process.env.REMARKCP_APPEND_IDS = `${ROLL},${DOC},${SECOND}`;
+    expect(await append(wide, { id: SECOND })).toEqual({ isError: true, body: { error: "not_found" } });
+    unchanged();
+  });
+
   it("M8: an out of scope id reads as not found, same as a missing one", async () => {
     const missing = await append(T.append, { id: "no-such-id" });
     expect(missing).toEqual({ isError: true, body: { error: "not_found" } });

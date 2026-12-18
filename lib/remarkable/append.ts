@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { PDFDocument } from "pdf-lib";
-import { RemarkableError } from ".";
-import { APPEND, assertAllowed, logWrite, saveBackup, snapshotDocument } from "./backup";
+import { RemarkableError, pageIdsFromContent } from ".";
+import { APPEND, assertAllowed, logWrite, saveBackup, snapshotDocument, type Snapshot } from "./backup";
 import { addPngPage } from "./page-add";
 import { DEADLINE_MS, MAX_ATTEMPTS, invalid, restoreAfter, swapRoot, withBackupId } from "./stroke-write";
 import { MAX_UPLOAD_BYTES, decodeBase64, documentFiles, getBytes, loadRoot, putBlob, putDocument, sleep } from "./write";
@@ -51,13 +51,29 @@ async function merge(pdf: PDFDocument, page: PDFDocument): Promise<Buffer> {
   return bytes;
 }
 
+// The key after top that sorts after every existing one: the last letter stepped up, so keys stay as long as they were;
+// a last character that is not a-y (z, a digit, nothing) gets an "m" appended instead.
+function nextIdx(top: string): string {
+  const last = top.slice(-1);
+  return last >= "a" && last < "z" ? top.slice(0, -1) + String.fromCharCode(last.charCodeAt(0) + 1) : `${top}m`;
+}
+
 // .content for one more page. With cPages a new last row points at the new PDF page (redir is its 0-based number);
-// its idx sorts after every existing one.
-function grow(content: Record<string, unknown>, pdfPages: number, pages: number) {
+// its idx sorts after every existing one. The reader shows exactly the page rows (or content.pages, or the ink files),
+// so a page list that does not already show every PDF page would hide the new page or the old ones: refused.
+function grow(snap: Snapshot, pdfPages: number, pages: number) {
+  const content = snap.content;
   const next = { ...content, pageCount: pages + 1 };
   const cPages = content.cPages as { pages?: unknown } | undefined;
   const rows = cPages?.pages;
-  if (!Array.isArray(rows)) return { content: next };
+  if (!Array.isArray(rows)) {
+    if (snap.pages.length) throw invalid("unsupported page list: the document lists its pages outside cPages");
+    return { content: next };
+  }
+  const shown = new Set(pageIdsFromContent(content, snap.files).map((p) => p.pdfPage));
+  for (let n = 1; n <= pdfPages; n++) {
+    if (!shown.has(n)) throw invalid("unsupported page list: the document's page list does not match its PDF");
+  }
   const top = (rows as Row[]).reduce((max, row) => {
     const idx = String(row.idx?.value ?? "");
     return idx > max ? idx : max;
@@ -65,7 +81,7 @@ function grow(content: Record<string, unknown>, pdfPages: number, pages: number)
   const pageId = randomUUID();
   const row = {
     id: pageId,
-    idx: { timestamp: "1:2", value: `${top}m` },
+    idx: { timestamp: "1:2", value: nextIdx(top) },
     redir: { timestamp: "1:2", value: pdfPages },
     template: { timestamp: "1:1", value: "Blank" },
   };
@@ -74,16 +90,20 @@ function grow(content: Record<string, unknown>, pdfPages: number, pages: number)
 
 // Reads the document back through the root: its line is still ours and the PDF has the new page.
 async function verify(id: string, docHash: string, pdfName: string, pdfPages: number) {
-  try {
-    const entry = (await loadRoot()).entries.find((e) => e.id === id);
-    if (entry?.hash !== docHash) return { ok: false, reason: "doc_changed" };
-    const { files } = await documentFiles(entry);
-    const pdf = files.find((f) => f.id === pdfName)!;
-    const back = await load(await getBytes(pdf.hash, pdf.id));
-    return back.getPageCount() === pdfPages ? { ok: true } : { ok: false, reason: "mismatch" };
-  } catch {
-    return { ok: false, reason: "error" };
+  // a failed read is tried twice, like the stroke tools
+  for (let i = 0; i < 2; i++) {
+    try {
+      const entry = (await loadRoot()).entries.find((e) => e.id === id);
+      if (entry?.hash !== docHash) return { ok: false, reason: "doc_changed" };
+      const { files } = await documentFiles(entry);
+      const pdf = files.find((f) => f.id === pdfName)!;
+      const back = await load(await getBytes(pdf.hash, pdf.id));
+      return back.getPageCount() === pdfPages ? { ok: true } : { ok: false, reason: "mismatch" };
+    } catch {
+      // retried once
+    }
   }
+  return { ok: false, reason: "error" };
 }
 
 // Appends one page to the end of an allowed PDF document and leaves every older page, ink file and page id alone.
@@ -110,7 +130,7 @@ export async function appendPdfPage(input: AppendInput) {
     }
     const merged = await merge(pdf, page);
     if (merged.length > MAX_UPLOAD_BYTES) throw invalid("document is full; a new rolling document is needed");
-    const grown = grow(snap.content, pdfPages, before);
+    const grown = grow(snap, pdfPages, before);
     const metaFile = snap.files.find((f) => f.id.endsWith(".metadata"))!;
     const meta = JSON.parse(snap.bytes.get(metaFile.id)!.toString()) as Record<string, unknown>;
     const next = { ...meta, version: ((meta.version as number | undefined) ?? 0) + 1, lastModified: String(Date.now()) };
@@ -135,7 +155,7 @@ export async function appendPdfPage(input: AppendInput) {
       log("committed", { backupId, newRootHash: swapped.newRootHash, generation: swapped.generation });
       const v = await verify(id, doc.hash, pdfFile.id, pdfPages + 1);
       log(v.ok ? "verified" : "verify_failed", { backupId, reason: v.reason });
-      const { restored } = await restoreAfter(v, backupId, doc.hash, () => log("restore_failed", { backupId }), APPEND);
+      const { restored, restoreVerified } = await restoreAfter(v, backupId, doc.hash, () => log("restore_failed", { backupId }), APPEND);
       return {
         id,
         pageCountBefore: before,
@@ -147,6 +167,7 @@ export async function appendPdfPage(input: AppendInput) {
         verified: v.ok,
         reason: v.reason,
         restored,
+        restoreVerified,
       };
     } catch (err) {
       throw withBackupId(err, backupId);
