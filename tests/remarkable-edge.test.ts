@@ -205,6 +205,19 @@ describe("pageIdsFromContent", () => {
     expect(ids).toEqual([{ id: "a", pdfPage: 5 }, { id: "b", pdfPage: null }]);
   });
 
+  it("maps content.pages through redirectionPageMap when it matches, else by position", () => {
+    expect(pageIdsFromContent({ pages: ["a", "b", "c"], redirectionPageMap: [1, -1, 0] }, [])).toEqual([
+      { id: "a", pdfPage: 2 },
+      { id: "b", pdfPage: null },
+      { id: "c", pdfPage: 1 },
+    ]);
+    const byPosition = [{ id: "a", pdfPage: 1 }, { id: "b", pdfPage: 2 }];
+    expect(pageIdsFromContent({ pages: ["a", "b"] }, [])).toEqual(byPosition);
+    expect(pageIdsFromContent({ pages: ["a", "b"], redirectionPageMap: [0] }, [])).toEqual(byPosition);
+    expect(pageIdsFromContent({ pages: ["a", "b"], redirectionPageMap: [0, 1.5] }, [])).toEqual(byPosition);
+    expect(pageIdsFromContent({ pages: ["a", "b"], redirectionPageMap: [0, "1"] }, [])).toEqual(byPosition);
+  });
+
   it("falls back to content.pages, then to the .rm files sorted by id", () => {
     expect(pageIdsFromContent({ pages: ["a", "b"] }, [])).toEqual([
       { id: "a", pdfPage: 1 },

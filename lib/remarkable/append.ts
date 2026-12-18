@@ -62,8 +62,11 @@ function nextIdx(top: string): string {
 // reordered, redirectionPageMap (0-based PDF page per id, -1 for a note page). Both must cover every PDF page.
 function growTablet(content: Record<string, unknown>, ids: string[], pdfPages: number, next: Record<string, unknown>) {
   const map = content.redirectionPageMap;
-  const covered = (m: unknown[]) => Array.from({ length: pdfPages }, (_, n) => n).every((n) => m.includes(n));
-  const ok = map === undefined ? ids.length === pdfPages : Array.isArray(map) && map.length === ids.length && map.every(Number.isInteger) && covered(map);
+  const valid = (m: unknown[]) => {
+    const seen = new Set<unknown>();
+    return m.every((n) => Number.isInteger(n) && ((n as number) === -1 || ((n as number) >= 0 && (n as number) < pdfPages && !seen.has(n) && !!seen.add(n)))) && seen.size === pdfPages;
+  };
+  const ok = map === undefined ? ids.length === pdfPages : Array.isArray(map) && map.length === ids.length && valid(map);
   if (!ok) throw invalid("unsupported page list: the document's page list does not match its PDF");
   const pageId = randomUUID();
   const grown = { ...next, pages: [...ids, pageId] };

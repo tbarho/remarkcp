@@ -289,10 +289,13 @@ describe("append_pdf_page", () => {
         { extra: { redirectionPageMap: [0, 0] } },
         { extra: { redirectionPageMap: [0, 1.5] } },
         { extra: { redirectionPageMap: [0, -1] } },
+        { extra: { redirectionPageMap: [0, 1, 2] }, pages: [PAGE1, PAGE2, "33333333-3333-4333-8333-333333333333"] },
+        { extra: { redirectionPageMap: [0, 1, -2] }, pages: [PAGE1, PAGE2, "33333333-3333-4333-8333-333333333333"] },
+        { extra: { redirectionPageMap: [0, 1, 1] }, pages: [PAGE1, PAGE2, "33333333-3333-4333-8333-333333333333"] },
       ];
       for (const { extra, pages } of cases) {
         const c = await setup({ content: { fileType: "pdf", pageCount: 2, pages: pages ?? [PAGE1, PAGE2], ...extra } });
-        await expect(append({ expectedPageCount: pages ? 1 : 2 })).rejects.toThrow(mismatch);
+        await expect(append({ expectedPageCount: pages?.length ?? 2 })).rejects.toThrow(mismatch);
         nothing(c);
       }
     });
