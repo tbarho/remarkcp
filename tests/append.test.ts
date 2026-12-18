@@ -169,7 +169,7 @@ describe("append_pdf_page", () => {
 
     it("R7: a changed page count aborts without retry", async () => {
       const c = await setup();
-      await expect(append({ expectedPageCount: 5 })).rejects.toThrow(refused("page count changed"));
+      await expect(append({ expectedPageCount: 5 })).rejects.toThrow(refused("page count changed; the document has 2 pages now"));
       expect(events("page_count_changed")).toHaveLength(1);
       expect(c.requests.filter((r) => r.url === ROOT_GET_URL)).toHaveLength(1);
       nothing(c);
@@ -183,7 +183,7 @@ describe("append_pdf_page", () => {
         }
         return undefined;
       };
-      await expect(append()).rejects.toThrow(refused("page count changed"));
+      await expect(append()).rejects.toThrow(refused("page count changed; the document has 3 pages now"));
       expect(c.puts().filter((r) => r.url === ROOT_PUT_URL)).toEqual([]);
     });
 

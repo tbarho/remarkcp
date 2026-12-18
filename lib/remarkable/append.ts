@@ -106,7 +106,7 @@ export async function appendPdfPage(input: AppendInput) {
     const before = snap.pages.length || pdfPages;
     if (before !== expectedPageCount) {
       log("page_count_changed");
-      throw invalid("page count changed");
+      throw invalid(`page count changed; the document has ${before} pages now`);
     }
     const merged = await merge(pdf, page);
     if (merged.length > MAX_UPLOAD_BYTES) throw invalid("document is full; a new rolling document is needed");
