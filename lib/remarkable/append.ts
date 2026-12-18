@@ -61,7 +61,7 @@ function nextIdx(top: string): string {
 // .content for one more page. With cPages a new last row points at the new PDF page (redir is its 0-based number);
 // its idx sorts after every existing one, deleted rows included. The reader shows exactly the page rows that are not deleted
 // (or content.pages, or the ink files), so a page list that has no row for some PDF page would hide it: refused.
-// A deleted row still covers its PDF page: that page stays hidden, as the user left it.
+// A deleted row still covers its PDF page: that page stays hidden, as the user left it, but at least one row must be visible.
 function grow(snap: Snapshot, pdfPages: number, pages: number) {
   const content = snap.content;
   const next = { ...content, pageCount: pages + 1 };
@@ -72,9 +72,10 @@ function grow(snap: Snapshot, pdfPages: number, pages: number) {
     return { content: next };
   }
   const shown = new Set((rows as { redir?: { value?: unknown } }[]).map((row) => row?.redir?.value));
-  for (let n = 1; n <= pdfPages; n++) {
-    if (!shown.has(n - 1)) throw invalid("unsupported page list: the document's page list does not match its PDF");
-  }
+  // rows that are all deleted would leave the reader with only the new page
+  let ok = snap.pages.length > 0;
+  for (let n = 1; n <= pdfPages; n++) ok &&= shown.has(n - 1);
+  if (!ok) throw invalid("unsupported page list: the document's page list does not match its PDF");
   const top = (rows as Row[]).reduce((max, row) => {
     const idx = String(row.idx?.value ?? "");
     return idx > max ? idx : max;

@@ -243,6 +243,7 @@ describe("append_pdf_page", () => {
         "empty cPages list": { content: rows([]), expected: 2 },
         "one page missing": { content: rows([{ id: PAGE1, idx: { value: "ba" }, redir: { value: 0 } }]), expected: 1 },
         "a deleted row for another page only": { content: rows([{ id: PAGE1, idx: { value: "ba" }, redir: { value: 0 }, deleted: { value: 1 } }]), expected: 2 },
+        "every row deleted": { content: rows([{ id: PAGE1, idx: { value: "ba" }, redir: { value: 0 }, deleted: { value: 1 } }, { id: PAGE2, idx: { value: "bb" }, redir: { value: 1 }, deleted: { value: 1 } }]), expected: 2 },
       };
       for (const { content, expected } of Object.values(cases)) {
         const c = await setup({ content });
