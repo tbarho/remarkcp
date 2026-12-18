@@ -605,7 +605,9 @@ export function pageIdsFromContent(
   }
   const pages = content.pages;
   if (Array.isArray(pages) && pages.every((id) => typeof id === "string")) {
-    return pages.map((id, i) => ({ id, pdfPage: i + 1 }));
+    const map = content.redirectionPageMap;
+    const mapped = Array.isArray(map) && map.length === pages.length && map.every((n) => typeof n === "number" && Number.isInteger(n));
+    return pages.map((id, i) => ({ id, pdfPage: mapped ? (map[i] >= 0 ? map[i] + 1 : null) : i + 1 }));
   }
   return files
     .filter((file) => file.id.endsWith(".rm"))

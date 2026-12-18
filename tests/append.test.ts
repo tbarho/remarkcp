@@ -99,6 +99,28 @@ describe("append_pdf_page", () => {
     expect(JSON.parse(c.file(ROLL, `${ROLL}.metadata`).toString()).version).toBe(1);
   });
 
+  it("A8: a tablet content.pages list gets a new last page id; ink, older ids and other fields stay", async () => {
+    const c = await setup({ content: { fileType: "pdf", pageCount: 2, pages: [PAGE1, PAGE2], extra: { keep: true } } });
+    const inkBefore = c.file(ROLL, rm1);
+    const res = await append();
+    expect(res).toMatchObject({ pageCountBefore: 2, pageCountAfter: 3, verified: true });
+    expect(res.pageId).toEqual(expect.any(String));
+    expect(JSON.parse(c.file(ROLL, `${ROLL}.content`).toString())).toEqual({
+      fileType: "pdf",
+      pageCount: 3,
+      pages: [PAGE1, PAGE2, res.pageId],
+      extra: { keep: true },
+    });
+    expect(c.file(ROLL, rm1).equals(inkBefore)).toBe(true);
+  });
+
+  it("A9: redirectionPageMap gets the new PDF page; an inserted note page (-1) is fine", async () => {
+    const c = await setup({ content: { fileType: "pdf", pageCount: 3, pages: [PAGE1, "ins", PAGE2], redirectionPageMap: [0, -1, 1] } });
+    const res = await append({ expectedPageCount: 3 });
+    const content = JSON.parse(c.file(ROLL, `${ROLL}.content`).toString());
+    expect(content).toMatchObject({ pageCount: 4, pages: [PAGE1, "ins", PAGE2, res.pageId], redirectionPageMap: [0, -1, 1, 2] });
+  });
+
   it("A4: idx sorts after the highest existing idx, even with missing idx rows and a numeric one", async () => {
     const rowsOf = (c: Cloud) => JSON.parse(c.file(ROLL, `${ROLL}.content`).toString()).cPages.pages;
     const c = await setup({ content: { fileType: "pdf", cPages: { pages: [{ id: PAGE1, redir: { value: 0 } }, { id: PAGE2, idx: { value: "zz" }, redir: { value: 1 } }, { id: "p3", idx: { value: "a" } }] } } });
@@ -252,13 +274,36 @@ describe("append_pdf_page", () => {
       }
     });
 
-    it("R13: an older content.pages list or ink files without any list are refused", async () => {
-      const old = await setup({ content: { fileType: "pdf", pageCount: 2, pages: [PAGE1, PAGE2] } });
-      await expect(append()).rejects.toThrow(refused("unsupported page list: the document lists its pages outside cPages"));
-      nothing(old);
+    it("R13: ink files without any page list are refused", async () => {
       const ink = await setup({ content: { fileType: "pdf", pageCount: 2 } });
       await expect(append({ expectedPageCount: 1 })).rejects.toThrow(refused("unsupported page list: the document lists its pages outside cPages"));
       nothing(ink);
+    });
+
+    it("R14: a content.pages list that does not match the PDF is refused before any backup", async () => {
+      const mismatch = refused("unsupported page list: the document's page list does not match its PDF");
+      const cases: { extra: Record<string, unknown>; pages?: unknown[] }[] = [
+        { extra: {} , pages: [PAGE1] },
+        { extra: { redirectionPageMap: "0,1" } },
+        { extra: { redirectionPageMap: [0] } },
+        { extra: { redirectionPageMap: [0, 0] } },
+        { extra: { redirectionPageMap: [0, 1.5] } },
+        { extra: { redirectionPageMap: [0, -1] } },
+        { extra: { redirectionPageMap: [0, 1, 2] }, pages: [PAGE1, PAGE2, "33333333-3333-4333-8333-333333333333"] },
+        { extra: { redirectionPageMap: [0, 1, -2] }, pages: [PAGE1, PAGE2, "33333333-3333-4333-8333-333333333333"] },
+        { extra: { redirectionPageMap: [0, 1, 1] }, pages: [PAGE1, PAGE2, "33333333-3333-4333-8333-333333333333"] },
+      ];
+      for (const { extra, pages } of cases) {
+        const c = await setup({ content: { fileType: "pdf", pageCount: 2, pages: pages ?? [PAGE1, PAGE2], ...extra } });
+        await expect(append({ expectedPageCount: pages?.length ?? 2 })).rejects.toThrow(mismatch);
+        nothing(c);
+      }
+    });
+
+    it("R15: a content.pages list that is not all strings is not used", async () => {
+      const c = await setup({ content: { fileType: "pdf", pageCount: 2, pages: [PAGE1, 7] } });
+      await expect(append({ expectedPageCount: 1 })).rejects.toThrow(refused("unsupported page list: the document lists its pages outside cPages"));
+      nothing(c);
     });
 
     it("R11: no backup storage stops before any cloud write", async () => {
