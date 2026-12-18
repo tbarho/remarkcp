@@ -35,7 +35,7 @@ const mcp = createMcpHandler(
         // A scoped token learns nothing about the deployment: no cloud, token or database state.
         if (scope) {
           const canWrite = scope.allowWrites && writesEnabled();
-          const canAppend = scope.allowAppend && appendIds().includes(scope.notebooks[0]);
+          const canAppend = scope.appendNotebooks.some((id) => appendIds().includes(id));
           return toolResult({
             name: "remarkcp",
             version,
