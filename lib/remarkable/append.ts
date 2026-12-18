@@ -58,6 +58,18 @@ function nextIdx(top: string): string {
   return last >= "a" && last < "z" ? top.slice(0, -1) + String.fromCharCode(last.charCodeAt(0) + 1) : `${top}m`;
 }
 
+// The page list the tablet writes back for an uploaded PDF: content.pages (page ids) and, when pages were inserted or
+// reordered, redirectionPageMap (0-based PDF page per id, -1 for a note page). Both must cover every PDF page.
+function growTablet(content: Record<string, unknown>, ids: string[], pdfPages: number, next: Record<string, unknown>) {
+  const map = content.redirectionPageMap;
+  const covered = (m: unknown[]) => Array.from({ length: pdfPages }, (_, n) => n).every((n) => m.includes(n));
+  const ok = map === undefined ? ids.length === pdfPages : Array.isArray(map) && map.length === ids.length && map.every(Number.isInteger) && covered(map);
+  if (!ok) throw invalid("unsupported page list: the document's page list does not match its PDF");
+  const pageId = randomUUID();
+  const grown = { ...next, pages: [...ids, pageId] };
+  return { content: map === undefined ? grown : { ...grown, redirectionPageMap: [...(map as number[]), pdfPages] }, pageId };
+}
+
 // .content for one more page. With cPages a new last row points at the new PDF page (redir is its 0-based number);
 // its idx sorts after every existing one, deleted rows included. The reader shows exactly the page rows that are not deleted
 // (or content.pages, or the ink files), so a page list that has no row for some PDF page would hide it: refused.
@@ -68,6 +80,8 @@ function grow(snap: Snapshot, pdfPages: number, pages: number) {
   const cPages = content.cPages as { pages?: unknown } | undefined;
   const rows = cPages?.pages;
   if (!Array.isArray(rows)) {
+    const ids = content.pages;
+    if (Array.isArray(ids) && ids.length && ids.every((id) => typeof id === "string")) return growTablet(content, ids, pdfPages, next);
     if (snap.pages.length) throw invalid("unsupported page list: the document lists its pages outside cPages");
     return { content: next };
   }
