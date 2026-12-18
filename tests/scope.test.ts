@@ -13,7 +13,7 @@ const doc = (id: string, parent: string, type = "DocumentType"): Document => ({
   files: [],
 });
 const folder = (id: string, parent: string) => doc(id, parent, "CollectionType");
-const scope = (notebooks: string[], folders: string[]) => ({ notebooks, folders, allowWrites: false });
+const scope = (notebooks: string[], folders: string[]) => ({ notebooks, folders, allowWrites: false, allowAppend: false });
 
 const docs = [
   folder("hidden", ""),

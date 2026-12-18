@@ -5,7 +5,7 @@ import { RmError, parseRm, penStyle, strokesToSvg, type RmPage } from "../rm";
 import { checkText, layoutText } from "../rm/font";
 import { nonWhitePixels } from "../rm/png";
 import { encodeLayerAppend, encodeLinesAppend, scanV6, type Pt, type Scan } from "../rm/write";
-import { assertAllowed, logWrite, restoreDocument, saveBackup, snapshotDocument, type Snapshot } from "./backup";
+import { assertAllowed, logWrite, restoreDocument, saveBackup, snapshotDocument, type Kind, type Snapshot } from "./backup";
 import { documentFiles, getBytes, loadRoot, putBlob, putDocument, putRoot, rootHead, rootIndex, sha256, sleep, type RootEntry } from "./write";
 
 export const MAX_ATTEMPTS = 3;
@@ -284,10 +284,11 @@ export async function restoreAfter(
   backupId: string,
   docHash: string,
   failed: () => void,
+  kind?: Kind,
 ): Promise<{ restored: boolean; restoreVerified: boolean | null }> {
   if (v.ok || v.reason === "doc_changed") return { restored: false, restoreVerified: null };
   try {
-    const r = await restoreDocument(backupId, { expectDocHash: docHash });
+    const r = await restoreDocument(backupId, { expectDocHash: docHash }, undefined, kind);
     return { restored: r.restored, restoreVerified: r.restored ? r.verified !== false : false };
   } catch {
     failed();

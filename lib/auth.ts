@@ -33,7 +33,7 @@ export function authorize(request: Request): Response | null {
   return null;
 }
 
-export type Scope = { notebooks: string[]; folders: string[]; allowWrites: boolean };
+export type Scope = { notebooks: string[]; folders: string[]; allowWrites: boolean; allowAppend: boolean };
 
 // Who a request is. Master has no scope and full access.
 // configError is set on master when REMARKCP_SCOPED_TOKENS was rejected.
@@ -47,6 +47,7 @@ const entrySchema = z.strictObject({
   notebooks: z.array(id).default([]),
   folders: z.array(id).default([]),
   allowWrites: z.boolean().default(false),
+  allowAppend: z.boolean().default(false),
 });
 
 type ScopedToken = Scope & { label: string; token: string };
@@ -57,6 +58,7 @@ const HINTS: Record<string, string> = {
   notebooks: "needs an array of id strings",
   folders: "needs an array of id strings",
   allowWrites: "needs true or false",
+  allowAppend: "needs true or false",
 };
 
 // Messages name the entry number, its label when it is a plain label, and the field; never a value.
@@ -82,6 +84,9 @@ function configError(raw: unknown, master: string): string | ScopedToken[] {
     const entry = parsed.data;
     if (entry.notebooks.length + entry.folders.length === 0) {
       return `${where} needs a notebook or folder id`;
+    }
+    if (entry.allowAppend && (entry.notebooks.length !== 1 || entry.folders.length !== 0)) {
+      return `${where} allowAppend needs exactly one notebook id and no folders`;
     }
     if (entry.label === MASTER) return `${where} uses the reserved label master`;
     const sameLabel = entries.findIndex((e) => e.label === entry.label);
