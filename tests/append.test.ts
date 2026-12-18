@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PDFDocument } from "pdf-lib";
-import { resetRemarkableClient } from "@/lib/remarkable";
+import { readDocument, resetRemarkableClient } from "@/lib/remarkable";
 import { appendPdfPage } from "@/lib/remarkable/append";
 import { MAX_UPLOAD_BYTES } from "@/lib/remarkable/write";
 import { ROOT_GET_URL, ROOT_PUT_URL, fakeCloud, sha256, type Seed } from "./fake-cloud";
@@ -130,6 +130,19 @@ describe("append_pdf_page", () => {
     expect(JSON.parse(c.file(ROLL, `${ROLL}.content`).toString()).cPages.pages.at(-1)).toMatchObject({ idx: { value: "bd" }, redir: { value: 2 } });
   });
 
+  it("A7: a page deleted on the tablet stays deleted and hidden; the new row sorts after it and is shown", async () => {
+    const deleted = { id: PAGE2, idx: { value: "bz" }, redir: { value: 1 }, deleted: { value: 1 } };
+    const c = await setup({ content: { fileType: "pdf", cPages: { pages: [{ id: PAGE1, idx: { value: "ba" }, redir: { value: 0 } }, deleted] } } });
+    const res = await append({ expectedPageCount: 1 });
+    expect(res).toMatchObject({ pageCountBefore: 1, pageCountAfter: 2, verified: true });
+    const rows = JSON.parse(c.file(ROLL, `${ROLL}.content`).toString()).cPages.pages;
+    expect(rows[1]).toEqual(deleted);
+    expect(rows[2]).toMatchObject({ id: res.pageId, idx: { value: "bzm" }, redir: { value: 2 } });
+    const read = await readDocument(ROLL);
+    expect(read).toMatchObject({ pageCount: 2 });
+    expect(read.pages.map((p) => p.page)).toEqual([1, 2]);
+  });
+
   describe("refusals write nothing", () => {
     const nothing = (c: Cloud) => {
       expect(c.puts()).toEqual([]);
@@ -229,7 +242,7 @@ describe("append_pdf_page", () => {
       const cases: Record<string, { content: Record<string, unknown>; expected: number }> = {
         "empty cPages list": { content: rows([]), expected: 2 },
         "one page missing": { content: rows([{ id: PAGE1, idx: { value: "ba" }, redir: { value: 0 } }]), expected: 1 },
-        "a deleted row": { content: rows([{ id: PAGE1, idx: { value: "ba" }, redir: { value: 0 } }, { id: PAGE2, idx: { value: "bb" }, redir: { value: 1 }, deleted: { value: 1 } }]), expected: 1 },
+        "a deleted row for another page only": { content: rows([{ id: PAGE1, idx: { value: "ba" }, redir: { value: 0 }, deleted: { value: 1 } }]), expected: 2 },
       };
       for (const { content, expected } of Object.values(cases)) {
         const c = await setup({ content });

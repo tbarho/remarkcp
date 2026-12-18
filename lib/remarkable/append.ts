@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { PDFDocument } from "pdf-lib";
-import { RemarkableError, pageIdsFromContent } from ".";
+import { RemarkableError } from ".";
 import { APPEND, assertAllowed, logWrite, saveBackup, snapshotDocument, type Snapshot } from "./backup";
 import { addPngPage } from "./page-add";
 import { DEADLINE_MS, MAX_ATTEMPTS, invalid, restoreAfter, swapRoot, withBackupId } from "./stroke-write";
@@ -59,8 +59,9 @@ function nextIdx(top: string): string {
 }
 
 // .content for one more page. With cPages a new last row points at the new PDF page (redir is its 0-based number);
-// its idx sorts after every existing one. The reader shows exactly the page rows (or content.pages, or the ink files),
-// so a page list that does not already show every PDF page would hide the new page or the old ones: refused.
+// its idx sorts after every existing one, deleted rows included. The reader shows exactly the page rows that are not deleted
+// (or content.pages, or the ink files), so a page list that has no row for some PDF page would hide it: refused.
+// A deleted row still covers its PDF page: that page stays hidden, as the user left it.
 function grow(snap: Snapshot, pdfPages: number, pages: number) {
   const content = snap.content;
   const next = { ...content, pageCount: pages + 1 };
@@ -70,9 +71,9 @@ function grow(snap: Snapshot, pdfPages: number, pages: number) {
     if (snap.pages.length) throw invalid("unsupported page list: the document lists its pages outside cPages");
     return { content: next };
   }
-  const shown = new Set(pageIdsFromContent(content, snap.files).map((p) => p.pdfPage));
+  const shown = new Set((rows as { redir?: { value?: unknown } }[]).map((row) => row?.redir?.value));
   for (let n = 1; n <= pdfPages; n++) {
-    if (!shown.has(n)) throw invalid("unsupported page list: the document's page list does not match its PDF");
+    if (!shown.has(n - 1)) throw invalid("unsupported page list: the document's page list does not match its PDF");
   }
   const top = (rows as Row[]).reduce((max, row) => {
     const idx = String(row.idx?.value ?? "");
