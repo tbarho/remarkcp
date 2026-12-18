@@ -8,6 +8,7 @@
 
 ### Added
 
+- `append_pdf_page` tool, `allowAppend` scoped token permission and `REMARKCP_APPEND_IDS`: add a last page to one rolling PDF document without touching older pages or ink, independent of writes and `REMARKCP_STROKE_WRITE_IDS`. Deploy this code before adding `allowAppend` to `REMARKCP_SCOPED_TOKENS`.
 - Scoped MCP tokens: `REMARKCP_SCOPED_TOKENS` gives another agent a bearer token limited to listed notebooks and folders (read only unless `allowWrites`), a bad config ignores scoped tokens and master keeps working, plus one `mcp_tool` audit log line per tool call.
 - `add_image_page` tool: saves a PNG as its own new one page PDF document (not drawn into a notebook; `expectedPageCount` is accepted and ignored).
 - Agent skills in `skills/`: `remarkable-find`, `remarkable-print`, `remarkable-page-to-printable` and `remarkable-agent-write`, plain Markdown any MCP client agent can load.

@@ -14,6 +14,7 @@ export default defineConfig({
       include: [
         "app/api/index/route.ts",
         "app/mcp/route.ts",
+        "app/mcp/append-tool.ts",
         "app/mcp/guard.ts",
         "app/mcp/results.ts",
         "app/mcp/stroke-tools.ts",
@@ -21,6 +22,7 @@ export default defineConfig({
         "lib/auth.ts",
         "lib/scope.ts",
         "lib/page-index/**/*.ts",
+        "lib/remarkable/append.ts",
         "lib/remarkable/backup.ts",
         "lib/remarkable/library.ts",
         "lib/remarkable/index.ts",

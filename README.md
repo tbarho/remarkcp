@@ -41,8 +41,9 @@ The MCP endpoint is `http://localhost:3000/mcp`.
 | `DATABASE_URL` | No | Postgres with pgvector. Enables `search_pages` and `POST /api/index`. |
 | `BLOB_STORE_ID` | No | When set, `/api/index` stores a private PNG per page in Vercel Blob. |
 | `REMARKCP_ENABLE_WRITES` | No | Set to exactly `true` to register the write tools. Off by default. See [Write tools](#write-tools). |
-| `REMARKCP_SCOPED_TOKENS` | No | JSON array of `{label, token, notebooks, folders, allowWrites?}`. Each entry is an extra bearer token for `/mcp` that sees only the listed notebook and folder ids. See [Scoped tokens](#scoped-tokens). Invalid config ignores every scoped token (they get 401); master keeps working. |
+| `REMARKCP_SCOPED_TOKENS` | No | JSON array of `{label, token, notebooks, folders, allowWrites?, allowAppend?}`. Each entry is an extra bearer token for `/mcp` that sees only the listed notebook and folder ids. See [Scoped tokens](#scoped-tokens). Invalid config ignores every scoped token (they get 401); master keeps working. |
 | `REMARKCP_STROKE_WRITE_IDS` | No | Comma-separated notebook ids that `write_page_strokes`, `write_page_text`, `backup_document` and `restore_document` may touch, and the id `add_image_page` requires (only checked, never changed). The tools are registered only with `REMARKCP_ENABLE_WRITES=true` and at least one id; any other id is refused. Backups need `BLOB_STORE_ID`. |
+| `REMARKCP_APPEND_IDS` | No | Comma-separated ids of PDF documents `append_pdf_page` may add a page to. The tool is registered only when this is not empty; it needs neither `REMARKCP_ENABLE_WRITES` nor `REMARKCP_STROKE_WRITE_IDS` and never enables them. Backups need `BLOB_STORE_ID`. See [Append](#append). |
 
 ## Tools
 
@@ -92,6 +93,22 @@ With `REMARKCP_ENABLE_WRITES=true` and `REMARKCP_STROKE_WRITE_IDS` set, the serv
 - `restore_document`: required `backupId`. Replaces only that document's line in the current root with the backed-up one; it never puts back an old whole root. Any change to that notebook since the backup is discarded. If the read-back does not show the restore it returns `verified: false`.
 - Only native notebooks listed in `REMARKCP_STROKE_WRITE_IDS` are touched. Each write, restore and backup logs JSON lines (ids, hashes, generation, attempt, outcome; never page text or the id list). Backups stay in Blob until you delete them.
 
+## Append
+
+With `REMARKCP_APPEND_IDS` set, the server registers `append_pdf_page`. It adds one page at the end of a PDF document and leaves every older page, its ink files and its page ids alone (the old PDF is rewritten with pdf-lib, keeping page order and sizes).
+
+- Required `id` (a PDF document in `REMARKCP_APPEND_IDS`; a notebook or EPUB is refused untouched), exactly one of `pdf` (base64, exactly one page) or `png` (base64, at most 4096 px on a side, drawn like `add_image_page`), each at most 3 MB decoded, and `expectedPageCount`, the document's current page count: a different count stops with `invalid_input` "page count changed" and no retry. The PDF after the append may not pass 20 MB.
+- It appends the page to the `.pdf`, adds a `cPages` row (new page id, `redir` set to the new PDF page) and raises `pageCount` in `.content`, and bumps `version` and `lastModified` in `.metadata`. Same safety flow as the stroke tools: backup first (`BLOB_STORE_ID`), re-check the root, at most 3 attempts and 150 s, read back, restore on a failed check. Returns `{id, pageCountBefore, pageCountAfter, pageId, pdfBytes, backupId, attempts, verified, reason, restored}`; logs `remarkcp_stroke_write` lines (ids and hashes, never content).
+- Unproven on a device: that the tablet re-reads a changed `.pdf` in an existing document and which `.content` fields it needs. Try a throwaway PDF before a real one.
+- Token for one rolling document, no writes, no folders:
+
+  ```
+  REMARKCP_APPEND_IDS=<rolling-pdf-id>
+  REMARKCP_SCOPED_TOKENS=[{"label":"archie-append","token":"<append-token>","notebooks":["<rolling-pdf-id>"],"allowAppend":true}]
+  ```
+
+  Rollout: deploy this code first, then add `allowAppend` to the config. An older build rejects the unknown key and every scoped token gets 401.
+
 ## Scoped tokens
 
 Give a second agent its own token that sees only some notebooks. `REMARKCP_AUTH_SECRET` stays the master token with full access; with `REMARKCP_SCOPED_TOKENS` unset nothing changes.
@@ -116,6 +133,7 @@ Rules:
 - `create_folder`, `upload_document` and `move_document` need the master token.
 - `backup_document`, `write_page_strokes`, `write_page_text`, `add_image_page` and `restore_document` need `allowWrites: true`, the id in scope, and the id in `REMARKCP_STROKE_WRITE_IDS`. A denial says which: `forbidden` "read only" (set `allowWrites`), `forbidden` "not enabled for stroke writes" (add the id to the allowlist), `not_found` (not in scope, same as a missing id). `add_image_page` also needs a `parent` folder in scope (it creates a new PDF there).
 - Invalid config (bad JSON, missing or duplicate label or token, token equal to the master, bad ids, unknown keys) fails closed for scoped tokens only: all of them get a plain 401, master keeps working, and master `status` shows `scopedTokensConfig` with the problem, never a token value.
+- `append_pdf_page` needs `allowAppend: true`, the id in scope and the id in `REMARKCP_APPEND_IDS`. `allowAppend` is independent of `allowWrites` and is accepted only on an entry with exactly one notebook id and no folders (otherwise the config fails closed like any bad entry). Without `allowAppend` the call is `forbidden`; an out of scope id is `not_found`. `status` shows `canAppend` for such a token.
 - A tool without scope checks is denied to scoped tokens (`forbidden`), so a new tool stays closed until it is made scope aware. Single id tools read the id and its parent chain, not the whole library; a scoped call for an out of scope id can therefore return slightly faster or slower than one for a missing id.
 - Each tool call logs one JSON line `{event: "mcp_tool", tokenLabel, tool, outcome, latencyMs}` (`outcome`: `ok`, `denied`, `not_found`, `error`); no token, id, name or content. `/api/index` stays master only.
 
