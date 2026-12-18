@@ -13,7 +13,8 @@ import {
 } from "../../lib/remarkable";
 import { accessOf, audit, requireVisible, searchableIds, visibleDocs } from "./guard";
 import { toolError, toolResult } from "./results";
-import { strokeWriteIds } from "../../lib/remarkable/backup";
+import { appendIds, strokeWriteIds } from "../../lib/remarkable/backup";
+import { registerAppendTool } from "./append-tool";
 import { registerStrokeTools } from "./stroke-tools";
 import { registerWriteTools, writesEnabled } from "./write-tools";
 
@@ -34,7 +35,15 @@ const mcp = createMcpHandler(
         // A scoped token learns nothing about the deployment: no cloud, token or database state.
         if (scope) {
           const canWrite = scope.allowWrites && writesEnabled();
-          return toolResult({ name: "remarkcp", version, readOnly: !canWrite, tokenLabel: label, scope: { notebooks: scope.notebooks, folders: scope.folders } });
+          const canAppend = scope.allowAppend && appendIds().includes(scope.notebooks[0]);
+          return toolResult({
+            name: "remarkcp",
+            version,
+            readOnly: !canWrite && !canAppend,
+            tokenLabel: label,
+            scope: { notebooks: scope.notebooks, folders: scope.folders },
+            ...(scope.allowAppend && { canAppend }),
+          });
         }
         const remarkable = await checkConnection();
         return {
@@ -50,6 +59,7 @@ const mcp = createMcpHandler(
                 remarkableConnected: remarkable.connected,
                 remarkableError: remarkable.error,
                 pageSearchAvailable: await pageSearchReady(),
+                ...(appendIds().length > 0 && { appendEnabled: true }),
                 ...(configError && { scopedTokensConfig: configError }),
               }),
             },
@@ -186,6 +196,8 @@ const mcp = createMcpHandler(
       registerWriteTools(server);
       if (strokeWriteIds().length) registerStrokeTools(server);
     }
+    // Independent of writes and of the stroke list.
+    if (appendIds().length) registerAppendTool(server);
   },
   { serverInfo: { name: "remarkcp", version } },
 );

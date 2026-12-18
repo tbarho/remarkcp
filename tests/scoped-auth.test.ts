@@ -53,11 +53,11 @@ describe("authenticate", () => {
     expect(authenticate(req(`bearer ${MASTER}`))).toEqual({ label: "master" });
     expect(authenticate(req(`Bearer ${TOKEN}`))).toEqual({
       label: "agent-b",
-      scope: { notebooks: ["nb1"], folders: ["f1"], allowWrites: true },
+      scope: { notebooks: ["nb1"], folders: ["f1"], allowWrites: true, allowAppend: false },
     });
     expect(authenticate(req(`Bearer ${OTHER}`))).toEqual({
       label: "agent-c",
-      scope: { notebooks: ["nb1"], folders: [], allowWrites: false },
+      scope: { notebooks: ["nb1"], folders: [], allowWrites: false, allowAppend: false },
     });
   });
 
@@ -76,6 +76,10 @@ describe("authenticate", () => {
     ["non-string ids", JSON.stringify([entry({ notebooks: [1] })]), "entry 1 (agent-b) invalid notebooks: needs an array of id strings"],
     ["folders not array", JSON.stringify([entry({ folders: "f1" })]), "entry 1 (agent-b) invalid folders: needs an array of id strings"],
     ["allowWrites not boolean", JSON.stringify([entry({ allowWrites: "yes" })]), "entry 1 (agent-b) invalid allowWrites: needs true or false"],
+    ["allowAppend not boolean", JSON.stringify([entry({ allowAppend: 1 })]), "entry 1 (agent-b) invalid allowAppend: needs true or false"],
+    ["allowAppend with two notebooks", JSON.stringify([entry({ allowAppend: true, notebooks: ["a", "b"] })]), "entry 1 (agent-b) allowAppend needs exactly one notebook id and no folders"],
+    ["allowAppend with a folder", JSON.stringify([entry({ allowAppend: true, folders: ["f"] })]), "entry 1 (agent-b) allowAppend needs exactly one notebook id and no folders"],
+    ["allowAppend with only a folder", JSON.stringify([entry({ allowAppend: true, notebooks: [], folders: ["f"] })]), "entry 1 (agent-b) allowAppend needs exactly one notebook id and no folders"],
     ["unknown key", JSON.stringify([entry({ extra: 1 })]), "entry 1 (agent-b) has an unknown key \"extra\""],
     ["empty scope", JSON.stringify([entry({ notebooks: [] })]), "entry 1 (agent-b) needs a notebook or folder id"],
     ["duplicate label", JSON.stringify([entry(), entry({ token: OTHER })]), "entry 2 (agent-b) repeats the label of entry 1"],
@@ -92,6 +96,15 @@ describe("authenticate", () => {
       expect(res.headers.get("www-authenticate")).toBe("Bearer");
       expect(await res.text()).toBe("Unauthorized");
     }
+  });
+
+  it("allowAppend is accepted for one notebook and independent of allowWrites", () => {
+    config(entry({ allowAppend: true }), entry({ label: "agent-c", token: OTHER, allowAppend: false, folders: ["f1"], notebooks: [] }));
+    expect(authenticate(req(`Bearer ${TOKEN}`))).toEqual({
+      label: "agent-b",
+      scope: { notebooks: ["nb1"], folders: [], allowWrites: false, allowAppend: true },
+    });
+    expect(authenticate(req(`Bearer ${OTHER}`))).toMatchObject({ scope: { allowAppend: false } });
   });
 
   it("logs the detail once per instance and never a token value", () => {

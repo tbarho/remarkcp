@@ -2,7 +2,7 @@ import type { createMcpHandler } from "mcp-handler";
 import type { Access } from "../../lib/auth";
 import { RemarkableError, isFolder, listDocuments, type Document } from "../../lib/remarkable";
 import { openLibrary, type LoadDocument } from "../../lib/remarkable/library";
-import { strokeWriteIds } from "../../lib/remarkable/backup";
+import { appendIds, strokeWriteIds } from "../../lib/remarkable/backup";
 import { isInScope, scopedDocs } from "../../lib/scope";
 import { toolError } from "./results";
 
@@ -52,6 +52,17 @@ export async function requireNotebookWrite(access: Access, id: string, message?:
   if (!access.scope) return;
   await requireVisible(access, id, message, load);
   if (!strokeWriteIds().includes(id)) throw forbidden("document not enabled for stroke writes; its id must be in REMARKCP_STROKE_WRITE_IDS");
+}
+
+// Append is its own permission: allowAppend (the token's one document), then scope, then REMARKCP_APPEND_IDS, which master obeys too.
+export async function requireAppend(access: Access, id: string, load?: LoadDocument): Promise<void> {
+  if (access.scope) {
+    if (!access.scope.allowAppend) throw forbidden("this token cannot append; its REMARKCP_SCOPED_TOKENS entry needs allowAppend: true");
+    await requireVisible(access, id, undefined, load);
+    // the token's one document only: a folder id in notebooks must not widen it
+    if (id !== access.scope.notebooks[0]) throw new RemarkableError("not_found", 0);
+  }
+  if (!appendIds().includes(id)) throw forbidden("document not enabled for append; its id must be in REMARKCP_APPEND_IDS");
 }
 
 // add_image_page creates a PDF: a scoped token must put it in a folder it can see.
@@ -107,6 +118,7 @@ const SCOPE_AWARE = new Set([
   "write_page_text",
   "add_image_page",
   "restore_document",
+  "append_pdf_page",
 ]);
 
 function scopeChecked(tool: string, cb: Handler): Handler {

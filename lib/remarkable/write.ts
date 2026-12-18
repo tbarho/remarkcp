@@ -366,7 +366,7 @@ export function createFolder(name: string, parent = ""): Promise<{ id: string }>
 
 const MAGIC = { pdf: "%PDF-", epub: "PK\u0003\u0004" };
 
-function decodeBase64(content: string, fileType: "pdf" | "epub"): Buffer {
+export function decodeBase64(content: string, fileType: "pdf" | "epub"): Buffer {
   const compact = content.replace(/\s+/g, "");
   if (compact.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(compact)) {
     throw invalid("content is not base64");

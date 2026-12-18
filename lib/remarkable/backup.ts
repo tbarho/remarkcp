@@ -22,17 +22,23 @@ const HEX = /^[0-9a-f]{64}$/;
 const FILE_ID = /^[\w./-]{1,200}$/;
 const blobOpts = { access: "private", addRandomSuffix: false, allowOverwrite: true, contentType: "application/octet-stream" } as const;
 
-export function strokeWriteIds(): string[] {
-  return (process.env.REMARKCP_STROKE_WRITE_IDS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
-}
+const idList = (name: string) => (process.env[name] ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+
+export const strokeWriteIds = () => idList("REMARKCP_STROKE_WRITE_IDS");
+export const appendIds = () => idList("REMARKCP_APPEND_IDS");
+
+// What a write may touch: the deployment allowlist and the one document type it is for.
+export type Kind = { ids: () => string[]; fileType: "notebook" | "pdf"; enabled: string; only: string };
+export const NOTEBOOKS: Kind = { ids: strokeWriteIds, fileType: "notebook", enabled: "stroke writes", only: "notebooks can be written" };
+export const APPEND: Kind = { ids: appendIds, fileType: "pdf", enabled: "append", only: "PDF documents can be appended to" };
 
 function invalid(message: string): RemarkableError {
   return new RemarkableError("invalid_input", 0, message);
 }
 
 // A second check behind tool registration. The message never names the list.
-export function assertAllowed(id: string): void {
-  if (!strokeWriteIds().includes(id)) throw invalid("document not enabled for stroke writes");
+export function assertAllowed(id: string, kind: Kind = NOTEBOOKS): void {
+  if (!kind.ids().includes(id)) throw invalid(`document not enabled for ${kind.enabled}`);
 }
 
 // One JSON line per write, restore or backup: ids, hashes, generation, outcome. Never page text.
@@ -75,12 +81,13 @@ function parseJson(bytes: Buffer): Record<string, unknown> {
   }
 }
 
-// Reads the whole document from the cloud, checking every hash, for a notebook that is allowed.
+// Reads the whole document from the cloud, checking every hash, for a document that is allowed.
 export async function snapshotDocument(
   id: string,
   root?: Snapshot["root"],
+  kind: Kind = NOTEBOOKS,
 ): Promise<Snapshot> {
-  assertAllowed(id);
+  assertAllowed(id, kind);
   const current = root ?? (await loadRoot());
   const entry = current.entries.find((row) => row.id === id);
   if (!entry) throw new RemarkableError("not_found");
@@ -102,8 +109,8 @@ export async function snapshotDocument(
   const contentFile = files.find((f) => f.id.endsWith(".content"));
   const meta = metaFile ? parseJson(bytes.get(metaFile.id)!) : {};
   const content = contentFile ? parseJson(bytes.get(contentFile.id)!) : {};
-  if (meta.type !== "DocumentType" || meta.deleted === true || content.fileType !== "notebook") {
-    throw invalid("only notebooks can be written");
+  if (meta.type !== "DocumentType" || meta.deleted === true || content.fileType !== kind.fileType) {
+    throw invalid(`only ${kind.only}`);
   }
   const pages = pageIdsFromContent(content, files).map((p, i) => ({
     page: i + 1,
@@ -208,6 +215,7 @@ export async function restoreDocument(
   backupId: string,
   guard?: { expectDocHash: string },
   check?: (docId: string) => Promise<void>,
+  kind: Kind = NOTEBOOKS,
 ): Promise<RestoreResult> {
   if (!BACKUP_ID.test(backupId)) throw invalid("invalid backupId");
   blobEnabled();
@@ -225,7 +233,7 @@ export async function restoreDocument(
   const manifest = parsed.data;
   const docId = manifest.docId;
   await check?.(docId);
-  assertAllowed(docId);
+  assertAllowed(docId, kind);
   const read = async (hash: string) => {
     const body = await blobBytes(`${base}/blobs/${hash}`);
     if (!body) throw new RemarkableError("unavailable", 0, "backup blob missing");

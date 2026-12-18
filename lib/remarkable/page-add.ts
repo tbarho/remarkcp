@@ -12,13 +12,10 @@ export type AddImageInput = { id: string; png: string; expectedPageCount: number
 // "Image 2026-12-16 09:30" in UTC
 const defaultTitle = () => `Image ${new Date().toISOString().slice(0, 16).replace("T", " ")}`;
 
-// Saves the PNG as its own one page PDF document (a new id, never an overwrite). The notebook id
-// only has to be allowlisted; the notebook is not read or changed, and expectedPageCount is unused.
-export async function addImagePage(input: AddImageInput) {
-  assertAllowed(input.id);
-  const png = decodePng(input.png);
+// Adds the PNG to pdf as a page of its own, filling it.
+export async function addPngPage(pdf: PDFDocument, base64: string) {
+  const png = decodePng(base64);
   const { width, height } = pngSize(png);
-  const pdf = await PDFDocument.create();
   let image: Awaited<ReturnType<typeof pdf.embedPng>>;
   try {
     image = await pdf.embedPng(png);
@@ -28,6 +25,15 @@ export async function addImagePage(input: AddImageInput) {
   const scale = Math.min(1, MAX_PT / Math.max(width, height));
   const page = pdf.addPage([width * scale, height * scale]);
   page.drawImage(image, { x: 0, y: 0, width: page.getWidth(), height: page.getHeight() });
+  return { width, height };
+}
+
+// Saves the PNG as its own one page PDF document (a new id, never an overwrite). The notebook id
+// only has to be allowlisted; the notebook is not read or changed, and expectedPageCount is unused.
+export async function addImagePage(input: AddImageInput) {
+  assertAllowed(input.id);
+  const pdf = await PDFDocument.create();
+  const { width, height } = await addPngPage(pdf, input.png);
   const bytes = await pdf.save();
   const title = input.title ?? defaultTitle();
   const { id } = await uploadDocument({
