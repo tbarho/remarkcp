@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `append_pdf_page` now advances `cPages.original` and `originalPageCount` (and checks them on read-back), so the tablet does not duplicate the appended pages on sync.
 - `append_pdf_page` also appends to a PDF the tablet has opened and synced back with a `content.pages` id list (and optional `redirectionPageMap`) instead of `cPages`; a list that does not match the PDF is still refused before any backup.
 - Stroke writes (`write_page_strokes`) refuse a page that would end up with more than 5000 strokes, before any backup or write.
 

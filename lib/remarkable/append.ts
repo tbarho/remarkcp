@@ -11,6 +11,13 @@ import { MAX_PNG_BYTES } from "../rm/image";
 export type AppendInput = { id: string; pdf?: string; png?: string; expectedPageCount: number };
 
 type Row = { idx?: { value?: unknown } };
+type Original = { value?: unknown; timestamp?: unknown };
+
+// The next value of the tablet's "author:counter" last-writer-wins timestamp; anything else stays as it is.
+function bumpTimestamp(ts: string): string {
+  const m = /^(\d+):(\d+)$/.exec(ts);
+  return m ? `${m[1]}:${Number(m[2]) + 1}` : ts;
+}
 
 // pdf-lib loads many broken files without complaint; counting pages is what fails on them.
 async function load(bytes: Uint8Array): Promise<PDFDocument> {
@@ -73,14 +80,26 @@ function growTablet(content: Record<string, unknown>, ids: string[], pdfPages: n
   return { content: map === undefined ? grown : { ...grown, redirectionPageMap: [...(map as number[]), pdfPages] }, pageId };
 }
 
-// .content for one more page. With cPages a new last row points at the new PDF page (redir is its 0-based number);
+// .content for one more page. originalPageCount and cPages.original are the PDF's page count as the tablet last saw it;
+// left behind, the tablet would "find" the new pages on sync and add a duplicate row for each. They move only where present.
+// With cPages a new last row points at the new PDF page (redir is its 0-based number);
 // its idx sorts after every existing one, deleted rows included. The reader shows exactly the page rows that are not deleted
 // (or content.pages, or the ink files), so a page list that has no row for some PDF page would hide it: refused.
 // A deleted row still covers its PDF page: that page stays hidden, as the user left it, but at least one row must be visible.
 function grow(snap: Snapshot, pdfPages: number, pages: number) {
   const content = snap.content;
-  const next = { ...content, pageCount: pages + 1 };
-  const cPages = content.cPages as { pages?: unknown } | undefined;
+  const cPages = content.cPages as { pages?: unknown; original?: Original | null } | undefined;
+  const orig = cPages?.original;
+  const original =
+    typeof orig?.value === "number"
+      ? { ...orig, value: pdfPages + 1, ...(typeof orig.timestamp === "string" ? { timestamp: bumpTimestamp(orig.timestamp) } : {}) }
+      : undefined;
+  const next = {
+    ...content,
+    pageCount: pages + 1,
+    ...(typeof content.originalPageCount === "number" ? { originalPageCount: pdfPages + 1 } : {}),
+    ...(original && { cPages: { ...cPages, original } }),
+  };
   const rows = cPages?.pages;
   if (!Array.isArray(rows)) {
     const ids = content.pages;
@@ -104,11 +123,23 @@ function grow(snap: Snapshot, pdfPages: number, pages: number) {
     redir: { timestamp: "1:2", value: pdfPages },
     template: { timestamp: "1:1", value: "Blank" },
   };
-  return { content: { ...next, cPages: { ...cPages, pages: [...rows, row] } }, pageId };
+  return { content: { ...next, cPages: { ...next.cPages, pages: [...rows, row] } }, pageId };
 }
 
-// Reads the document back through the root: its line is still ours and the PDF has the new page.
-async function verify(id: string, docHash: string, pdfName: string, pdfPages: number) {
+// The read-back .content agrees with a PDF of pdfPages pages: the page counts the tablet compares against, and the new page.
+function consistent(content: Record<string, unknown>, pdfPages: number, pageId?: string): boolean {
+  const cPages = content.cPages as { original?: Original | null; pages?: unknown } | undefined;
+  const count = (v: unknown) => typeof v !== "number" || v === pdfPages;
+  if (!count(content.originalPageCount) || !count(cPages?.original?.value)) return false;
+  if (!pageId) return true;
+  if (Array.isArray(cPages?.pages)) return (cPages.pages as { id?: unknown; redir?: Original }[]).some((r) => r?.id === pageId && r.redir?.value === pdfPages - 1);
+  const { pages, redirectionPageMap: map } = content;
+  const at = Array.isArray(pages) ? pages.indexOf(pageId) : -1;
+  return at >= 0 && (!Array.isArray(map) || map[at] === pdfPages - 1);
+}
+
+// Reads the document back through the root: its line is still ours, the PDF has the new page and .content counts it.
+async function verify(id: string, docHash: string, pdfName: string, pdfPages: number, pageId?: string) {
   // a failed read is tried twice, like the stroke tools
   for (let i = 0; i < 2; i++) {
     try {
@@ -117,7 +148,9 @@ async function verify(id: string, docHash: string, pdfName: string, pdfPages: nu
       const { files } = await documentFiles(entry);
       const pdf = files.find((f) => f.id === pdfName)!;
       const back = await load(await getBytes(pdf.hash, pdf.id));
-      return back.getPageCount() === pdfPages ? { ok: true } : { ok: false, reason: "mismatch" };
+      const contentFile = files.find((f) => f.id.endsWith(".content"))!;
+      const content = JSON.parse((await getBytes(contentFile.hash, contentFile.id)).toString()) as Record<string, unknown>;
+      return back.getPageCount() === pdfPages && consistent(content, pdfPages, pageId) ? { ok: true } : { ok: false, reason: "mismatch" };
     } catch {
       // retried once
     }
@@ -172,7 +205,7 @@ export async function appendPdfPage(input: AppendInput) {
       const swapped = await swapRoot(id, root0, doc, (outcome) => log(outcome, { backupId }));
       if (!swapped) continue;
       log("committed", { backupId, newRootHash: swapped.newRootHash, generation: swapped.generation });
-      const v = await verify(id, doc.hash, pdfFile.id, pdfPages + 1);
+      const v = await verify(id, doc.hash, pdfFile.id, pdfPages + 1, grown.pageId);
       log(v.ok ? "verified" : "verify_failed", { backupId, reason: v.reason });
       const { restored, restoreVerified } = await restoreAfter(v, backupId, doc.hash, () => log("restore_failed", { backupId }), APPEND);
       return {
