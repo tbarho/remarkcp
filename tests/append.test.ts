@@ -210,6 +210,13 @@ describe("append_pdf_page", () => {
       expect(contentOf(d)).toEqual({ fileType: "pdf", pageCount: 3, originalPageCount: 3 });
     });
 
+    it("C7: cPages.original follows the PDF without a cPages page list", async () => {
+      const c = await setup({ content: { fileType: "pdf", pageCount: 2, pages: [PAGE1, PAGE2], cPages: { original: { timestamp: "1:1", value: 2 } } } });
+      const res = await append();
+      expect(contentOf(c)).toMatchObject({ pageCount: 3, pages: [PAGE1, PAGE2, res.pageId], cPages: { original: { timestamp: "1:2", value: 3 } } });
+      expect(res.verified).toBe(true);
+    });
+
     it("C6: with a deleted page the physical count, not the visible one, is stored", async () => {
       const deleted = { ...row(PAGE2, "bz", 1), deleted: { value: 1 } };
       const c = await setup({ content: { fileType: "pdf", pageCount: 1, originalPageCount: 2, cPages: { original: { timestamp: "1:1", value: 2 }, pages: [rows[0], deleted] } } });
@@ -482,6 +489,17 @@ describe("append_pdf_page", () => {
       expect(c.root().find((r) => r.id === ROLL)!.hash).toBe(before);
       expect(events("verify_failed")).toHaveLength(1);
       expect(events("restored")).toHaveLength(1);
+    });
+
+    it("V10: a read-back .content that is not JSON restores", async () => {
+      const c = await setup();
+      let hash = "";
+      c.state.intercept = (req) => {
+        if (req.method === "PUT" && req.headers.get("rm-filename") === `${ROLL}.content`) hash = sha256(req.body);
+        if (req.method === "GET" && hash && req.url.endsWith(`/${hash}`)) return new Response("not json");
+        return undefined;
+      };
+      expect(await append()).toMatchObject({ verified: false, restored: true, reason: "error" });
     });
 
     it("V2: a read-back with the wrong page count restores", async () => {

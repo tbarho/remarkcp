@@ -88,12 +88,18 @@ function growTablet(content: Record<string, unknown>, ids: string[], pdfPages: n
 // A deleted row still covers its PDF page: that page stays hidden, as the user left it, but at least one row must be visible.
 function grow(snap: Snapshot, pdfPages: number, pages: number) {
   const content = snap.content;
+  const cPages = content.cPages as { pages?: unknown; original?: Original | null } | undefined;
+  const orig = cPages?.original;
+  const original =
+    typeof orig?.value === "number"
+      ? { ...orig, value: pdfPages + 1, ...(typeof orig.timestamp === "string" ? { timestamp: bumpTimestamp(orig.timestamp) } : {}) }
+      : undefined;
   const next = {
     ...content,
     pageCount: pages + 1,
     ...(typeof content.originalPageCount === "number" ? { originalPageCount: pdfPages + 1 } : {}),
+    ...(original && { cPages: { ...cPages, original } }),
   };
-  const cPages = content.cPages as { pages?: unknown; original?: Original | null } | undefined;
   const rows = cPages?.pages;
   if (!Array.isArray(rows)) {
     const ids = content.pages;
@@ -111,18 +117,13 @@ function grow(snap: Snapshot, pdfPages: number, pages: number) {
     return idx > max ? idx : max;
   }, "");
   const pageId = randomUUID();
-  const orig = cPages!.original;
-  const original =
-    typeof orig?.value === "number"
-      ? { ...orig, value: pdfPages + 1, ...(typeof orig.timestamp === "string" ? { timestamp: bumpTimestamp(orig.timestamp) } : {}) }
-      : undefined;
   const row = {
     id: pageId,
     idx: { timestamp: "1:2", value: nextIdx(top) },
     redir: { timestamp: "1:2", value: pdfPages },
     template: { timestamp: "1:1", value: "Blank" },
   };
-  return { content: { ...next, cPages: { ...cPages, ...(original && { original }), pages: [...rows, row] } }, pageId };
+  return { content: { ...next, cPages: { ...next.cPages, pages: [...rows, row] } }, pageId };
 }
 
 // The read-back .content agrees with a PDF of pdfPages pages: the page counts the tablet compares against, and the new page.
