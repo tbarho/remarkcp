@@ -18,6 +18,7 @@ const pagesOf = async (bytes: Uint8Array) => (await PDFDocument.load(bytes)).get
 const refused = (message: string) => expect.objectContaining({ code: "invalid_input", message });
 const rm1 = `${ROLL}/${PAGE1}.rm`;
 
+type Json = any; // eslint-disable-line @typescript-eslint/no-explicit-any
 let logs: Record<string, unknown>[] = [];
 const events = (outcome: string) => logs.filter((l) => l.outcome === outcome);
 
@@ -163,6 +164,58 @@ describe("append_pdf_page", () => {
     const read = await readDocument(ROLL);
     expect(read).toMatchObject({ pageCount: 2 });
     expect(read.pages.map((p) => p.page)).toEqual([1, 2]);
+  });
+
+  describe("tablet page counts", () => {
+    const contentOf = (c: Cloud) => JSON.parse(c.file(ROLL, `${ROLL}.content`).toString());
+    const row = (id: string, idx: string, redir: number) => ({ id, idx: { timestamp: "1:2", value: idx }, redir: { timestamp: "1:2", value: redir } });
+    const rows = [row(PAGE1, "ba", 0), row(PAGE2, "bb", 1)];
+
+    it("C1: cPages.original and originalPageCount follow the PDF; the timestamp counter steps up", async () => {
+      const c = await setup({ content: { fileType: "pdf", pageCount: 2, originalPageCount: 2, cPages: { original: { timestamp: "1:3", value: 2 }, pages: rows } } });
+      await append();
+      expect(contentOf(c)).toMatchObject({ pageCount: 3, originalPageCount: 3, cPages: { original: { timestamp: "1:4", value: 3 } } });
+      await append({ expectedPageCount: 3 });
+      expect(contentOf(c)).toMatchObject({ originalPageCount: 4, cPages: { original: { timestamp: "1:5", value: 4 } } });
+    });
+
+    it("C2: a timestamp that is not author:counter stays as it is", async () => {
+      const c = await setup({ content: { fileType: "pdf", cPages: { original: { timestamp: "weird", value: 2 }, pages: rows } } });
+      await append();
+      expect(contentOf(c).cPages.original).toEqual({ timestamp: "weird", value: 3 });
+    });
+
+    it("C3: an original without a timestamp gets a value only", async () => {
+      const c = await setup({ content: { fileType: "pdf", cPages: { original: { value: 2 }, pages: rows } } });
+      await append();
+      expect(contentOf(c).cPages.original).toEqual({ value: 3 });
+    });
+
+    it("C4: absent or odd original and originalPageCount are not invented", async () => {
+      for (const cPages of [{ pages: rows }, { original: null, pages: rows }, { original: { value: "2" }, pages: rows }]) {
+        const c = await setup({ content: { fileType: "pdf", cPages } });
+        await append();
+        const content = contentOf(c);
+        expect(content).not.toHaveProperty("originalPageCount");
+        expect(content.cPages.original).toEqual(cPages.original);
+      }
+    });
+
+    it("C5: originalPageCount grows for a tablet page list and for a bare PDF", async () => {
+      const c = await setup({ content: { fileType: "pdf", pageCount: 2, originalPageCount: 2, pages: [PAGE1, PAGE2] } });
+      await append();
+      expect(contentOf(c)).toMatchObject({ pageCount: 3, originalPageCount: 3 });
+      const d = await setup({ ink: false, content: { fileType: "pdf", pageCount: 0, originalPageCount: 2 } });
+      await append();
+      expect(contentOf(d)).toEqual({ fileType: "pdf", pageCount: 3, originalPageCount: 3 });
+    });
+
+    it("C6: with a deleted page the physical count, not the visible one, is stored", async () => {
+      const deleted = { ...row(PAGE2, "bz", 1), deleted: { value: 1 } };
+      const c = await setup({ content: { fileType: "pdf", pageCount: 1, originalPageCount: 2, cPages: { original: { timestamp: "1:1", value: 2 }, pages: [rows[0], deleted] } } });
+      await append({ expectedPageCount: 1 });
+      expect(contentOf(c)).toMatchObject({ pageCount: 2, originalPageCount: 3, cPages: { original: { timestamp: "1:2", value: 3 } } });
+    });
   });
 
   describe("refusals write nothing", () => {
@@ -375,6 +428,50 @@ describe("append_pdf_page", () => {
         return undefined;
       };
     };
+
+    // After our content PUT, reads of it return an edited copy.
+    const edit = (c: Cloud, change: (content: Json) => void) => {
+      let hash = "";
+      c.state.intercept = (req) => {
+        if (req.method === "PUT" && req.headers.get("rm-filename") === `${ROLL}.content`) hash = sha256(req.body);
+        if (req.method === "GET" && hash && req.url.endsWith(`/${hash}`)) {
+          const content = JSON.parse(c.file(ROLL, `${ROLL}.content`).toString());
+          change(content);
+          return new Response(JSON.stringify(content));
+        }
+        return undefined;
+      };
+    };
+    const full = { fileType: "pdf", pageCount: 2, originalPageCount: 2, cPages: { original: { timestamp: "1:3", value: 2 }, pages: [
+      { id: PAGE1, idx: { value: "ba" }, redir: { value: 0 } },
+      { id: PAGE2, idx: { value: "bb" }, redir: { value: 1 } },
+    ] } };
+
+    it.each([
+      ["stale cPages.original", (x: Json) => (x.cPages.original.value = 2)],
+      ["stale originalPageCount", (x: Json) => (x.originalPageCount = 2)],
+      ["no row for the new page", (x: Json) => x.cPages.pages.pop()],
+      ["a row pointing elsewhere", (x: Json) => (x.cPages.pages[2].redir.value = 1)],
+    ])("V7: %s on read-back restores", async (_name, change) => {
+      const c = await setup({ content: full });
+      edit(c, change);
+      expect(await append()).toMatchObject({ verified: false, restored: true, reason: "mismatch" });
+    });
+
+    it("V8: a content.pages list without the new id, or a map pointing elsewhere, restores", async () => {
+      const tablet = { fileType: "pdf", pageCount: 2, pages: [PAGE1, PAGE2], redirectionPageMap: [0, 1] };
+      for (const change of [(x: Json) => x.pages.pop(), (x: Json) => delete x.pages, (x: Json) => (x.redirectionPageMap[2] = 0)]) {
+        const c = await setup({ content: tablet });
+        edit(c, change);
+        expect(await append()).toMatchObject({ verified: false, restored: true, reason: "mismatch" });
+      }
+    });
+
+    it("V9: a read-back with a matching page list and counts stands", async () => {
+      const c = await setup({ content: full });
+      edit(c, () => undefined);
+      expect(await append()).toMatchObject({ verified: true, restored: false });
+    });
 
     it("V1: an unreadable read-back restores the document line", async () => {
       const c = await setup();
