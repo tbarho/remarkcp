@@ -1,9 +1,20 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { assertLocalDatabase, isLocalDatabase } from "./local-db-guard";
 
 const REFUSED = /refuse to run against a non-local database/;
 
 describe("local database guard", () => {
+  // An explicit undefined falls through to process.env.DATABASE_URL, so every test starts with it unset.
+  let saved: string | undefined;
+  beforeEach(() => {
+    saved = process.env.DATABASE_URL;
+    delete process.env.DATABASE_URL;
+  });
+  afterEach(() => {
+    if (saved === undefined) delete process.env.DATABASE_URL;
+    else process.env.DATABASE_URL = saved;
+  });
+
   it.each([
     "postgres://u:p@localhost:5432/app",
     "postgresql://u:p@localhost/app",
@@ -24,16 +35,14 @@ describe("local database guard", () => {
   });
 
   it("reads DATABASE_URL by default", () => {
-    const saved = process.env.DATABASE_URL;
-    try {
-      process.env.DATABASE_URL = "postgres://u:p@db.example.com/app";
-      expect(() => assertLocalDatabase()).toThrow(REFUSED);
-      delete process.env.DATABASE_URL;
-      expect(isLocalDatabase()).toBe(false);
-    } finally {
-      if (saved === undefined) delete process.env.DATABASE_URL;
-      else process.env.DATABASE_URL = saved;
-    }
+    process.env.DATABASE_URL = "postgres://u:p@db.example.com/app";
+    expect(() => assertLocalDatabase()).toThrow(REFUSED);
+    expect(() => assertLocalDatabase(undefined)).toThrow(REFUSED);
+    process.env.DATABASE_URL = "postgres://u:p@localhost/app";
+    expect(isLocalDatabase()).toBe(true);
+    expect(isLocalDatabase(undefined)).toBe(true);
+    delete process.env.DATABASE_URL;
+    expect(isLocalDatabase()).toBe(false);
   });
 
   it.each([
