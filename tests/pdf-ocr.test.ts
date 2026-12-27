@@ -5,6 +5,7 @@ import { readDocument, renderPage, resetRemarkableClient } from "@/lib/remarkabl
 import { getSql } from "@/lib/page-index";
 import { fakeCloud } from "./fake-cloud";
 import { writeLegacyRm } from "./rm-write";
+import { assertLocalDatabase } from "./local-db-guard";
 
 vi.mock("@/lib/page-index/models", async (orig) => ({
   ...(await orig<typeof import("@/lib/page-index/models")>()),
@@ -21,6 +22,7 @@ const { rasterizePdfPage } = await import("@/lib/remarkable/pdf-render");
 
 const DOC = "80000000-0000-0000-0000-000000000000";
 const pageId = (i: number) => `810000${i.toString().padStart(2, "0")}-0000-0000-0000-000000000000`;
+assertLocalDatabase();
 const sql = getSql()!;
 const sha = (png: Uint8Array) => createHash("sha256").update(png).digest("hex");
 

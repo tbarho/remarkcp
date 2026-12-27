@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { assertLocalDatabase } from "./local-db-guard";
 
 vi.mock("@/lib/page-index/models", async () => {
   const actual = await vi.importActual<typeof import("@/lib/page-index/models")>("@/lib/page-index/models");
   return { ...actual, embedText: vi.fn(async () => null) };
 });
 
+assertLocalDatabase();
 const { getSql } = await import("@/lib/page-index");
 const { searchPages } = await import("@/lib/page-index/search");
 

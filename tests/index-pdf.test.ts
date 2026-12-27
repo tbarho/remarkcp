@@ -5,10 +5,11 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import type { Document } from "@/lib/remarkable";
 import { fakeCloud } from "./fake-cloud";
 import { writeLine, writeRm } from "./rm-write";
+import { isLocalDatabase } from "./local-db-guard";
 
 // Writes and truncates page_* tables: never run against a hosted database.
 const DATABASE_URL = process.env.DATABASE_URL ?? "";
-const hasDatabase = /@(localhost|127\.0\.0\.1)[:/]/.test(DATABASE_URL);
+const hasDatabase = isLocalDatabase(DATABASE_URL);
 
 vi.mock("@/lib/page-index/models", async () => {
   const actual = await vi.importActual<typeof import("@/lib/page-index/models")>("@/lib/page-index/models");
