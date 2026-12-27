@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readDocument, resetRemarkableClient } from "@/lib/remarkable";
 import { fakeCloud } from "./fake-cloud";
 import { writeLegacyRm, writeRm } from "./rm-write";
+import { assertLocalDatabase } from "./local-db-guard";
 
 vi.mock("@/lib/page-index", async (orig) => {
   const actual = await orig<typeof import("@/lib/page-index")>();
@@ -27,6 +28,7 @@ const { transcribePage, ocrPage, embedText } = await import("@/lib/page-index/mo
 const DOC = "90000000-0000-0000-0000-000000000000";
 const pageId = (i: number) => `910000${i.toString().padStart(2, "0")}-0000-0000-0000-000000000000`;
 const asset = (i: number) => `${DOC}/${pageId(i)}`;
+assertLocalDatabase();
 const sql = getSql()!;
 const sha = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 

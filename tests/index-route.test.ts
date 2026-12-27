@@ -3,10 +3,11 @@ import postgres from "postgres";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Document, FileEntry } from "@/lib/remarkable";
 import { writeLegacyRm, writeLine, writeRm } from "./rm-write";
+import { isLocalDatabase } from "./local-db-guard";
 
 // Writes and truncates page_* tables: never run against a hosted database.
 const DATABASE_URL = process.env.DATABASE_URL ?? "";
-const hasDatabase = /@(localhost|127\.0\.0\.1)[:/]/.test(DATABASE_URL);
+const hasDatabase = isLocalDatabase(DATABASE_URL);
 
 const cloud = vi.hoisted(() => ({
   library: { documents: [] as Document[], complete: true },
