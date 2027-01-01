@@ -888,8 +888,26 @@ export async function renderPage(
     throw new RemarkableError("invalid_input", 0, "invalid page");
   }
   const { name, fileType, files, ids, content } = await resolveDocument(id);
+  // inferFileType says pdf only when a .pdf file exists
+  const pdfFile = files.find((file) => file.id.endsWith(".pdf"))!;
+  // A PDF never opened on the device has no page ids: page n is PDF page n, and the PDF sets the count.
+  let pdfBytes: Uint8Array | null = null;
+  let pdfPages = 0;
+  if (fileType === "pdf" && !ids.length) {
+    try {
+      pdfBytes = await getFile(pdfFile);
+      const { getDocumentProxy } = await import("unpdf");
+      const doc = await getDocumentProxy(pdfBytes.slice());
+      pdfPages = doc.numPages;
+      await doc.loadingTask.destroy();
+    } catch (err) {
+      if (err instanceof RemarkableError) throw err;
+      throw new RemarkableError("unavailable");
+    }
+  }
   const pageCount =
     ids.length ||
+    pdfPages ||
     (typeof content.pageCount === "number" ? content.pageCount : 0);
   if (page > pageCount) {
     throw new RemarkableError("invalid_input", 0, "invalid page");
@@ -901,12 +919,10 @@ export async function renderPage(
   try {
     if (rm) ({ strokes, rootText } = parseRm(await getFile(rm)));
     // shortcut: the source PDF is downloaded on every render; cache it if renders get slow
-    // inferFileType says pdf only when a .pdf file exists
-    const pdfFile = files.find((file) => file.id.endsWith(".pdf"))!;
-    const pdfPage = ids[page - 1]?.pdfPage;
+    const pdfPage = ids.length ? ids[page - 1]?.pdfPage : page;
     const background =
       fileType === "pdf" && pdfPage
-        ? await (await import("./pdf-render")).renderPdfBackground(await getFile(pdfFile), pdfPage)
+        ? await (await import("./pdf-render")).renderPdfBackground(pdfBytes ?? (await getFile(pdfFile)), pdfPage)
         : null;
     return {
       png: await composePng(strokes, background, rootText),
