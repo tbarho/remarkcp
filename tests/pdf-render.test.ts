@@ -220,6 +220,64 @@ describe("renderPage on PDF documents", () => {
     expect(await dark(3)).toBe(0);
   }, 30000);
 
+  it("renders a PDF never opened on the device (no page ids) as PDF page n", async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([300, 400]);
+    const second = doc.addPage([300, 400]);
+    second.drawRectangle({ x: 30, y: 300, width: 60, height: 80, color: rgb(0, 0, 0) });
+    const bytes = await doc.save();
+    const seedUnopened = (content: object) =>
+      fakeCloud([
+        {
+          id: DOC,
+          meta: { visibleName: "Journal", type: "DocumentType", parent: "", lastModified: "1700000000000" },
+          files: { [`${DOC}.content`]: JSON.stringify(content), [`${DOC}.pdf`]: bytes },
+        },
+      ]);
+    // content.pageCount may be missing or stale (append grows it past the PDF): the PDF decides
+    for (const content of [{ fileType: "pdf" }, { fileType: "pdf", pageCount: 5 }]) {
+      resetRemarkableClient();
+      seedUnopened(content);
+      const dark = async (n: number) => pngPixels((await renderPage(DOC, n)).png).dark(90, 60, 270, 300);
+      expect(await dark(1)).toBe(0);
+      expect(await dark(2)).toBe(180 * 240);
+      await expect(renderPage(DOC, 3)).rejects.toMatchObject({ code: "invalid_input", message: "invalid page" });
+    }
+  }, 30000);
+
+  it("fails with unavailable when a PDF without page ids cannot be parsed", async () => {
+    fakeCloud([
+      {
+        id: DOC,
+        meta: { visibleName: "Journal", type: "DocumentType", parent: "", lastModified: "1700000000000" },
+        files: {
+          [`${DOC}.content`]: JSON.stringify({ fileType: "pdf" }),
+          [`${DOC}.pdf`]: new TextEncoder().encode("not a pdf"),
+        },
+      },
+    ]);
+    await expect(renderPage(DOC, 1)).rejects.toMatchObject({ code: "unavailable" });
+  });
+
+  it("rethrows the cloud error when a PDF without page ids cannot be downloaded", async () => {
+    const { fetchMock } = fakeCloud([
+      {
+        id: DOC,
+        meta: { visibleName: "Journal", type: "DocumentType", parent: "", lastModified: "1700000000000" },
+        files: {
+          [`${DOC}.content`]: JSON.stringify({ fileType: "pdf" }),
+          [`${DOC}.pdf`]: new TextEncoder().encode("%PDF"),
+        },
+      },
+    ]);
+    const cloud = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      const name = new Headers(init?.headers).get("rm-filename") ?? "";
+      return name.endsWith(".pdf") ? new Response("", { status: 404 }) : cloud(input, init);
+    });
+    await expect(renderPage(DOC, 1)).rejects.toMatchObject({ code: "unavailable", status: 404 });
+  });
+
   it("fails with a RemarkableError when the source PDF cannot be rendered", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     seedDoc({ pdf: new TextEncoder().encode("not a pdf"), pages: [{ id: P1, redir: 0 }] });
