@@ -259,6 +259,25 @@ describe("renderPage on PDF documents", () => {
     await expect(renderPage(DOC, 1)).rejects.toMatchObject({ code: "unavailable" });
   });
 
+  it("rethrows the cloud error when a PDF without page ids cannot be downloaded", async () => {
+    const { fetchMock } = fakeCloud([
+      {
+        id: DOC,
+        meta: { visibleName: "Journal", type: "DocumentType", parent: "", lastModified: "1700000000000" },
+        files: {
+          [`${DOC}.content`]: JSON.stringify({ fileType: "pdf" }),
+          [`${DOC}.pdf`]: new TextEncoder().encode("%PDF"),
+        },
+      },
+    ]);
+    const cloud = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, init) => {
+      const name = new Headers(init?.headers).get("rm-filename") ?? "";
+      return name.endsWith(".pdf") ? new Response("", { status: 404 }) : cloud(input, init);
+    });
+    await expect(renderPage(DOC, 1)).rejects.toMatchObject({ code: "unavailable", status: 404 });
+  });
+
   it("fails with a RemarkableError when the source PDF cannot be rendered", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     seedDoc({ pdf: new TextEncoder().encode("not a pdf"), pages: [{ id: P1, redir: 0 }] });
